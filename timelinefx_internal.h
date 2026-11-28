@@ -6446,6 +6446,7 @@ typedef struct TFX_ALIGN_AFFIX(16) tfx_effect_state_s {
 	//Spawn controls
 	tfx_parent_spawn_controls_t spawn_controls;		//The global graphs sampled each update, times spawn_multipliers
 	tfx_parent_spawn_controls_t spawn_multipliers;	//Set by the host through the tfx_SetEffect*Multiplier functions
+	float amount_multiplier;						//tfx_SetEffectAmountMultiplier, 1 is no change, 0 holds spawning without expiring
 	tfx_vec3_t emitter_size;
 	float stretch;
 	float noise;

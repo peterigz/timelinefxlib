@@ -11347,6 +11347,7 @@ tfxINTERNAL void tfx__reset_effect_state(tfx_stage pm, tfxU32 effect_slot, tfx_e
 	effect_state->timeout = 1000.f;
 	effect_state->timeout_counter = 0;
 	effect_state->spawn_multipliers = tfx__unit_spawn_controls();
+	effect_state->amount_multiplier = 1.f;
 	effect_state->hue = 0.f;
 	effect_state->hue_offset = 0.f;
 	effect_state->lod_position = -1.f;
@@ -11839,6 +11840,7 @@ void tfx__restart_stage_effect(tfx_stage pm, tfxU32 effect_slot) {
 	tfx_vec3_t local_rotations = effect.local_rotations;
 	tfx_vec3_t emitter_size = effect.emitter_size;
 	tfx_parent_spawn_controls_t spawn_multipliers = effect.spawn_multipliers;
+	float amount_multiplier = effect.amount_multiplier;
 	float hue_offset = effect.hue_offset;
 	float overall_scale = effect.overall_scale;
 	tfx_quaternion_t rotation = effect.rotation;
@@ -11870,6 +11872,7 @@ void tfx__restart_stage_effect(tfx_stage pm, tfxU32 effect_slot) {
 	effect.rotation = rotation;
 	effect.emitter_size = emitter_size;
 	effect.spawn_multipliers = spawn_multipliers;
+	effect.amount_multiplier = amount_multiplier;
 	effect.hue_offset = hue_offset;
 	effect.overall_scale = overall_scale;
 	effect.noise_base_offset = noise_base_offset;
@@ -16572,8 +16575,10 @@ void tfx__update_effect(tfx_stage pm, tfxU32 index, tfxU32 parent_index) {
 
 	//Having no locations doesn't finish a user spawn effect, only expiring it does
 	bool waiting_for_locations = effect.state_flags & tfxEffectStateFlags_user_spawn_locations && !(effect.state_flags & tfxEmitterStateFlags_stop_spawning);
-	//Nothing alive because LoD held the spawns back isn't a gap to wait out, the camera can come back
-	if (effect.active_emitters == 0 && !waiting_for_locations && effect.lod_held_emitters == 0) {
+	//Holding spawning at 0 keeps looping/infinite effects alive across empty spawn gaps too
+	const bool amount_held = effect.amount_multiplier == 0.f && effect.spawning_emitters > 0;
+	//Nothing alive because LoD or amount_multiplier held the spawns back isn't a gap to wait out
+	if (effect.active_emitters == 0 && !waiting_for_locations && effect.lod_held_emitters == 0 && !amount_held) {
 		//The timeout only waits out spawn gaps, so an effect that can't spawn again goes now
 		effect.timeout_counter = effect.spawning_emitters == 0 ? effect.timeout + 1.f : effect.timeout_counter + (float)pm->frame_length;
 	}
@@ -16597,6 +16602,7 @@ typedef struct tfx_user_spawn_amount_source_s {
 	tfx_graph_t *base_amount;
 	tfx_graph_t *variation_amount;
 	tfx_graph_t *global_amount;
+	float amount_multiplier;
 	float single_amount;
 	float single_amount_variation;
 	float single_decay_amount;
@@ -16688,6 +16694,10 @@ tfxINTERNAL void tfx__set_user_spawn_decay_source(tfx_user_spawn_amount_source_t
 //particle and ribbon emitters, which only differ in the graphs they sample and where their runs are stored
 tfxINTERNAL double tfx__user_spawn_location_runs(tfx_user_spawn_locations_t *user_location_list, tfx_vector_t<tfx_user_spawn_run_t> *run_list, tfx_random_t *random, const tfx_user_spawn_amount_source_t *source, tfxU32 *run_start, tfxU32 *run_count) {
 	*run_start = run_list->current_size;
+	if (source->amount_multiplier <= 0.f) {
+		*run_count = 0;
+		return 0.0;
+	}
 	double total_weight = 0.0;
 	for (tfxU32 slot : user_location_list->active_slots) {
 		tfx_user_spawn_location_t &location = user_location_list->locations[slot];
@@ -16709,7 +16719,7 @@ tfxINTERNAL double tfx__user_spawn_location_runs(tfx_user_spawn_locations_t *use
 		const double location_age = source->loop_length > 0.f ? fmod(running_time, (double)source->loop_length) : running_time;
 		const float age = (float)location_age;
 		const double oscillator_time = location_age / 1000.0;
-		float global_amount = tfx__sample_multi_node_graph(source->global_amount, age, oscillator_time);
+		float global_amount = tfx__sample_multi_node_graph(source->global_amount, age, oscillator_time) * source->amount_multiplier;
 		float weight;
 		if (source->single) {
 			weight = single_burst ? (source->single_amount + tfx_RandomRangeZeroToMax(random, source->single_amount_variation)) * global_amount : 0.f;
@@ -17347,6 +17357,7 @@ tfxINTERNAL double tfx__user_spawn_location_weights(tfx_stage pm, tfx_spawn_work
 	source.base_amount = &graph_list.graphs[tfxEmitter_base_amount_index];
 	source.variation_amount = &graph_list.graphs[tfxEmitter_variation_amount_index];
 	source.global_amount = &library->graphs[parent->graph_list_index].graphs[tfxEffect_global_amount_index];
+	source.amount_multiplier = parent->amount_multiplier;
 	source.single_amount = (float)entry->shared_properties->spawn_amount;
 	source.single_amount_variation = (float)entry->shared_properties->spawn_amount_variation;
 	tfx__set_user_spawn_decay_source(&source, entry->shared_properties, (float)pm->frame_length);
@@ -17439,6 +17450,7 @@ tfxINTERNAL double tfx__user_spawn_ribbon_weights(tfx_ribbon_work_entry_t *entry
 	source.base_amount = &graph_list.graphs[tfxRibbon_base_amount_index];
 	source.variation_amount = &graph_list.graphs[tfxRibbon_variation_amount_index];
 	source.global_amount = &library->graphs[parent->graph_list_index].graphs[tfxEffect_global_amount_index];
+	source.amount_multiplier = parent->amount_multiplier;
 	source.single_amount = (float)entry->shared_properties->spawn_amount;
 	source.single_amount_variation = (float)entry->shared_properties->spawn_amount_variation;
 	tfx__set_user_spawn_decay_source(&source, entry->shared_properties, (float)entry->pm->frame_length);
@@ -17729,9 +17741,10 @@ tfxU32 tfx__new_sprites_needed(tfx_stage pm, tfx_spawn_work_entry_t *entry, tfxU
 	if (parent->lod_position >= 0.f) {
 		lod_amount = tfx__sample_lod_amount(&library->graphs[emitter.state_properties.graph_list_index].graphs[tfxEmitter_lod_amount_index], parent->lod_position);
 	}
-	const bool lod_lowered_amount = lod_amount < 1.f && emitter.spawn_quantity * global_amount > 0.0;
-	emitter.state_flags = lod_lowered_amount ? emitter.state_flags | tfxEmitterStateFlags_lod_held : emitter.state_flags & ~tfxEmitterStateFlags_lod_held;
-	global_amount *= lod_amount;
+	const float amount_scale = lod_amount * parent->amount_multiplier;
+	const bool amount_lowered = amount_scale < 1.f && emitter.spawn_quantity * global_amount > 0.0;
+	emitter.state_flags = amount_lowered ? emitter.state_flags | tfxEmitterStateFlags_lod_held : emitter.state_flags & ~tfxEmitterStateFlags_lod_held;
+	global_amount *= amount_scale;
 	emitter.spawn_quantity *= global_amount;
 
 	//An amount for this update rather than per second. User spawn locations add theirs to each location's weight instead
@@ -17743,7 +17756,7 @@ tfxU32 tfx__new_sprites_needed(tfx_stage pm, tfx_spawn_work_entry_t *entry, tfxU
 		const float max_rate = entry->properties->spawn_distance_max_rate;
 		distance_spawns = max_rate > 0.f ? tfx__Min(distance_spawns, max_rate * (float)pm->update_time) : distance_spawns;
 		distance_amount = (double)(distance_spawns * global_amount);
-		if (lod_amount < 1.f && distance_spawns > 0.f) {
+		if (amount_scale < 1.f && distance_spawns > 0.f) {
 			emitter.state_flags |= tfxEmitterStateFlags_lod_held;
 		}
 	}
@@ -17753,8 +17766,8 @@ tfxU32 tfx__new_sprites_needed(tfx_stage pm, tfx_spawn_work_entry_t *entry, tfxU
 	}
 
 	const bool single_decay = is_single && tfx__has_single_decay(shared_properties);
-	//A burst LoD cut to nothing still counts as fired, or it would go off whenever the camera came back
-	if (is_single && lod_lowered_amount && emitter.spawn_quantity < 1.0 && !single_decay && shared_properties->emission_type != tfxOtherEmitter) {
+	//A burst cut to nothing still counts as fired, or it would go off whenever the camera came back
+	if (is_single && amount_lowered && emitter.spawn_quantity < 1.0 && !single_decay && !entry->user_spawn_locations && shared_properties->emission_type != tfxOtherEmitter) {
 		emitter.state_flags |= tfxEmitterStateFlags_single_shot_done;
 		emitter.state_flags &= ~tfxEmitterStateFlags_lod_held;
 		emitter.spawn_quantity = 0;
@@ -17776,7 +17789,7 @@ tfxU32 tfx__new_sprites_needed(tfx_stage pm, tfx_spawn_work_entry_t *entry, tfxU
 		}
 		float burst_amount = 0.f;
 		if (emitter.single_decay_age == 0.f) {
-			burst_amount = match_grid_points ? tfx__grid_points_spawn_amount(emitter.library, emitter.state_properties, shared_properties, (float)emitter.spawn_quantity) : (float)emitter.spawn_quantity;
+			burst_amount = match_grid_points ? (amount_scale > 0.f ? tfx__grid_points_spawn_amount(emitter.library, emitter.state_properties, shared_properties, (float)emitter.spawn_quantity) : 0.f) : (float)emitter.spawn_quantity;
 		}
 		float frame_length = (float)pm->frame_length;
 		tfxU32 decay_amount = tfx__single_decay_spawn_amount((float)shared_properties->single_decay_amount * global_amount, emitter.single_decay_age, emitter.single_decay_age + frame_length, shared_properties->single_decay_time, shared_properties->single_decay_shape);
@@ -17882,17 +17895,18 @@ tfxU32 tfx__new_ribbons_needed(tfx_stage pm, tfx_ribbon_work_entry_t *entry, tfx
 	if (parent->lod_position >= 0.f) {
 		lod_amount = tfx__sample_lod_amount(&library->graphs[ribbon_emitter.state_properties.graph_list_index].graphs[tfxRibbon_lod_amount_index], parent->lod_position);
 	}
-	const bool lod_lowered_amount = lod_amount < 1.f && ribbon_emitter.spawn_quantity * global_amount > 0.0;
-	ribbon_emitter.state_flags = lod_lowered_amount ? ribbon_emitter.state_flags | tfxEmitterStateFlags_lod_held : ribbon_emitter.state_flags & ~tfxEmitterStateFlags_lod_held;
-	global_amount *= lod_amount;
+	const float amount_scale = lod_amount * parent->amount_multiplier;
+	const bool amount_lowered = amount_scale < 1.f && ribbon_emitter.spawn_quantity * global_amount > 0.0;
+	ribbon_emitter.state_flags = amount_lowered ? ribbon_emitter.state_flags | tfxEmitterStateFlags_lod_held : ribbon_emitter.state_flags & ~tfxEmitterStateFlags_lod_held;
+	global_amount *= amount_scale;
 	ribbon_emitter.spawn_quantity *= global_amount;
 
 	if (ribbon_emitter.state_flags & tfxEmitterStateFlags_single_shot_done || ribbon_emitter.state_flags & tfxEmitterStateFlags_stop_spawning) {
 		return 0;
 	}
 
-	//A burst LoD cut to nothing still counts as fired, or it would go off whenever the camera came back
-	if (ribbon_emitter.state_properties.shared_flags & tfxSharedEmitterPropertyFlags_single && lod_lowered_amount && ribbon_emitter.spawn_quantity < 1.0 && !tfx__has_single_decay(shared_properties)) {
+	//A burst cut to nothing still counts as fired, or it would go off whenever the camera came back
+	if (ribbon_emitter.state_properties.shared_flags & tfxSharedEmitterPropertyFlags_single && amount_lowered && ribbon_emitter.spawn_quantity < 1.0 && !entry->user_spawn_locations && !tfx__has_single_decay(shared_properties)) {
 		ribbon_emitter.state_flags |= tfxRibbonEmitterStateFlags_single_shot_done;
 		ribbon_emitter.state_flags &= ~tfxEmitterStateFlags_lod_held;
 		ribbon_emitter.spawn_quantity = 0;
@@ -26204,6 +26218,11 @@ void tfx_SetEffectSplatterMultiplier(tfx_stage pm, tfxEffectID effect_index, flo
 void tfx_SetEffectWeightMultiplier(tfx_stage pm, tfxEffectID effect_index, float weight) {
 	TFX_VALIDATE_EFFECT(pm, effect_index, );
 	pm->effects[tfx__effect_slot(effect_index)].spawn_multipliers.weight = weight;
+}
+
+void tfx_SetEffectAmountMultiplier(tfx_stage stage, tfxEffectID effect_id, float amount) {
+	TFX_VALIDATE_EFFECT(stage, effect_id, );
+	stage->effects[tfx__effect_slot(effect_id)].amount_multiplier = tfxMax(amount, 0.f);
 }
 
 void tfx_SetEffectOverallScale(tfx_stage pm, tfxEffectID effect_index, float overall_scale) {

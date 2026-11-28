@@ -3744,6 +3744,18 @@ stays until you change it. 1 is no change.
 tfxAPI void tfx_SetEffectWeightMultiplier(tfx_stage stage, tfxEffectID effect_id, float weight);
 
 /*
+Set the spawn amount multiplier of an effect. Multiplies on top of the effect's global amount graph and LoD for CPU particles, Run on GPU
+emitters, ribbons and user spawn locations. 1 is no change, negative values clamp to 0. Setting 0 stops spawning without timing out looping
+or infinite effects, so their particles and ribbons drain to zero work and resume when raised again; finite and single-shot effects still
+finish as usual. Values above 1 on Run on GPU emitters need ring capacity sized to match. Call it before tfx_UpdateStage, or once the
+update has completed (see the threading contract).
+* @param stage           A pointer to a tfx_stage_t where the effect is being managed
+* @param effect_id       The id of the effect, returned when you added it to the stage
+* @param amount          The multiplier on particle and ribbon spawn amounts from now on (1 is no change, 0 pauses spawning).
+*/
+tfxAPI void tfx_SetEffectAmountMultiplier(tfx_stage stage, tfxEffectID effect_id, float amount);
+
+/*
 Set the overall scale of an effect, a simple way to change its size. It replaces the effect's own overall scale graph from the next
 tfx_UpdateStage for the rest of the effect's life. Call it before tfx_UpdateStage, or once the update has completed (see the threading contract).
 * @param stage           A pointer to a tfx_stage_t where the effect is being managed.
