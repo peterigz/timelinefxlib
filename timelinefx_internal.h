@@ -5557,12 +5557,6 @@ typedef struct tfx_quaternion_s {
 tfxINTERNAL tfx_quaternion_t tfx__normalize_quaternion(tfx_quaternion_t * q);
 tfxINTERNAL tfx_quaternion_t tfx__quaternion_from_axis_angle(float x, float y, float z, float angle);
 
-//Note, has padding for the sake of alignment on GPU compute shaders
-typedef struct tfx_bounding_box_s {
-	tfx_vec3_t min_corner; float padding1;
-	tfx_vec3_t max_corner; float padding2;
-} tfx_bounding_box_t;
-
 const float tfxONE_DIV_255 = 1 / 255.f;
 
 typedef struct tfx_rgba8_s {
@@ -6440,7 +6434,6 @@ typedef struct TFX_ALIGN_AFFIX(16) tfx_effect_state_s {
 	tfx_vec3_t world_position;
 	tfx_vec3_t captured_position;
 	tfx_vec3_t local_rotations;
-	tfx_bounding_box_t bounding_box;
 
 	tfx_library library;
 	tfx_effect_descriptor source_effect;
@@ -6755,8 +6748,6 @@ typedef struct tfx_effect_descriptor_s {
 	tfx_str512_t path;
 	//Every effect and emitter in the library gets a unique id
 	tfxU32 uid;
-	//The max_radius of the emitter, taking into account all the particles that have spawned and active (editor only)
-	float max_radius;
 	//Index to sprite data settings stored in the effect library. 
 	tfxIndex sprite_data_settings_index;
 	//Index to preview camera settings stored in the effect library. Would like to move this at some point
