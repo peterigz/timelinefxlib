@@ -677,6 +677,18 @@ typedef struct tfx_instance_key_range_s {
 	tfxU32 gpu_instance_count;
 } tfx_instance_key_range_t;
 
+//One effect's CPU and GPU billboard ranges on a layer from the last update, see tfx_GetEffectInstanceRange and tfx_GetNextEffectInstanceRange
+typedef struct tfx_effect_instance_range_s {
+	tfxEffectID effect_id;
+	void *user_data;						//The effect's user data from tfx_SetEffectUserData or its template
+	tfxU32 sort_key;						//The sort key the frame was laid out with
+	float world_position[3];				//The effect's world position on the last update (for user spawn location / GPU effects this is the effect's origin, not its locations)
+	tfxU32 instance_start;					//CPU instances, an index into tfx_GetInstanceBuffer
+	tfxU32 instance_count;
+	tfxU32 gpu_instance_start;				//Run on GPU instances, written after the CPU ones in the same buffer
+	tfxU32 gpu_instance_count;
+} tfx_effect_instance_range_t;
+
 //The state of one GPU simulated particle that changes every update, one per pool slot
 typedef struct tfx_gpu_particle_hot_s {		//32 bytes
 	tfx_float32x3_t position;
@@ -3586,6 +3598,34 @@ This shares its loop index with tfx_GetNextInstanceBuffer, so don't interleave t
 tfxAPI bool tfx_GetNextInstanceKeyRange(tfx_stage stage, tfxU32 layer, tfx_instance_key_range_t *range);
 
 /*
+Get one effect's CPU and Run on GPU billboard ranges on a layer from the last update. Both starts index the stage's instance buffer
+(tfx_GetInstanceBuffer). Returns false with a zeroed out_range if the effect has expired or has no CPU or GPU billboards on that layer.
+For effects that spawn at user spawn locations (which includes every Run on GPU effect), world_position is the effect's origin rather than
+its locations' positions; track entity/room visibility yourself (or pause individual offscreen locations with tfx_PauseSpawnLocation for a
+fleet-wide shared effect). Waits for any in-flight stage update.
+* @param stage                    A pointer to an initialised tfx_stage_t.
+* @param effect_id                The id of the effect, returned when you added it to the stage
+* @param layer                    The layer to query, below tfx_GetLayerCount
+* @param out_range                Set to the effect's metadata and CPU/GPU instance ranges on this layer
+* @returns bool                   true if the effect has at least one CPU or GPU billboard on this layer, false otherwise
+*/
+tfxAPI bool tfx_GetEffectInstanceRange(tfx_stage stage, tfxEffectID effect_id, tfxU32 layer, tfx_effect_instance_range_t *out_range);
+
+/*
+Iterate each effect that has CPU or Run on GPU billboards on one layer, in layout order (by sort key, and depth when auto-ordering is on).
+Call it in a while loop until it returns false, calling tfx_ResetInstanceBufferLoopIndex before each layer. Effects added since the last
+update have zero counts and are skipped. Skipping an effect's draw slice leaves both instance buffers intact so re-entering view never blinks.
+For effects that spawn at user spawn locations (including Run on GPU effects), world_position is the effect's origin rather than its
+locations' positions. Shares its loop index with tfx_GetNextInstanceBuffer and tfx_GetNextInstanceKeyRange, so don't interleave them.
+Waits for any in-flight stage update.
+* @param stage                    A pointer to an initialised tfx_stage_t.
+* @param layer                    The layer to iterate, below tfx_GetLayerCount
+* @param out_range                Set to the next effect's metadata and CPU/GPU instance ranges on this layer
+* @returns bool                   true while there is another effect with billboards on this layer, false when done
+*/
+tfxAPI bool tfx_GetNextEffectInstanceRange(tfx_stage stage, tfxU32 layer, tfx_effect_instance_range_t *out_range);
+
+/*
 Set the roll of an effect in radians. Setting any of roll, pitch or yaw replaces the effect's three rotation graphs from the next tfx_UpdateStage
 for the rest of its life, and the two angles you didn't set keep the value they had (0 before the first update). Like the other effect setters,
 call it before tfx_UpdateStage, or once the update has completed (see the threading contract).
@@ -3816,14 +3856,13 @@ to calculate the state of particles between frames for smooth animation.
 tfxAPI tfx_animation_manager tfx_CreateAnimationManager(tfxU32 max_instances, tfxU32 initial_sprite_data_capacity);
 
 /*
-Set the callback that you can use to determine whether or not a tfx_animation_instance_t should be added to the next frame's render queue. You can use this
-to cull instances that are outside of the view frustum for example
+Alias of tfx_SetAnimationManagerCullCallback. Sets the callback used by tfx_UpdateAnimationManager to decide whether an animation instance
+should be added to the render queue (for example, frustum culling). The callback has signature
+bool(*)(tfx_animation_manager animation_manager, tfx_float32x3_t position, float radius, void *user_data), where position and radius are the
+instance's current-frame bounding sphere centre and radius in world space, already scaled by the instance's scale. Return true to render the
+instance or false to skip it for this frame.
 * @param animation_manager        A pointer to a tfx_animation_manager_t where the effect animation is being managed
-* @param callback                Pointer to the callback you want to use. It must have the following signature:
-								bool(*maybe_render_instance_callback(tfx_animation_manager animation_manager, tfx_animation_instance_t *instance, tfx_frame_meta_t *meta, void *user_data))
-								Values passed into the callback function are a pointer to the animation manager, a pointer to the instance being processed, a pointer to
-								the frame meta of the instance, this will contain the bounding box and radius of the instance from the current frame of the instance and a pointer
-								to any user data that you set that might contain the camera frustum that you want to check against.
+* @param callback                 The culling callback, or NULL to disable culling
 */
 tfxAPI void tfx_SetAnimationManagerInstanceCallback(tfx_animation_manager animation_manager, tfx_maybe_render_instance_callback maybe_render_instance_callback);
 
@@ -4217,9 +4256,11 @@ Returns true or false if the animation manager contains emitters that use animat
 tfxAPI bool tfx_HasAnimatedShapes(tfx_animation_manager animation_manager);
 
 /*
-Set the callback used by the animation manager to determin if an animation should be rendered or not
-* @param animation_manager        A pointer to a tfx_animation_manager_t to get the ribbon data from
-* @param callback 	              The function callback
+Set the callback used by tfx_UpdateAnimationManager to decide whether an animation instance should be rendered. The callback receives the
+instance's current-frame bounding sphere centre (position) and radius in world space, scaled by the instance's scale, along with the manager's
+user_data. Return true to add the instance to the render queue or false to skip it for this frame.
+* @param animation_manager        A pointer to a tfx_animation_manager_t
+* @param callback                 The culling callback, or NULL to disable culling
 */
 tfxAPI void tfx_SetAnimationManagerCullCallback(tfx_animation_manager animation_manager, tfx_maybe_render_instance_callback callback);
 

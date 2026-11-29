@@ -5776,6 +5776,8 @@ typedef struct tfx_effect_layer_s {
 	tfxU32 layer;
 	tfxU32 sprite_index_point;
 	tfxU32 layer_offset;						//Where this effect's instances start within the layer of the instance buffer
+	tfxU32 gpu_instance_start;					//Where this effect's Run on GPU instances start in the instance buffer
+	tfxU32 gpu_instance_count;
 	tfxU32 depth_starting_index;
 	tfxU32 current_depth_buffer_index;
 } tfx_effect_layer_t;
@@ -6621,6 +6623,7 @@ typedef struct tfx_gpu_particle_group_s {
 
 typedef struct tfx_gpu_group_order_s {
 	tfxU64 layer_and_sort_key;
+	tfxU32 parent_index;
 	tfxU32 group_index;
 } tfx_gpu_group_order_t;
 

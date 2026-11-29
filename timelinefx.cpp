@@ -10403,8 +10403,9 @@ void tfx_UpdateAnimationManager(tfx_animation_manager animation_manager, float e
 				}
 				animation_manager->instances_in_use[next_buffer].push_back(i);
 				if (animation_manager->maybe_render_instance_callback) {
-					tfx_vec3_t position = instance.position + metrics.frame_meta[0].bb_center_point;
-					if (!animation_manager->maybe_render_instance_callback(animation_manager, {position.x, position.y, position.z}, metrics.frame_meta[0].radius, animation_manager->user_data)) {
+					const tfx_vec3_t position = instance.position + metrics.frame_meta[0].bb_center_point * instance.scale;
+					const float radius = metrics.frame_meta[0].radius * fabsf(instance.scale);
+					if (!animation_manager->maybe_render_instance_callback(animation_manager, {position.x, position.y, position.z}, radius, animation_manager->user_data)) {
 						continue;
 					}
 				}
@@ -10441,8 +10442,9 @@ void tfx_UpdateAnimationManager(tfx_animation_manager animation_manager, float e
 			}
 			animation_manager->instances_in_use[next_buffer].push_back(i);
 			if (animation_manager->maybe_render_instance_callback) {
-				tfx_vec3_t position = instance.position + metrics.frame_meta[frame].bb_center_point;
-				if (!animation_manager->maybe_render_instance_callback(animation_manager, {position.x, position.y, position.z}, metrics.frame_meta[frame].radius, animation_manager->user_data)) {
+				const tfx_vec3_t position = instance.position + metrics.frame_meta[frame].bb_center_point * instance.scale;
+				const float radius = metrics.frame_meta[frame].radius * fabsf(instance.scale);
+				if (!animation_manager->maybe_render_instance_callback(animation_manager, {position.x, position.y, position.z}, radius, animation_manager->user_data)) {
 					continue;
 				}
 			}
@@ -11684,6 +11686,8 @@ tfxINTERNAL void tfx__build_stage_effect_emitters(tfx_stage pm, tfxEffectID effe
 		remaining_layers ^= lowest_layer_bit;
 		effect_layer.sprite_index_point = 0;
 		effect_layer.layer_offset = 0;
+		effect_layer.gpu_instance_start = 0;
+		effect_layer.gpu_instance_count = 0;
 		effect_layer.depth_starting_index = 0;
 		effect_layer.current_depth_buffer_index = 0;
 		effect_layer.depth_indexes[0].current_size = 0;
@@ -12143,6 +12147,8 @@ void tfx__simulate_effect_spawn(tfx_stage pm, tfx_effect_index_t effect_index, t
 		tfx_effect_layer_t &effect_layer = instance_data.layers.data[slot];
 		effect_layer.sprite_index_point = 0;
 		effect_layer.layer_offset = pm->layer_sizes[effect_layer.layer];
+		effect_layer.gpu_instance_start = 0;
+		effect_layer.gpu_instance_count = 0;
 	}
 	instance_data.instance_count = 0;
 
@@ -16069,6 +16075,8 @@ tfxINTERNAL void tfx__reset_effect_instance_data(tfx_effect_instance_data_t *ins
 		tfx_effect_layer_t &effect_layer = instance_data->layers.data[slot];
 		effect_layer.sprite_index_point = 0;
 		effect_layer.layer_offset = 0;
+		effect_layer.gpu_instance_start = 0;
+		effect_layer.gpu_instance_count = 0;
 		effect_layer.depth_starting_index = 0;
 		effect_layer.current_depth_buffer_index = 0;
 		effect_layer.depth_indexes[0].current_size = 0;
@@ -23222,6 +23230,9 @@ tfxINTERNAL int tfx__sort_gpu_group_order(const void *a, const void *b) {
 	if (first->layer_and_sort_key != second->layer_and_sort_key) {
 		return first->layer_and_sort_key < second->layer_and_sort_key ? -1 : 1;
 	}
+	if (first->parent_index != second->parent_index) {
+		return first->parent_index < second->parent_index ? -1 : 1;
+	}
 	return first->group_index < second->group_index ? -1 : first->group_index > second->group_index;
 }
 
@@ -23232,13 +23243,13 @@ tfxINTERNAL void tfx__order_gpu_groups(tfx_stage pm) {
 	for (tfxU32 group_index = 0; group_index != pm->gpu_groups.current_size; ++group_index) {
 		const tfx_gpu_particle_group_t &group = pm->gpu_groups[group_index];
 		if (group.emitter_index != tfxINVALID) {
-			pm->gpu_group_order.push_back({ ((tfxU64)group.layer << 32) | group.sort_key, group_index });
+			pm->gpu_group_order.push_back({ ((tfxU64)group.layer << 32) | group.sort_key, pm->emitters[group.emitter_index].parent_index, group_index });
 		}
 	}
 	qsort(pm->gpu_group_order.data, pm->gpu_group_order.current_size, sizeof(tfx_gpu_group_order_t), tfx__sort_gpu_group_order);
 }
 
-//Lays the GPU instances out after the CPU ones by layer then sort key, ring position i of a ring at instance_start + i
+//Lays the GPU instances out after the CPU ones by layer, sort key and effect, ring position i of a ring at instance_start + i
 void tfx__layout_gpu_instances(tfx_stage pm) {
 	if (pm->flags & tfxStageFlags_gpu_group_order_changed) {
 		tfx__order_gpu_groups(pm);
@@ -23261,6 +23272,12 @@ void tfx__layout_gpu_instances(tfx_stage pm) {
 					pm->gpu_key_ranges.push_back({ group.sort_key, running_start, 0 });
 				}
 				pm->gpu_key_ranges.back().count += group.current_size;
+				const tfx_particle_emitter_state_t &emitter = pm->emitters[group.emitter_index];
+				tfx_effect_layer_t &effect_layer = pm->effects[emitter.parent_index].instance_data.layers.data[emitter.layer_slot];
+				if (effect_layer.gpu_instance_count == 0) {
+					effect_layer.gpu_instance_start = running_start;
+				}
+				effect_layer.gpu_instance_count += group.current_size;
 			}
 			running_start += group.current_size;
 		}
@@ -26098,6 +26115,63 @@ bool tfx_GetNextInstanceKeyRange(tfx_stage pm, tfxU32 layer, tfx_instance_key_ra
 		pm->gpu_key_range_position++;
 	}
 	return true;
+}
+
+tfxINTERNAL void tfx__fill_effect_instance_range(tfx_stage stage, tfxEffectID effect_id, const tfx_effect_state_t &effect, tfxU32 sort_key, tfxU32 layer, const tfx_effect_layer_t *effect_layer, tfx_effect_instance_range_t *out_range) {
+	out_range->effect_id = effect_id;
+	out_range->user_data = effect.user_data;
+	out_range->sort_key = sort_key;
+	out_range->world_position[0] = effect.world_position.x;
+	out_range->world_position[1] = effect.world_position.y;
+	out_range->world_position[2] = effect.world_position.z;
+	out_range->instance_start = effect_layer->sprite_index_point ? stage->layer_start[layer] + effect_layer->layer_offset : 0;
+	out_range->instance_count = effect_layer->sprite_index_point;
+	out_range->gpu_instance_start = effect_layer->gpu_instance_start;
+	out_range->gpu_instance_count = effect_layer->gpu_instance_count;
+}
+
+bool tfx_GetEffectInstanceRange(tfx_stage stage, tfxEffectID effect_id, tfxU32 layer, tfx_effect_instance_range_t *out_range) {
+	TFX_ASSERT_HANDLE(stage);
+	TFX_ASSERT(layer < tfxLAYERS);
+	TFX_ASSERT(out_range);
+	memset(out_range, 0, sizeof(tfx_effect_instance_range_t));
+	tfx__wait_for_stage_update(stage);
+	TFX_VALIDATE_EFFECT(stage, effect_id, false);
+	TFX_ASSERT(!(stage->flags & tfxStageFlags_instances_not_written));	//The last update step didn't write instances, see tfx_UpdateStageSubStep
+	tfx__tip_library_freed(stage);
+	const tfx_effect_state_t &effect = stage->effects[tfx__effect_slot(effect_id)];
+	const tfx_effect_layer_t *effect_layer = tfx__find_effect_layer(effect.instance_data, layer);
+	if (!effect_layer || (effect_layer->sprite_index_point == 0 && effect_layer->gpu_instance_count == 0)) {
+		return false;
+	}
+	tfx__fill_effect_instance_range(stage, effect_id, effect, effect.sort_key, layer, effect_layer, out_range);
+	return true;
+}
+
+bool tfx_GetNextEffectInstanceRange(tfx_stage stage, tfxU32 layer, tfx_effect_instance_range_t *out_range) {
+	TFX_ASSERT_HANDLE(stage);
+	TFX_ASSERT(layer < tfxLAYERS);
+	TFX_ASSERT(out_range);
+	memset(out_range, 0, sizeof(tfx_effect_instance_range_t));
+	tfx__wait_for_stage_update(stage);
+	TFX_ASSERT(!(stage->flags & tfxStageFlags_instances_not_written));	//The last update step didn't write instances, see tfx_UpdateStageSubStep
+	tfx__tip_library_freed(stage);
+	if (stage->layer_sizes[layer] == 0 && stage->gpu_layer_count[layer] == 0) {
+		return false;
+	}
+	const tfx_vector_t<tfx_effect_index_t> &effects_in_use = stage->effects_in_use[stage->current_ebuff];
+	while (stage->effect_index_position < effects_in_use.current_size) {
+		const tfx_effect_index_t &effect_index = effects_in_use[stage->effect_index_position];
+		stage->effect_index_position++;
+		const tfx_effect_state_t &effect = stage->effects[effect_index.index];
+		const tfx_effect_layer_t *effect_layer = tfx__find_effect_layer(effect.instance_data, layer);
+		if (!effect_layer || (effect_layer->sprite_index_point == 0 && effect_layer->gpu_instance_count == 0)) {
+			continue;
+		}
+		tfx__fill_effect_instance_range(stage, tfx__effect_id(stage, effect_index.index), effect, effect_index.sort_key, layer, effect_layer, out_range);
+		return true;
+	}
+	return false;
 }
 
 tfxINTERNAL void tfx__override_effect_rotations(tfx_effect_state_t &effect) {
