@@ -1915,7 +1915,7 @@ stage are removed from that stage first, straight away and without waiting for a
 tfx_IsEffectExpired) and there's no need to expire them yourself. Effects from other libraries keep playing.
 The stage's instance buffer still holds the removed effects' last instances until its next tfx_UpdateStage, so update
 the stages you'll draw and upload their instances before you draw them again. On a frame where the timer didn't tick,
-or while paused, tfx_UpdateStage(stage, 0) is enough. Until then tfx_GetNextInstanceKeyRange and tfx_GetNextInstanceBuffer
+or while paused, tfx_UpdateStage(stage, 0) is enough. Until then tfx_GetNextInstanceKeyRange, tfx_GetNextEffectInstanceRange and tfx_GetNextInstanceBuffer
 already leave the removed effects out, so they no longer match the buffer, and the instance getters print a tip.
 Don't call this while a stage is updating on another thread: it completes each stage's
 in-flight work, but a new update mustn't start until it returns.
@@ -2150,7 +2150,8 @@ Two ways to synchronise before you read that data:
     you before returning, so you can call them directly after tfx_UpdateStage without calling
     tfx_CompleteStageWork first:
         tfx_GetInstanceBuffer, tfx_GetInstanceBufferByLayer, tfx_GetInstanceCount, tfx_GetInstanceCountByLayer,
-        tfx_GetNextInstanceBuffer, tfx_GetNextInstanceKeyRange, tfx_GetRibbonBuffers, tfx_HasRibbonsToDraw, tfx_NextRibbonDispatch,
+        tfx_GetNextInstanceBuffer, tfx_GetNextInstanceKeyRange, tfx_GetEffectInstanceRange, tfx_GetNextEffectInstanceRange,
+        tfx_GetRibbonBuffers, tfx_HasRibbonsToDraw, tfx_NextRibbonDispatch,
         tfx_GetRibbonBufferRequirements, tfx_CopyRibbonDataToStagingBuffers, tfx_GetGPUParticleFrame,
         tfx_GetGPUParticleStats, tfx_GetEffectGPUParticleStats, tfx_SetStageGPUSimulation, tfx_ClearStage and tfx_FreeStage.
 
@@ -3589,7 +3590,7 @@ Get the instances on one layer one sort key at a time (see tfx_SetEffectSortKey)
 tfx_ResetInstanceBufferLoopIndex before the next layer. Ranges come in key order, and each one holds two contiguous ranges of every effect sharing the key:
 its CPU instances, and the instances its Run on GPU emitters write after the CPU ones (see tfx_GetGPUParticleFrame). Bind the key's resources and draw the
 CPU range then the GPU range, so within a key and layer an effect's GPU particles draw over its CPU ones. Either range can be empty.
-This shares its loop index with tfx_GetNextInstanceBuffer, so don't interleave the two.
+This shares its loop index with tfx_GetNextInstanceBuffer and tfx_GetNextEffectInstanceRange, so don't interleave them.
 * @param stage                    A pointer to an initialised tfx_stage_t.
 * @param layer                    The layer to get the ranges for, below tfx_GetLayerCount
 * @param range                    Set to the key and its two ranges

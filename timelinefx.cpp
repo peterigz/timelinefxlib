@@ -26295,6 +26295,7 @@ void tfx_SetEffectWeightMultiplier(tfx_stage pm, tfxEffectID effect_index, float
 }
 
 void tfx_SetEffectAmountMultiplier(tfx_stage stage, tfxEffectID effect_id, float amount) {
+	TFX_ASSERT_HANDLE(stage);
 	TFX_VALIDATE_EFFECT(stage, effect_id, );
 	stage->effects[tfx__effect_slot(effect_id)].amount_multiplier = tfxMax(amount, 0.f);
 }
