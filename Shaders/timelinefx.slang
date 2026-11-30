@@ -1360,8 +1360,19 @@ TFX_BINDLESS_ACCESS void tfx_store_bounding_box(uint buffer_index, uint row, tfx
 
 //--- Billboard_draw
 
-//tfx_instance_t through the pipeline's vertex formats, one per instance
+//tfx_instance_t through the pipeline's vertex formats, one per instance. Fixed bindings pull instances from a storage buffer
+//instead of vertex attributes, so they drop the locations and semantics (or Slang's WGSL puts @location(0) on every field)
 struct tfx_billboard_input {
+#if defined(TFX_FIXED_BINDINGS)
+	float4 position;						//Stretch in w
+	float4 quaternion;						//r16g16b16a16_snorm
+	int2 size;								//r16g16_sint, because D3D, Metal and WebGPU have no sscaled formats
+	float4 alignment_hue;					//r8g8b8a8_snorm, the alignment in xyz and the hue in w, where 1 is 180 degrees
+	int2 intensity_gradient_map;			//r16g16_sint
+	float3 curved_alpha_life;				//r8g8b8a8_unorm
+	uint indexes;							//[gpu property index << 16 | capture flag << 15 | image frame in the low 13 bits]
+	uint captured_index;
+#else
 	[[vk::location(0)]] float4 position : POSITION;							//Stretch in w
 	[[vk::location(1)]] float4 quaternion : QUATERNION;						//r16g16b16a16_snorm
 	[[vk::location(2)]] int2 size : SIZE;									//r16g16_sint, because D3D, Metal and WebGPU have no sscaled formats
@@ -1370,6 +1381,7 @@ struct tfx_billboard_input {
 	[[vk::location(5)]] float3 curved_alpha_life : CURVED_ALPHA;			//r8g8b8a8_unorm
 	[[vk::location(6)]] uint indexes : INDEXES;								//[gpu property index << 16 | capture flag << 15 | image frame in the low 13 bits]
 	[[vk::location(7)]] uint captured_index : CAPTURED_INDEX;
+#endif
 };
 
 //Explicit locations, so the editor's GLSL fragment shaders can take the same varyings. Only the uv is interpolated, the rest is per instance
@@ -1395,6 +1407,15 @@ struct tfx_lit_billboard_output {
 	[[vk::location(8)]] nointerpolation float2 hue_coefficients : TEXCOORD8;
 };
 
+//Plain copy of tfx_billboard_output without I/O attributes, so lit vertex shaders never emit tfx_billboard_output as a non-IO WGSL struct
+struct tfx_billboard_vertex_data {
+	float4 position;
+	float2 uv;
+	uint2 indexes;
+	float4 intensity_curved_alpha_map;
+	float2 hue_coefficients;
+};
+
 //What the lit vertex shaders need of a billboard draw besides its outputs
 struct tfx_billboard_placement {
 	float3x3 rotation;
@@ -1404,9 +1425,19 @@ struct tfx_billboard_placement {
 	uint lighting;
 };
 
-//Everything but the position, which the live and baked billboards share
-tfx_billboard_output tfx_billboard_varyings(float4 clip_position, uint corner, tfx_image_data image, tfx_emitter_properties properties, float2 intensity_gradient_map, float3 curved_alpha_life, float hue) {
+tfx_billboard_output tfx_pack_billboard_output(tfx_billboard_vertex_data data) {
 	tfx_billboard_output output;
+	output.position = data.position;
+	output.uv = data.uv;
+	output.indexes = data.indexes;
+	output.intensity_curved_alpha_map = data.intensity_curved_alpha_map;
+	output.hue_coefficients = data.hue_coefficients;
+	return output;
+}
+
+//Everything but the position, which the live and baked billboards share
+tfx_billboard_vertex_data tfx_billboard_varyings_data(float4 clip_position, uint corner, tfx_image_data image, tfx_emitter_properties properties, float2 intensity_gradient_map, float3 curved_alpha_life, float hue) {
+	tfx_billboard_vertex_data output;
 	output.position = clip_position;
 	output.uv = float2((corner & 1u) != 0 ? image.uv.z : image.uv.x, (corner >> 1) != 0 ? image.uv.w : image.uv.y);
 	output.indexes = uint2(image.texture_array_index, (properties.color_ramp_indexes & 0xFFFFu) | (uint(saturate(properties.alpha_threshold) * 255.0 + 0.5) << 16));
@@ -1415,8 +1446,12 @@ tfx_billboard_output tfx_billboard_varyings(float4 clip_position, uint corner, t
 	return output;
 }
 
+tfx_billboard_output tfx_billboard_varyings(float4 clip_position, uint corner, tfx_image_data image, tfx_emitter_properties properties, float2 intensity_gradient_map, float3 curved_alpha_life, float hue) {
+	return tfx_pack_billboard_output(tfx_billboard_varyings_data(clip_position, corner, image, properties, intensity_gradient_map, curved_alpha_life, hue));
+}
+
 //The live billboard draw. Each instance is interpolated from its captured self in the previous buffer by the uniform buffer's timer_lerp
-tfx_billboard_output tfx_live_billboard(tfx_billboard_push push, tfx_billboard_input input, uint corner, out tfx_billboard_placement placement) {
+tfx_billboard_vertex_data tfx_live_billboard_data(tfx_billboard_push push, tfx_billboard_input input, uint corner, out tfx_billboard_placement placement) {
 	const tfx_view_uniforms camera = tfx_load_view(push.uniform_index);
 	const tfx_emitter_properties properties = tfx_load_emitter_properties(push.properties_index, (input.indexes >> 16) & 0xFFFFu);
 
@@ -1477,12 +1512,16 @@ tfx_billboard_output tfx_live_billboard(tfx_billboard_push push, tfx_billboard_i
 
 	//The sprite holds the animation frame only, the emitter's properties hold where its image starts
 	const tfx_image_data image = tfx_load_image_data(push.image_data_index, properties.start_frame_index + (input.indexes & 0x00001FFFu));
-	return tfx_billboard_varyings(clip_position, corner, image, properties, float2(input.intensity_gradient_map), input.curved_alpha_life, input.alignment_hue.w);
+	return tfx_billboard_varyings_data(clip_position, corner, image, properties, float2(input.intensity_gradient_map), input.curved_alpha_life, input.alignment_hue.w);
+}
+
+tfx_billboard_output tfx_live_billboard(tfx_billboard_push push, tfx_billboard_input input, uint corner, out tfx_billboard_placement placement) {
+	return tfx_pack_billboard_output(tfx_live_billboard_data(push, input, corner, placement));
 }
 
 tfx_billboard_output tfx_live_billboard(tfx_billboard_push push, tfx_billboard_input input, uint corner) {
 	tfx_billboard_placement placement;
-	return tfx_live_billboard(push, input, corner, placement);
+	return tfx_pack_billboard_output(tfx_live_billboard_data(push, input, corner, placement));
 }
 
 #if defined(TFX_FIXED_BINDINGS)
@@ -1503,7 +1542,7 @@ tfx_billboard_input tfx_unpack_billboard_input(tfx_instance instance) {
 
 //The baked billboard draw. tfx_sprite_playback has already interpolated, resolved the image frame with its start frame, and baked
 //the stretch into position.w, so nothing here reads a previous buffer
-tfx_billboard_output tfx_baked_billboard(tfx_baked_billboard_push push, tfx_billboard_input input, uint corner, out tfx_billboard_placement placement) {
+tfx_billboard_vertex_data tfx_baked_billboard_data(tfx_baked_billboard_push push, tfx_billboard_input input, uint corner, out tfx_billboard_placement placement) {
 	const tfx_view_uniforms camera = tfx_load_view(push.uniform_index);
 	const tfx_emitter_properties properties = tfx_load_emitter_properties(push.properties_index, (input.indexes >> 16) & 0xFFFFu);
 
@@ -1532,15 +1571,19 @@ tfx_billboard_output tfx_baked_billboard(tfx_baked_billboard_push push, tfx_bill
 	placement.lighting = properties.lighting;
 
 	const tfx_image_data image = tfx_load_image_data(push.image_data_index, input.indexes & 0x00001FFFu);
-	return tfx_billboard_varyings(clip_position, corner, image, properties, float2(input.intensity_gradient_map), input.curved_alpha_life, input.alignment_hue.w);
+	return tfx_billboard_varyings_data(clip_position, corner, image, properties, float2(input.intensity_gradient_map), input.curved_alpha_life, input.alignment_hue.w);
+}
+
+tfx_billboard_output tfx_baked_billboard(tfx_baked_billboard_push push, tfx_billboard_input input, uint corner, out tfx_billboard_placement placement) {
+	return tfx_pack_billboard_output(tfx_baked_billboard_data(push, input, corner, placement));
 }
 
 tfx_billboard_output tfx_baked_billboard(tfx_baked_billboard_push push, tfx_billboard_input input, uint corner) {
 	tfx_billboard_placement placement;
-	return tfx_baked_billboard(push, input, corner, placement);
+	return tfx_pack_billboard_output(tfx_baked_billboard_data(push, input, corner, placement));
 }
 
-tfx_lit_billboard_output tfx_lit_billboard(tfx_billboard_output output, uint corner, tfx_billboard_placement placement) {
+tfx_lit_billboard_output tfx_lit_billboard(tfx_billboard_vertex_data output, uint corner, tfx_billboard_placement placement) {
 	tfx_lit_billboard_output lit;
 	lit.position = output.position;
 	lit.uv = output.uv;
@@ -1721,12 +1764,20 @@ float3 tfx_sample_ribbon_shape(uint segments_index, int segment, uint segment_co
 
 //--- Ribbon_draw
 
-//tfx_ribbon_vertex_t through the pipeline's vertex formats
+//tfx_ribbon_vertex_t through the pipeline's vertex formats. Fixed bindings pull vertexes from a storage buffer
+//instead of vertex attributes, so they drop the locations and semantics (or Slang's WGSL puts @location(0) on every field)
 struct tfx_ribbon_input {
+#if defined(TFX_FIXED_BINDINGS)
+	float3 position;
+	uint segment_index;
+	float2 uv_offset_scale;
+	uint ribbon_index;
+#else
 	[[vk::location(0)]] float3 position : POSITION;
 	[[vk::location(1)]] uint segment_index : SEGMENT_INDEX;
 	[[vk::location(2)]] float2 uv_offset_scale : UV_OFFSET_SCALE;
 	[[vk::location(3)]] uint ribbon_index : RIBBON_INDEX;
+#endif
 };
 
 struct tfx_ribbon_output {
@@ -1757,9 +1808,22 @@ struct tfx_lit_ribbon_output {
 	[[vk::location(7)]] float2 hue_coefficients : TEXCOORD7;
 };
 
-tfx_ribbon_output tfx_ribbon_draw(tfx_ribbon_bucket_globals push, tfx_ribbon_input input) {
+//Plain copy of tfx_ribbon_output without I/O attributes, so lit ribbon vertex shaders never emit tfx_ribbon_output as a non-IO WGSL struct
+struct tfx_ribbon_vertex_data {
+	float4 position;
+	float3 tex_coord;
+	int3 texture_indexes;
+	float4 intensity_curved_alpha_map;
+#if !defined(TFX_FIXED_BINDINGS)
+	uint image_index;
+#endif
+	float ribbon_across;
+	float2 hue_coefficients;
+};
+
+tfx_ribbon_vertex_data tfx_ribbon_draw_data(tfx_ribbon_bucket_globals push, tfx_ribbon_input input) {
 	const tfx_view_uniforms camera = tfx_load_view(push.uniform_index);
-	tfx_ribbon_output output;
+	tfx_ribbon_vertex_data output;
 	output.position = mul(camera.projection, mul(camera.view, float4(input.position, 1.0)));
 	output.position.xy += float2(push.ndc_offset_x, push.ndc_offset_y) * output.position.w;
 
@@ -1805,6 +1869,21 @@ tfx_ribbon_output tfx_ribbon_draw(tfx_ribbon_bucket_globals push, tfx_ribbon_inp
 	output.intensity_curved_alpha_map = float4(sampled_intensity * ribbon_intensity_gradient_map.x, sampled_curved_alpha * ribbon_curved_alpha.x,
 		sampled_alpha_sharpness * ribbon_curved_alpha.y, sampled_gradient_map * ribbon_intensity_gradient_map.y);
 	output.hue_coefficients = tfx_hue_coefficients(hue_turns * 6.28318531, output.intensity_curved_alpha_map.x);
+	return output;
+}
+
+tfx_ribbon_output tfx_ribbon_draw(tfx_ribbon_bucket_globals push, tfx_ribbon_input input) {
+	const tfx_ribbon_vertex_data data = tfx_ribbon_draw_data(push, input);
+	tfx_ribbon_output output;
+	output.position = data.position;
+	output.tex_coord = data.tex_coord;
+	output.texture_indexes = data.texture_indexes;
+	output.intensity_curved_alpha_map = data.intensity_curved_alpha_map;
+#if !defined(TFX_FIXED_BINDINGS)
+	output.image_index = data.image_index;
+#endif
+	output.ribbon_across = data.ribbon_across;
+	output.hue_coefficients = data.hue_coefficients;
 	return output;
 }
 
@@ -1857,18 +1936,28 @@ float4 tfx_shade_particle(float3 tex_coord, int3 texture_indexes, float4 intensi
 	return tfx_premultiply(tfx_shade_particle_parts(tex_coord, texture_indexes, intensity_curved_alpha_map, hue_coefficients, image_index, color_ramp_texture_index, sampler_index));
 }
 
+tfx_particle_shade tfx_shade_billboard_fields(float2 uv, uint2 indexes, float4 intensity_curved_alpha_map, float2 hue_coefficients) {
+	const float3 tex_coord = float3(uv, float(indexes.x & 0xFFFFu));
+	const int3 texture_indexes = int3(int(indexes.y & 0xFFu), int((indexes.y >> 8) & 0xFFu), 0);
+	//The fixed bindings have no indexes to read, and the draw constants they'd come with are the vertex shader's
+#if defined(TFX_FIXED_BINDINGS)
+	return tfx_shade_particle_parts(tex_coord, texture_indexes, intensity_curved_alpha_map, hue_coefficients, 0, 0, 0);
+#else
+	const tfx_billboard_push push = tfx_billboard_entry_push();
+	return tfx_shade_particle_parts(tex_coord, texture_indexes, intensity_curved_alpha_map, hue_coefficients, indexes.x >> 16, push.color_ramp_texture_index, push.sampler_index);
+#endif
+}
+
 //A billboard pixel from its varyings, for tfx_billboard_fragment, tfx_billboard_cutout_fragment and a host's own billboard fragments
 [ForceInline]	//Or Slang's WGSL copies the varyings struct with @interpolate and no @location, which naga rejects
 tfx_particle_shade tfx_shade_billboard_parts(tfx_billboard_output input) {
-	const float3 tex_coord = float3(input.uv, float(input.indexes.x & 0xFFFFu));
-	const int3 texture_indexes = int3(int(input.indexes.y & 0xFFu), int((input.indexes.y >> 8) & 0xFFu), 0);
-	//The fixed bindings have no indexes to read, and the draw constants they'd come with are the vertex shader's
-#if defined(TFX_FIXED_BINDINGS)
-	return tfx_shade_particle_parts(tex_coord, texture_indexes, input.intensity_curved_alpha_map, input.hue_coefficients, 0, 0, 0);
-#else
-	const tfx_billboard_push push = tfx_billboard_entry_push();
-	return tfx_shade_particle_parts(tex_coord, texture_indexes, input.intensity_curved_alpha_map, input.hue_coefficients, input.indexes.x >> 16, push.color_ramp_texture_index, push.sampler_index);
-#endif
+	return tfx_shade_billboard_fields(input.uv, input.indexes, input.intensity_curved_alpha_map, input.hue_coefficients);
+}
+
+//Overload for lit billboard fragments so they don't construct a local tfx_billboard_output, which Slang's WGSL stamps with duplicate @location(0)
+[ForceInline]	//For WGSL, see tfx_shade_billboard_parts
+tfx_particle_shade tfx_shade_billboard_parts(tfx_lit_billboard_output input) {
+	return tfx_shade_billboard_fields(input.uv, input.indexes, input.intensity_curved_alpha_map, input.hue_coefficients);
 }
 
 //Below this many pixels across, a ribbon starts dropping fragments because the rasteriser only covers pixels whose centre falls
@@ -1878,6 +1967,16 @@ static const float tfx_min_ribbon_pixels = 1.5;
 //A ribbon pixel from its varyings, for tfx_ribbon_fragment, tfx_ribbon_cutout_fragment and a host's own ribbon fragments
 [ForceInline]	//For WGSL, see tfx_shade_billboard_parts
 tfx_particle_shade tfx_shade_ribbon_parts(tfx_ribbon_output input) {
+#if defined(TFX_FIXED_BINDINGS)
+	return tfx_shade_particle_parts(input.tex_coord, input.texture_indexes, input.intensity_curved_alpha_map, input.hue_coefficients, 0, 0, 0);
+#else
+	const tfx_ribbon_bucket_globals push = tfx_ribbon_push_constants;
+	return tfx_shade_particle_parts(input.tex_coord, input.texture_indexes, input.intensity_curved_alpha_map, input.hue_coefficients, input.image_index, push.color_ramp_texture_index, push.sampler_index);
+#endif
+}
+
+[ForceInline]	//For WGSL, see tfx_shade_billboard_parts
+tfx_particle_shade tfx_shade_ribbon_parts(tfx_lit_ribbon_output input) {
 #if defined(TFX_FIXED_BINDINGS)
 	return tfx_shade_particle_parts(input.tex_coord, input.texture_indexes, input.intensity_curved_alpha_map, input.hue_coefficients, 0, 0, 0);
 #else
@@ -4928,7 +5027,7 @@ tfx_billboard_output tfx_billboard_vertex(tfx_billboard_input input, uint vertex
 tfx_lit_billboard_output tfx_billboard_lit_vertex(uint vertex_id : SV_VertexID, uint instance_id : SV_InstanceID) {
 	const uint corner = tfx_quad_indexes[vertex_id];
 	tfx_billboard_placement placement;
-	const tfx_billboard_output output = tfx_live_billboard(tfx_billboard_entry_push(), tfx_unpack_billboard_input(tfx_load_draw_instance(instance_id)), corner, placement);
+	const tfx_billboard_vertex_data output = tfx_live_billboard_data(tfx_billboard_entry_push(), tfx_unpack_billboard_input(tfx_load_draw_instance(instance_id)), corner, placement);
 	return tfx_lit_billboard(output, corner, placement);
 }
 #else
@@ -4936,7 +5035,7 @@ tfx_lit_billboard_output tfx_billboard_lit_vertex(uint vertex_id : SV_VertexID, 
 tfx_lit_billboard_output tfx_billboard_lit_vertex(tfx_billboard_input input, uint vertex_id : SV_VertexID) {
 	const uint corner = tfx_quad_indexes[vertex_id];
 	tfx_billboard_placement placement;
-	const tfx_billboard_output output = tfx_live_billboard(tfx_billboard_entry_push(), input, corner, placement);
+	const tfx_billboard_vertex_data output = tfx_live_billboard_data(tfx_billboard_entry_push(), input, corner, placement);
 	return tfx_lit_billboard(output, corner, placement);
 }
 #endif
@@ -4966,7 +5065,7 @@ tfx_billboard_output tfx_billboard_baked_vertex(tfx_billboard_input input, uint 
 tfx_lit_billboard_output tfx_billboard_baked_lit_vertex(uint vertex_id : SV_VertexID, uint instance_id : SV_InstanceID) {
 	const uint corner = tfx_quad_indexes[vertex_id];
 	tfx_billboard_placement placement;
-	const tfx_billboard_output output = tfx_baked_billboard(tfx_baked_billboard_entry_push(), tfx_unpack_billboard_input(tfx_load_draw_instance(instance_id)), corner, placement);
+	const tfx_billboard_vertex_data output = tfx_baked_billboard_data(tfx_baked_billboard_entry_push(), tfx_unpack_billboard_input(tfx_load_draw_instance(instance_id)), corner, placement);
 	return tfx_lit_billboard(output, corner, placement);
 }
 #else
@@ -4974,7 +5073,7 @@ tfx_lit_billboard_output tfx_billboard_baked_lit_vertex(uint vertex_id : SV_Vert
 tfx_lit_billboard_output tfx_billboard_baked_lit_vertex(tfx_billboard_input input, uint vertex_id : SV_VertexID) {
 	const uint corner = tfx_quad_indexes[vertex_id];
 	tfx_billboard_placement placement;
-	const tfx_billboard_output output = tfx_baked_billboard(tfx_baked_billboard_entry_push(), input, corner, placement);
+	const tfx_billboard_vertex_data output = tfx_baked_billboard_data(tfx_baked_billboard_entry_push(), input, corner, placement);
 	return tfx_lit_billboard(output, corner, placement);
 }
 #endif
@@ -5016,7 +5115,7 @@ struct tfx_lit_ribbon_input {
 };
 
 tfx_lit_ribbon_output tfx_lit_ribbon(tfx_ribbon_bucket_globals push, tfx_ribbon_input input, uint packed_normal) {
-	const tfx_ribbon_output output = tfx_ribbon_draw(push, input);
+	const tfx_ribbon_vertex_data output = tfx_ribbon_draw_data(push, input);
 	tfx_lit_ribbon_output lit;
 	lit.position = output.position;
 	lit.tex_coord = output.tex_coord;
@@ -5087,7 +5186,7 @@ float4 tfx_billboard_cutout_fragment(tfx_billboard_output input) : SV_Target {
 
 [shader("fragment")]
 float4 tfx_billboard_lit_fragment(tfx_lit_billboard_output input) : SV_Target {
-	tfx_particle_shade shade = tfx_shade_billboard_parts(tfx_unlit_billboard(input));
+	tfx_particle_shade shade = tfx_shade_billboard_parts(input);
 	shade.color = tfx_light_particle(tfx_lit_billboard_view(), shade.color, tfx_lit_billboard_normal(input), input.lighting);
 	return tfx_premultiply(shade);
 }
@@ -5098,7 +5197,7 @@ float4 tfx_billboard_lit_fragment(tfx_lit_billboard_output input) : SV_Target {
 
 [shader("fragment")]
 float4 tfx_billboard_lit_cutout_fragment(tfx_lit_billboard_output input) : SV_Target {
-	const tfx_particle_shade shade = tfx_shade_billboard_parts(tfx_unlit_billboard(input));
+	const tfx_particle_shade shade = tfx_shade_billboard_parts(input);
 	if (shade.alpha < float(input.indexes.y >> 16) * (1.0 / 255.0)) discard;
 	return float4(tfx_light_particle(tfx_lit_billboard_view(), shade.color, tfx_lit_billboard_normal(input), input.lighting), 1.0);
 }
@@ -5130,7 +5229,7 @@ float4 tfx_ribbon_cutout_fragment(tfx_ribbon_output input) : SV_Target {
 
 [shader("fragment")]
 float4 tfx_ribbon_lit_fragment(tfx_lit_ribbon_output input) : SV_Target {
-	tfx_particle_shade shade = tfx_shade_ribbon_parts(tfx_unlit_ribbon(input));
+	tfx_particle_shade shade = tfx_shade_ribbon_parts(input);
 	shade.color = tfx_light_particle(tfx_lit_ribbon_view(), shade.color, tfx_safe_normalize(input.normal), input.lighting);
 	return tfx_premultiply(shade) * tfx_thin_ribbon_fade(input.ribbon_across);
 }
@@ -5141,7 +5240,7 @@ float4 tfx_ribbon_lit_fragment(tfx_lit_ribbon_output input) : SV_Target {
 
 [shader("fragment")]
 float4 tfx_ribbon_lit_cutout_fragment(tfx_lit_ribbon_output input) : SV_Target {
-	const tfx_particle_shade shade = tfx_shade_ribbon_parts(tfx_unlit_ribbon(input));
+	const tfx_particle_shade shade = tfx_shade_ribbon_parts(input);
 	if (shade.alpha * tfx_thin_ribbon_fade(input.ribbon_across) < float(input.texture_indexes.z) * (1.0 / 255.0)) discard;
 	return float4(tfx_light_particle(tfx_lit_ribbon_view(), shade.color, tfx_safe_normalize(input.normal), input.lighting), 1.0);
 }

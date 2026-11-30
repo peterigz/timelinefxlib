@@ -24798,7 +24798,9 @@ void tfx__join_thread(pthread_t *thread_handle) {
 }
 
 unsigned int tfx_HardwareConcurrency(void) {
-#ifdef _SC_NPROCESSORS_ONLN
+#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
+	return 1;
+#elif defined(_SC_NPROCESSORS_ONLN)
 	long count = sysconf(_SC_NPROCESSORS_ONLN);
 	return (count > 0) ? (unsigned int)count : 0;
 #else
@@ -24841,7 +24843,7 @@ tfx_context tfx_BeginTimelineFX(int max_threads, size_t memory_pool_size, const 
 		}
 		tfxCurrentContext->allocation_callbacks = *allocation_callbacks;
 	}
-	tfxNumberOfThreadsInAdditionToMain = max_threads = tfxMin(max_threads - 1 < 0 ? 0 : max_threads - 1, (int)tfx_HardwareConcurrency() - 1);
+	tfxNumberOfThreadsInAdditionToMain = max_threads = tfxMin(max_threads - 1 < 0 ? 0 : max_threads - 1, (int)tfx_HardwareConcurrencySafe() - 1);
 	tfx_ResumeTimelineFX();
 	tfx__initialise_graph_indexes();
 	return tfxCurrentContext;

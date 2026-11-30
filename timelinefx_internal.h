@@ -994,12 +994,16 @@ static inline tfx_header *tfx__find_free_block(tfx_allocator *allocator, tfx_siz
 #if defined(TFX_ALLOCATOR_IMPLEMENTATION)
 
 //Definitions
+//Distance from the user allocation pointer (block + tfx__BLOCK_POINTER_OFFSET) to the remote extension (block + sizeof(tfx_header)):
+//equals sizeof(void*) * 2 (16 on 64-bit, 8 on 32-bit / wasm32)
+#define tfx__BLOCK_EXTENSION_OFFSET (sizeof(tfx_header) - tfx__BLOCK_POINTER_OFFSET)
+
 tfxAPI void* tfx_BlockUserExtensionPtr(const tfx_header *block) {
 	return (char*)block + sizeof(tfx_header);
 }
 
 tfxAPI void* tfx_AllocationFromExtensionPtr(const void *block) {
-	return (void*)((char*)block - tfx__MINIMUM_BLOCK_SIZE);
+	return (void*)((char*)block - tfx__BLOCK_EXTENSION_OFFSET);
 }
 
 tfx_allocator *tfx_InitialiseAllocator(void *memory) {
@@ -1486,12 +1490,12 @@ void *tfx_AllocateRemote(tfx_allocator *allocator, tfx_size remote_size) {
 	TFX_ASSERT(allocator->minimum_allocation_size > 0);
 	remote_size = tfx__Max(remote_size, allocator->minimum_allocation_size);
 	void* allocation = tfx__allocate(allocator, (remote_size / allocator->minimum_allocation_size) * (allocator->block_extension_size + tfx__BLOCK_POINTER_OFFSET), remote_size);
-	return allocation ? (char*)allocation + tfx__MINIMUM_BLOCK_SIZE : 0;
+	return allocation ? (char*)allocation + tfx__BLOCK_EXTENSION_OFFSET : 0;
 }
 
 
 int tfx_FreeRemote(tfx_allocator *allocator, void* block_extension) {
-	void *allocation = (char*)block_extension - tfx__MINIMUM_BLOCK_SIZE;
+	void *allocation = (char*)block_extension - tfx__BLOCK_EXTENSION_OFFSET;
 	return tfx_Free(allocator, allocation);
 }
 
@@ -1744,9 +1748,9 @@ tfxINTERNAL inline tfxU32 tfx_Millisecs(void) {
 #else
 tfxINTERNAL inline tfxU32 tfx_Millisecs(void) {
 	struct timespec now;
-	clock_gettime(CLOCK_REALTIME, &now);
-	long m = now.tv_sec * 1000 + now.tv_nsec / 1000000;
-	return (tfxU32)m;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	tfxU64 milliseconds = (tfxU64)now.tv_sec * 1000ull + (tfxU64)(now.tv_nsec / 1000000);
+	return (tfxU32)milliseconds;
 }
 #endif
 
@@ -2437,12 +2441,17 @@ Also fixed a bug in atan2 function where x <= y
 
 tfxINTERNAL inline tfxWideFloat tfxWideFastSqrt(tfxWideFloat squared)
 {
+#ifdef __wasm__
+	//WASM SIMD128 has native f32x4.sqrt but emulates _mm_rsqrt_ps as 1 / sqrt
+	return tfxWideSqrt(squared);
+#else
 	//    static int csr = 0;
 	//#if defined(tfxX86)
 		//if (!csr) csr = _mm_getcsr() | 0x8040; //DAZ,FTZ (divide by zero=0)
 		//_mm_setcsr(csr);
 	//#endif
 	return tfxWideMul(tfxWideRSqrt(squared), squared);
+#endif
 }
 
 /*
@@ -5174,7 +5183,7 @@ tfxINTERNAL inline void tfx__remove_queue_work(tfx_queue_processor_t *thread_pro
 #define tfxDENORMAL_FLUSH_BITS 0x8040
 
 tfxINTERNAL inline tfxU32 tfx__begin_flush_denormals() {
-#ifdef tfxX86
+#if defined(tfxX86) && !defined(__wasm__)
 	tfxU32 previous_control_state = _mm_getcsr();
 	if ((previous_control_state & tfxDENORMAL_FLUSH_BITS) != tfxDENORMAL_FLUSH_BITS) {
 		_mm_setcsr(previous_control_state | tfxDENORMAL_FLUSH_BITS);
@@ -5182,13 +5191,13 @@ tfxINTERNAL inline tfxU32 tfx__begin_flush_denormals() {
 	return previous_control_state;
 #else
 	//AArch64 has an equivalent FPCR.FZ bit, but its implementations handle subnormals in hardware
-	//without the x86 penalty, so there is nothing here to buy.
+	//without the x86 penalty, so there is nothing here to buy. WASM has no MXCSR register.
 	return 0;
 #endif
 }
 
 tfxINTERNAL inline void tfx__end_flush_denormals(tfxU32 previous_control_state) {
-#ifdef tfxX86
+#if defined(tfxX86) && !defined(__wasm__)
 	if ((previous_control_state & tfxDENORMAL_FLUSH_BITS) != tfxDENORMAL_FLUSH_BITS) {
 		_mm_setcsr(previous_control_state);
 	}

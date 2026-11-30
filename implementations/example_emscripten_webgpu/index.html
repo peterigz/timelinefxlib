@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<title>TimelineFX WebGPU Example</title>
+	<style>
+		* { box-sizing: border-box; margin: 0; padding: 0; }
+		html, body {
+			width: 100%;
+			height: 100%;
+			overflow: hidden;
+			background: #0d1017;
+			color: #e6ebf5;
+			font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+		}
+		#canvas {
+			display: block;
+			width: 100vw;
+			height: 100vh;
+		}
+		#hud {
+			position: fixed;
+			top: 12px;
+			left: 12px;
+			right: 12px;
+			display: flex;
+			flex-wrap: wrap;
+			justify-content: space-between;
+			gap: 8px;
+			pointer-events: none;
+			font-size: 13px;
+			line-height: 1.4;
+		}
+		.pill {
+			background: rgba(13, 16, 23, 0.78);
+			border: 1px solid rgba(255, 255, 255, 0.12);
+			border-radius: 6px;
+			padding: 6px 10px;
+			backdrop-filter: blur(6px);
+		}
+		#fallback {
+			position: fixed;
+			inset: 0;
+			display: none;
+			align-items: center;
+			justify-content: center;
+			padding: 24px;
+			text-align: center;
+			background: #0d1017;
+			font-size: 16px;
+			line-height: 1.6;
+		}
+	</style>
+</head>
+<body>
+	<canvas id="canvas"></canvas>
+	<div id="hud">
+		<div id="status" class="pill">Loading TimelineFX WebGPU...</div>
+		<div class="pill">Space: burst &middot; O: orbit &middot; L: reload 2nd lib &middot; B: bloom/tonemap &middot; Wheel: zoom</div>
+	</div>
+	<div id="fallback"></div>
+	<script>
+		if (!navigator.gpu) {
+			var fallback = document.getElementById("fallback");
+			fallback.textContent = "WebGPU is not available in this browser. Try a recent version of Chrome, Edge, Firefox, or Safari.";
+			fallback.style.display = "flex";
+			document.getElementById("status").textContent = "WebGPU unavailable";
+			var Module = { noInitialRun: true };
+		} else {
+			var Module = {
+				print: function(text) { console.log(text); },
+				printErr: function(text) { console.error(text); },
+				onAbort: function(what) {
+					var fallback = document.getElementById("fallback");
+					fallback.textContent = "TimelineFX WebGPU aborted: " + what;
+					fallback.style.display = "flex";
+				}
+			};
+		}
+	</script>
+	{{{ SCRIPT }}}
+</body>
+</html>

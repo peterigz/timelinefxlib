@@ -18,7 +18,11 @@ set(TFX_IMPL_COMMON_SOURCE
 
 function(tfx_example_target target_name)
 	target_include_directories(${target_name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${TFX_LIBRARY_FOLDER})
-	target_compile_definitions(${target_name} PRIVATE TFX_IMPL_KTX2_ZSTD TFX_EXAMPLE_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
+	if (EMSCRIPTEN)
+		target_compile_definitions(${target_name} PRIVATE TFX_IMPL_KTX2_ZSTD TFX_EXAMPLE_ROOT="/assets")
+	else()
+		target_compile_definitions(${target_name} PRIVATE TFX_IMPL_KTX2_ZSTD TFX_EXAMPLE_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
+	endif()
 	if (MSVC)
 		target_compile_definitions(${target_name} PRIVATE _CRT_SECURE_NO_WARNINGS)
 	endif()
@@ -27,7 +31,11 @@ function(tfx_example_target target_name)
 endfunction()
 
 # Every shader the examples use is built from the library's one Slang source
-find_program(TFX_SLANGC slangc HINTS "$ENV{VULKAN_SDK}/Bin")
+if (EMSCRIPTEN)
+	find_program(TFX_SLANGC slangc HINTS "$ENV{VULKAN_SDK}/Bin" NO_CMAKE_FIND_ROOT_PATH)
+else()
+	find_program(TFX_SLANGC slangc HINTS "$ENV{VULKAN_SDK}/Bin")
+endif()
 set(TFX_SHADER_SOURCE ${TFX_LIBRARY_FOLDER}/Shaders/timelinefx.slang)
 if (NOT TFX_SLANGC)
 	message(FATAL_ERROR "slangc wasn't found. It comes with the Vulkan SDK, or with a Slang release from github.com/shader-slang/slang, put its bin folder on the PATH or set TFX_SLANGC to slangc")
@@ -378,9 +386,43 @@ if (TFX_EXAMPLE_VULKAN)
 endif()
 
 # Off unless asked for, because it downloads wgpu-native's prebuilt release and needs GLFW. The fixed bindings as WGSL, each entry
-# point keeping its own name
+# point keeping its own name. Shared with the Emscripten browser example below
 option(TFX_EXAMPLE_WEBGPU "Build the WebGPU example with wgpu-native and GLFW" OFF)
-if (TFX_EXAMPLE_WEBGPU)
+if (TFX_EXAMPLE_WEBGPU OR EMSCRIPTEN)
+	set(TFX_WEBGPU_SHADER_FOLDER ${CMAKE_CURRENT_BINARY_DIR}/webgpu_shaders)
+	set(TFX_WEBGPU_ENTRY_POINTS
+		simulate_particles
+		tfx_billboard_vertex
+		tfx_billboard_baked_vertex
+		tfx_billboard_fragment
+		tfx_ribbon_compute
+		tfx_ribbon_vertex
+		tfx_ribbon_fragment
+		tfx_billboard_cutout_fragment
+		tfx_billboard_lit_vertex
+		tfx_billboard_lit_fragment
+		tfx_billboard_lit_cutout_fragment
+		tfx_ribbon_cutout_fragment
+		tfx_ribbon_lit_vertex
+		tfx_ribbon_lit_fragment
+		tfx_ribbon_lit_cutout_fragment
+		tfx_sprite_playback
+		tfx_ribbon_playback
+	)
+	set(TFX_WEBGPU_SHADERS)
+	foreach(entry_point ${TFX_WEBGPU_ENTRY_POINTS})
+		set(shader_output ${TFX_WEBGPU_SHADER_FOLDER}/${entry_point}.wgsl)
+		add_custom_command(OUTPUT ${shader_output}
+			COMMAND ${CMAKE_COMMAND} -E make_directory ${TFX_WEBGPU_SHADER_FOLDER}
+			COMMAND ${TFX_SLANGC} ${TFX_SHADER_SOURCE} -entry ${entry_point} -target wgsl -D TFX_FIXED_BINDINGS -D TFX_ENTRY_${entry_point} -o ${shader_output}
+			DEPENDS ${TFX_SHADER_SOURCE}
+			COMMENT "Compiling ${entry_point} for WebGPU")
+		list(APPEND TFX_WEBGPU_SHADERS ${shader_output})
+	endforeach()
+	add_custom_target(tfx_webgpu_shaders DEPENDS ${TFX_WEBGPU_SHADERS})
+endif()
+
+if (TFX_EXAMPLE_WEBGPU AND NOT EMSCRIPTEN)
 	tfx_example_require_glfw()
 	set(TFX_WGPU_NATIVE_DIR "" CACHE PATH "An unzipped wgpu-native release holding include/webgpu and lib, downloaded when empty")
 	set(wgpu_native_folder ${TFX_WGPU_NATIVE_DIR})
@@ -423,38 +465,6 @@ if (TFX_EXAMPLE_WEBGPU)
 			INTERFACE_COMPILE_DEFINITIONS WGPU_SHARED_LIBRARY)
 	endif()
 
-	set(TFX_WEBGPU_SHADER_FOLDER ${CMAKE_CURRENT_BINARY_DIR}/webgpu_shaders)
-	set(TFX_WEBGPU_ENTRY_POINTS
-		simulate_particles
-		tfx_billboard_vertex
-		tfx_billboard_baked_vertex
-		tfx_billboard_fragment
-		tfx_ribbon_compute
-		tfx_ribbon_vertex
-		tfx_ribbon_fragment
-		tfx_billboard_cutout_fragment
-		tfx_billboard_lit_vertex
-		tfx_billboard_lit_fragment
-		tfx_billboard_lit_cutout_fragment
-		tfx_ribbon_cutout_fragment
-		tfx_ribbon_lit_vertex
-		tfx_ribbon_lit_fragment
-		tfx_ribbon_lit_cutout_fragment
-		tfx_sprite_playback
-		tfx_ribbon_playback
-	)
-	set(TFX_WEBGPU_SHADERS)
-	foreach(entry_point ${TFX_WEBGPU_ENTRY_POINTS})
-		set(shader_output ${TFX_WEBGPU_SHADER_FOLDER}/${entry_point}.wgsl)
-		add_custom_command(OUTPUT ${shader_output}
-			COMMAND ${CMAKE_COMMAND} -E make_directory ${TFX_WEBGPU_SHADER_FOLDER}
-			COMMAND ${TFX_SLANGC} ${TFX_SHADER_SOURCE} -entry ${entry_point} -target wgsl -D TFX_FIXED_BINDINGS -D TFX_ENTRY_${entry_point} -o ${shader_output}
-			DEPENDS ${TFX_SHADER_SOURCE}
-			COMMENT "Compiling ${entry_point} for WebGPU")
-		list(APPEND TFX_WEBGPU_SHADERS ${shader_output})
-	endforeach()
-	add_custom_target(tfx_webgpu_shaders DEPENDS ${TFX_WEBGPU_SHADERS})
-
 	add_executable(example_glfw_webgpu
 		${CMAKE_CURRENT_SOURCE_DIR}/example_glfw_webgpu/main.cpp
 		${CMAKE_CURRENT_SOURCE_DIR}/example_scene.cpp
@@ -475,6 +485,39 @@ if (TFX_EXAMPLE_WEBGPU)
 		add_custom_command(TARGET example_glfw_webgpu POST_BUILD
 			COMMAND ${CMAKE_COMMAND} -E copy_if_different ${wgpu_native_folder}/lib/wgpu_native.dll $<TARGET_FILE_DIR:example_glfw_webgpu>)
 	endif()
+endif()
+
+# Built automatically when configured with emcmake. Single-threaded WASM SIMD128 with Dawn's webgpu.h Emscripten port
+if (EMSCRIPTEN)
+	set(TFX_EMSCRIPTEN_SHELL ${CMAKE_CURRENT_SOURCE_DIR}/example_emscripten_webgpu/index.html)
+	add_executable(example_emscripten_webgpu
+		${CMAKE_CURRENT_SOURCE_DIR}/example_emscripten_webgpu/main.cpp
+		${CMAKE_CURRENT_SOURCE_DIR}/example_scene.cpp
+		${CMAKE_CURRENT_SOURCE_DIR}/example_scene.h
+		${CMAKE_CURRENT_SOURCE_DIR}/tfx_impl_webgpu.cpp
+		${CMAKE_CURRENT_SOURCE_DIR}/tfx_impl_webgpu.h
+		${TFX_IMPL_COMMON_SOURCE}
+		${TFX_LIBRARY_SOURCE}
+	)
+	tfx_example_target(example_emscripten_webgpu)
+	add_dependencies(example_emscripten_webgpu tfx_webgpu_shaders)
+	target_compile_definitions(example_emscripten_webgpu PRIVATE TFX_EXAMPLE_SHADER_FOLDER="/shaders")
+	target_compile_options(example_emscripten_webgpu PRIVATE -msimd128 -msse4.1 --use-port=emdawnwebgpu)
+	target_link_options(example_emscripten_webgpu PRIVATE
+		--use-port=emdawnwebgpu
+		-sALLOW_MEMORY_GROWTH=1
+		-sINITIAL_MEMORY=67108864
+		-sSTACK_SIZE=1048576
+		"SHELL:--shell-file \"${TFX_EMSCRIPTEN_SHELL}\""
+		"SHELL:--preload-file \"${TFX_WEBGPU_SHADER_FOLDER}@/shaders\""
+		"SHELL:--preload-file \"${CMAKE_CURRENT_SOURCE_DIR}/example.tfx@/assets/example.tfx\""
+		"SHELL:--preload-file \"${CMAKE_CURRENT_SOURCE_DIR}/example_second.tfx@/assets/example_second.tfx\""
+		"SHELL:--preload-file \"${CMAKE_CURRENT_SOURCE_DIR}/example.tfxsd@/assets/example.tfxsd\""
+	)
+	set_target_properties(example_emscripten_webgpu PROPERTIES
+		SUFFIX ".html"
+		LINK_DEPENDS "${TFX_EMSCRIPTEN_SHELL};${CMAKE_CURRENT_SOURCE_DIR}/example.tfx;${CMAKE_CURRENT_SOURCE_DIR}/example_second.tfx;${CMAKE_CURRENT_SOURCE_DIR}/example.tfxsd;${TFX_WEBGPU_SHADERS}"
+	)
 endif()
 
 # The Metal example, its option is with the GLFW macro. The fixed bindings as Metal source, with TFX_METAL_SLOTS so the buffer classes don't

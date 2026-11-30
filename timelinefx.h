@@ -122,6 +122,11 @@ All functions in the library will be marked this way for clarity and naturally t
 #if defined(__x86_64__) || defined(__i386__) || defined(_M_X64)
 #define tfxX86
 #include <immintrin.h>
+#elif defined(__wasm_simd128__) && defined(__SSE4_1__)
+#define tfxX86
+#include <smmintrin.h>
+#elif defined(__wasm__)
+#error "TimelineFX WebAssembly builds require -msimd128 -msse4.1"
 #elif defined(__arm__) || defined(__aarch64__)
 #include <arm_neon.h>
 #define tfxARM

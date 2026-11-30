@@ -9,7 +9,7 @@ Minimal examples of drawing TimelineFX effects with different graphics API backe
 | `tfx_impl_dx12.h/.cpp` | The Direct3D 12 backend, with the bindless shaders: one descriptor heap and root constants. |
 | `tfx_impl_vulkan.h/.cpp` | The Vulkan 1.3 backend, with the bindless shaders: one descriptor set, push constants and dynamic rendering. |
 | `tfx_impl_sdlgpu.h/.cpp` | The SDL3 GPU (SDL_gpu) backend, for its Vulkan and Direct3D 12 drivers. |
-| `tfx_impl_webgpu.h/.cpp` | The WebGPU backend, written against the standard `webgpu.h` and run on wgpu-native. Uploads go through the queue, uniforms through dynamic offsets. |
+| `tfx_impl_webgpu.h/.cpp` | The WebGPU backend, written against the standard `webgpu.h` and run on wgpu-native and browser WebGPU (Emscripten + `emdawnwebgpu`). Uploads go through the queue, uniforms through dynamic offsets. |
 | `tfx_impl_gl.h/.cpp` | The OpenGL 4.3 core backend. It includes no GL header and loads its functions through a loader you pass it, such as `glfwGetProcAddress`. |
 | `tfx_impl_metal.h/.mm` | The Metal backend, Objective-C++ without ARC. Fixed bindings for the render passes, the kernel's `gpuAddress` table, and frames in flight with upload rings. |
 | `../Shaders/timelinefx.slang` | Every shader: the GPU particle kernel and the render passes. CMake has slangc compile each entry point an example uses, to `.cso` for D3D11, bindless `.dxil` for D3D12, bindless `.spv` for Vulkan, `.wgsl` for WebGPU, `.spv` and `.dxil` for SDL_gpu, `.spv` then `.glsl` through spirv-cross for OpenGL, and `.metal` source for Metal. |
@@ -23,6 +23,7 @@ Minimal examples of drawing TimelineFX effects with different graphics API backe
 | `example_glfw_opengl/main.cpp` | A GLFW window with a 4.3 core debug context, and the same main loop. |
 | `example_glfw_vulkan/main.cpp` | A GLFW window, a Vulkan 1.3 instance, device and swap chain with frames in flight, and the same main loop. |
 | `example_glfw_webgpu/main.cpp` | A GLFW window, a wgpu-native instance, adapter, device and surface, Vulkan or D3D12 underneath, and the same main loop. |
+| `example_emscripten_webgpu/main.cpp`, `index.html` | A browser WebGPU host for Emscripten (`emdawnwebgpu`), with async adapter/device init, a `requestAnimationFrame` loop, and an HDR bloom and extended Reinhard tonemap pass. |
 | `example_glfw_metal/main.mm` | A GLFW window with a `CAMetalLayer`, a Metal device and queue, frames in flight, and the same main loop. |
 | `third_party/` | stb_image (PNG shapes), stb_rect_pack (the atlas), bcdec (BC4/5/7 KTX2 shapes) and zstd's single file decompressor (supercompressed KTX2 shapes). |
 
@@ -36,7 +37,7 @@ project can call a backend that was built as C++. The examples only include `tim
 `timelinefx_internal.h`, which is exactly what a game sees. `tfx_impl_common` and the backends report problems with
 `tfx_Print`, so they reach the same `tfx_SetPrintCallback` log as the library's own messages. Do the same in yours.
 
-Status: D3D11, D3D12 (bindless), Vulkan (bindless), WebGPU (wgpu-native), SDL_gpu (Vulkan and D3D12), OpenGL 4.3 and Metal draw CPU simulated billboards and ribbons, GPU simulated particles, and
+Status: D3D11, D3D12 (bindless), Vulkan (bindless), WebGPU (wgpu-native and Emscripten/browser), SDL_gpu (Vulkan and D3D12), OpenGL 4.3 and Metal draw CPU simulated billboards and ribbons, GPU simulated particles, and
 baked billboard and ribbon playback, and layers that write depth and lit layers. Every other API is still to come, see [Porting to a new API](#porting-to-a-new-api).
 
 ## Building and running
@@ -61,6 +62,16 @@ the same way: turn it on with `-D TFX_EXAMPLE_VULKAN=ON`. The WebGPU example dow
 or Linux x64 (or set `TFX_WGPU_NATIVE_DIR` to one you've unzipped) and uses GLFW: turn it on with `-D TFX_EXAMPLE_WEBGPU=ON`.
 The Metal example builds on Apple platforms only and uses GLFW. It needs no Metal toolchain, because it compiles its shaders at
 start up: turn it on with `-D TFX_EXAMPLE_METAL=ON`.
+
+The browser WebGPU example builds when configuring with Emscripten (`emsdk` activated, with `slangc` on the `PATH` or passed via `-DTFX_SLANGC`):
+
+```
+emcmake cmake -S TimelineFXLib/implementations -B build-emscripten -DCMAKE_BUILD_TYPE=Release
+cmake --build build-emscripten
+python -m http.server 8080 -d build-emscripten
+```
+
+Open `http://localhost:8080/example_emscripten_webgpu.html` in a WebGPU-capable browser. It runs single-threaded WASM SIMD128 (`-msimd128 -msse4.1`, no `SharedArrayBuffer` or COOP/COEP headers needed) and preloads the `.wgsl` shaders and sample assets into `example_emscripten_webgpu.data`. Controls match the desktop examples plus `B` to toggle bloom and tonemap; query parameters `?test-debug-output=1` and `?rate=N` (e.g. `?rate=20` or `?rate=400`) mirror `--test-debug-output` and the update-rate argument.
 
 ```
 example_win32_dx11 [updates per second]
@@ -443,8 +454,8 @@ and order of work, and binds one descriptor set for everything. The Shaders read
 ## WebGPU notes
 
 `tfx_impl_webgpu` follows the SDL_gpu backend, with the same fixed bindings compiled to WGSL, and uses nothing but the
-standard `webgpu.h`. It has run on wgpu-native v29 over Vulkan and D3D12. Dawn and the browser (Emscripten) haven't been
-tried, and the example's window and device code is wgpu-native's.
+standard `webgpu.h`. The same backend runs unchanged on wgpu-native v29 (Vulkan and D3D12) and in the browser through
+Emscripten's `emdawnwebgpu` port (`example_emscripten_webgpu`).
 
 - **Bind groups.** Everything is in group 0 at the bindings in the Shaders readme's slots table, with one explicit bind
   group layout per pipeline, since the uniform blocks take dynamic offsets. A bind group can't be changed once it's made,
@@ -482,6 +493,17 @@ tried, and the example's window and device code is wgpu-native's.
   `dxcompiler.dll`, which it finds on the PATH (the Vulkan SDK has one). An empty path asks for a DXC built into
   wgpu-native, which the release builds don't have, and without the DLL wgpu leaves out D3D12 altogether. FXC works but
   takes much longer. The debug example starts in about 6 seconds on D3D12 and 3 on Vulkan.
+- **Browser (Emscripten + `emdawnwebgpu`).** Built as single-threaded WASM SIMD128 (`-msimd128 -msse4.1 --use-port=emdawnwebgpu`,
+  `tfx_BeginTimelineFX(1, ...)`), so static hosting needs no `-pthread`, `SharedArrayBuffer`, or COOP/COEP headers.
+  `example_emscripten_webgpu/main.cpp` uses async adapter and device callbacks (`WGPUCallbackMode_AllowSpontaneous`),
+  drives frames with `emscripten_set_main_loop_arg`, omits `wgpuSurfacePresent` (the browser presents at the end of
+  `requestAnimationFrame`), clamps elapsed frame time to `250 ms` for backgrounded tabs, and stays within WebGPU's
+  default limits (`128 MB` storage binding).
+- **HDR bloom and tonemap (`example_emscripten_webgpu`).** The browser host passes `WGPUTextureFormat_RGBA16Float` to
+  `tfx_impl_webgpu_Init` so particles and ribbons render into an HDR offscreen target without modifying
+  `tfx_impl_webgpu`, then runs a 5-mip Jimenez 13-tap downsample / 4-tap additive tent upsample bloom chain and an
+  extended Reinhard tonemap (`white_point = 1.0`, matching TFXEditor's default preview) into the swapchain. Pressing `B`
+  toggles bloom and tonemap on or off.
 
 ## SDL_gpu notes
 
