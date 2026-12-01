@@ -8350,6 +8350,9 @@ tfxAPI_EDITOR bool tfx__is_emitter_type(tfx_effect_descriptor emitter);
 tfxAPI_EDITOR bool tfx__has_emission_range(tfx_effect_descriptor emitter);
 tfxAPI_EDITOR float tfx__get_effect_highest_loop_length(tfx_effect_descriptor effect);
 
+//The sibling an Other Emitter or Spawn on Ribbon emitter spawns from, or nullptr. Pairs are always siblings matched on path hash, so a
+//template's detached clone finds its own source without the library's paths
+tfxAPI_EDITOR tfx_effect_descriptor tfx__get_paired_emitter(tfx_effect_descriptor emitter);
 tfxINTERNAL void tfx__store_paired_emitters(tfx_effect_descriptor effect, tfx_vector_t<tfx_paired_emitter_t> *paired_emitters);
 tfxINTERNAL void tfx__remap_paired_emitters(tfx_effect_descriptor emitter_cloned, tfx_effect_descriptor clone);
 tfxAPI_EDITOR void tfx__clone_effect(tfx_effect_descriptor effect_to_clone, tfx_effect_descriptor clone, tfx_library destination_library, tfxEffectCloningFlags flags = 0);

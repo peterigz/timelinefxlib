@@ -2758,14 +2758,27 @@ void tfx__free_effect(tfx_effect_descriptor effect) {
 	stack.free();
 }
 
+tfx_effect_descriptor tfx__get_paired_emitter(tfx_effect_descriptor emitter) {
+	tfx_shared_properties_t *shared_properties = tfx__get_shared_emitter_properties(emitter);
+	if ((shared_properties->emission_type != tfxOtherEmitter && shared_properties->emission_type != tfxSpawnOnRibbon) || !shared_properties->paired_emitter_hash || !emitter->parent) {
+		return nullptr;
+	}
+	for (tfx_effect_descriptor sibling : emitter->parent->children) {
+		if (sibling != emitter && sibling->path_hash == shared_properties->paired_emitter_hash && !tfx__is_descriptor_hidden(sibling)) {
+			return sibling;
+		}
+	}
+	return nullptr;
+}
+
 void tfx__store_paired_emitters(tfx_effect_descriptor effect, tfx_vector_t<tfx_paired_emitter_t> *paired_emitters) {
 	if (effect->type == tfxEffectType) {
 		for (tfx_effect_descriptor emitter : effect->children) {
-			tfx_shared_properties_t *shared_properties = tfx__get_shared_emitter_properties(emitter);
-			if ((shared_properties->emission_type == tfxSpawnOnRibbon || shared_properties->emission_type == tfxOtherEmitter) && shared_properties->paired_emitter_hash != 0 && emitter->library->effect_paths.ValidKey(shared_properties->paired_emitter_hash)) {
+			tfx_effect_descriptor paired_emitter = tfx__get_paired_emitter(emitter);
+			if (paired_emitter) {
 				tfx_paired_emitter_t pair;
 				pair.src_emitter = emitter;
-				pair.dst_emitter = emitter->library->effect_paths.At(shared_properties->paired_emitter_hash);
+				pair.dst_emitter = paired_emitter;
 				paired_emitters->push_back(pair);
 			}
 		}
@@ -2862,13 +2875,17 @@ void tfx__clone_effect(tfx_effect_descriptor effect_to_clone, tfx_effect_descrip
 		if (child->type == tfxEmitterType || child->type == tfxRibbonType) {
 			tfx_effect_descriptor emitter_copy = tfx_CreateEffectDescriptor(child->type);
 			tfx__clone_effect(child, emitter_copy, destination_library, flags);
-			tfx__add_emitter_to_effect(clone, emitter_copy, child->type);
+			//Not tfx__add_emitter_to_effect: the copies keep the originals' path hashes so their pairs still match, and the library's paths are left to the caller
+			emitter_copy->parent = clone;
+			emitter_copy->uid = ++destination_library->uid;
+			clone->children.push_back(emitter_copy);
 		} else if (child->type == tfxEffectType) {
 			tfx_effect_descriptor effect_copy = tfx_CreateEffectDescriptor(tfxEffectType);
 			tfx__clone_effect(child, effect_copy, destination_library, flags);
 			tfx__add_effect_to_emitter(clone, effect_copy);
 		}
 	}
+	tfx__reindex_effect(clone);
 }
 
 void tfx__overwrite_effect(tfx_effect_descriptor src, tfx_effect_descriptor *dst) {
@@ -2891,8 +2908,8 @@ void tfx__overwrite_effect_with_flags(tfx_effect_descriptor src, tfx_effect_desc
 	}
 	bool is_root_effect = tfx__is_root_effect(*dst);
 	TFX_ASSERT(is_root_effect);		//The destination effect must be a root effect
+	//No tfx__remap_paired_emitters: it would give the effect a new path, and the copied pairs already match the copied path hashes
 	tfx__clone_effect(src, *dst, destination_library, tfxEffectCloningFlags_keep_user_data | tfxEffectCloningFlags_clone_graphs | extra_flags);
-	tfx__remap_paired_emitters(src, *dst);
 }
 
 void tfx__release_template_gpu_data(tfx_effect_descriptor template_effect) {
@@ -3579,7 +3596,9 @@ void tfx__prepare_library_effect_template_path(tfx_library library, const char *
 		tfx__release_template_gpu_data(effect_template->effect);
 		tfx__free_effect(effect_template->effect);
 	}
-	effect_template->effect = tfx__clone_effect_into_library(effect, effect_template->effect, library, tfxEffectCloningFlags_clone_graphs | tfxEffectCloningFlags_share_gpu_data);
+	//Not tfx__clone_effect_into_library, whose remap gives the clone library paths: a template's clone stays out of them and pairs through its own siblings
+	effect_template->effect = tfx_CreateEffectDescriptor(tfxEffectType);
+	tfx__clone_effect(effect, effect_template->effect, library, tfxEffectCloningFlags_clone_graphs | tfxEffectCloningFlags_share_gpu_data);
 	tfx__add_template_path(effect_template, effect_template->effect, effect_template->effect->name.c_str());
 }
 
@@ -8109,9 +8128,8 @@ float tfx__get_effect_lifetime(tfx_effect_descriptor effect, float step_size) {
 			if (shared_props->emission_type != tfxOtherEmitter && shared_props->emission_type != tfxSpawnOnRibbon) {
 				continue;
 			}
-			if (shared_props->paired_emitter_hash == 0) continue;
-			tfx_effect_descriptor source = tfx__get_library_effect_by_key(effect->library, shared_props->paired_emitter_hash);
-			if (!source || source->parent != effect) continue;
+			tfx_effect_descriptor source = tfx__get_paired_emitter(child);
+			if (!source) continue;
 
 			float source_lifetime = 0.f;
 			for (tfxU32 source_index = 0; source_index != effect->children.size(); ++source_index) {
@@ -9451,6 +9469,8 @@ tfxINTERNAL void tfx__update_effect_from_disk(tfx_effect_descriptor effect, tfx_
 		tfxU32 camera_index = effect->preview_camera_settings;
 		tfxU32 uid = effect->uid;
 		tfx__overwrite_effect(disk_effect, &effect);
+		//The library's paths still point at the emitters the overwrite freed, and the template override replay looks originals up through them
+		tfx__update_library_effect_paths(effect->library);
 		tfx__adopt_disk_effect_settings(effect, disk_effect, sprite_data_index, camera_index);
 		effect->uid = uid;
 		effect->effect_flags |= tfxEffectPropertyFlags_was_updated;
@@ -11974,11 +11994,9 @@ void tfx__update_emitter_control_profile(tfx_effect_descriptor emitter) {
 		}
 	}
 	if (shared_properties->emission_type == tfxSpawnOnRibbon) {
-		if (tfx__is_valid_effect_key(emitter->library, shared_properties->paired_emitter_hash)) {
-			tfx_effect_descriptor ribbon_emitter = tfx__get_library_effect_by_key(emitter->library, shared_properties->paired_emitter_hash);
-			if (ribbon_emitter->type == tfxRibbonType) {
-				emitter->state_properties.control_profile |= tfxEmitterControlProfile_other_ribbon_emitter_path;
-			}
+		tfx_effect_descriptor ribbon_emitter = tfx__get_paired_emitter(emitter);
+		if (ribbon_emitter && ribbon_emitter->type == tfxRibbonType) {
+			emitter->state_properties.control_profile |= tfxEmitterControlProfile_other_ribbon_emitter_path;
 		}
 	}
 	if (emitter->state_properties.property_flags & tfxEmitterPropertyFlags_edge_traversal && (shared_properties->emission_type == tfxPath || shared_properties->emission_type == tfxLine)) {
@@ -22375,14 +22393,12 @@ tfxINTERNAL float tfx__max_spawn_ratio_scale(tfx_effect_descriptor emitter, tfx_
 //The particle emitter an other emitter spawns from, or the ribbon emitter a spawn on ribbon emitter spawns along. Ribbons never
 //multiply their amount by a source, so only a particle emitter has one here
 tfxINTERNAL tfx_effect_descriptor tfx__paired_emitter_source(tfx_effect_descriptor emitter) {
-	tfx_shared_properties_t *shared_properties = tfx__get_shared_emitter_properties(emitter);
-	const tfx_emission_type emission_type = shared_properties->emission_type;
-	if (emitter->type != tfxEmitterType || (emission_type != tfxOtherEmitter && emission_type != tfxSpawnOnRibbon) || !shared_properties->paired_emitter_hash || !emitter->library->effect_paths.ValidKey(shared_properties->paired_emitter_hash)) {
+	if (emitter->type != tfxEmitterType) {
 		return nullptr;
 	}
-	tfx_effect_descriptor source = emitter->library->effect_paths.At(shared_properties->paired_emitter_hash);
-	const tfx_effect_descriptor_type source_type = emission_type == tfxOtherEmitter ? tfxEmitterType : tfxRibbonType;
-	return source != emitter && source->type == source_type ? source : nullptr;
+	tfx_effect_descriptor source = tfx__get_paired_emitter(emitter);
+	const tfx_effect_descriptor_type source_type = tfx__get_shared_emitter_properties(emitter)->emission_type == tfxOtherEmitter ? tfxEmitterType : tfxRibbonType;
+	return source && source->type == source_type ? source : nullptr;
 }
 
 //Samples per span between neighbouring graph nodes. A span shorter than this many milliseconds takes one per millisecond
@@ -23874,10 +23890,10 @@ tfxINTERNAL void tfx__describe_library_emitter(tfx_text_writer_t *writer, tfx_ef
 	const tfxSharedEmitterFlags shared_flags = emitter->state_properties.shared_flags;
 	tfx_str256_t details;
 	details.Setf("layer %u, %s", shared_properties->layer, tfx__emission_type_name(shared_properties->emission_type));
-	if ((shared_properties->emission_type == tfxOtherEmitter || shared_properties->emission_type == tfxSpawnOnRibbon) && shared_properties->paired_emitter_hash
-		&& emitter->library->effect_paths.ValidKey(shared_properties->paired_emitter_hash)) {
+	tfx_effect_descriptor source = tfx__get_paired_emitter(emitter);
+	if (source) {
 		tfx_str256_t source_path;
-		tfx__template_path(emitter->library->effect_paths.At(shared_properties->paired_emitter_hash), &source_path);
+		tfx__template_path(source, &source_path);
 		details.Appendf(" from \"%s\"", source_path.c_str());
 	}
 	if (shared_flags & tfxSharedEmitterPropertyFlags_single) {
