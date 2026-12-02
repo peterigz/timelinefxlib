@@ -4417,6 +4417,30 @@ Only affects effects added after the call. Ribbons are ignored.
 tfxAPI void tfx_SetTemplateEmitterGPUKey(tfx_effect_template t, const char *emitter_path, tfxU32 key);
 
 /*
+Set the origin of an emitter force by its 0-based index on the template. The coordinates are interpreted in the force's authored
+space (World is an absolute +Y up point; Effect and Emitter are local offsets that scale with overall_scale). Replayed across
+tfx_RefreshLibrary and skipped silently if the refreshed emitter no longer has that force index. Affects any already-running
+instances added from this template on the next tick, so call before tfx_UpdateStage or after tfx_CompleteStageWork. Use separate
+templates if two instances need different origins. Ribbons are ignored.
+* @param t						 Handle to a valid effect template
+* @param emitter_path			 "Effect/Emitter", or the emitter's tfx_GetDescriptorPath
+* @param force_index			 0-based index of the force on the emitter
+* @param x						 X coordinate of the force origin
+* @param y						 Y coordinate of the force origin
+* @param z						 Z coordinate of the force origin
+*/
+tfxAPI void tfx_SetTemplateEmitterForceOrigin(tfx_effect_template t, const char *emitter_path, tfxU32 force_index, float x, float y, float z);
+
+/*
+Vec3 overload of tfx_SetTemplateEmitterForceOrigin.
+* @param t						 Handle to a valid effect template
+* @param emitter_path			 "Effect/Emitter", or the emitter's tfx_GetDescriptorPath
+* @param force_index			 0-based index of the force on the emitter
+* @param origin					 XYZ coordinates of the force origin
+*/
+tfxAPI void tfx_SetTemplateEmitterForceOriginVec3(tfx_effect_template t, const char *emitter_path, tfxU32 force_index, float origin[3]);
+
+/*
 Scale all nodes on an emitter graph. Scaling a color graph gives the emitter a color ramp row and particle properties entry of its
 own, and scaling an overtime graph the GPU reads gives it its own graph lookups, so tfx_GetColorRampsVersion,
 tfx_GetParticlePropertiesVersion or tfx_GetGPUGraphLookupsVersion will tell you to upload them again. Single shot emitters

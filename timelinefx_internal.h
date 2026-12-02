@@ -7848,12 +7848,16 @@ typedef enum {
 	tfx_template_override_gpu_key,
 	tfx_template_override_gpu_location_count,
 	tfx_template_override_gpu_sizing_rate,
+	tfx_template_override_force_origin,
 } tfx_template_override_type;
 
 //A template setter call, kept so it can be replayed when a refresh rebuilds the template's clone
 typedef struct tfx_template_override_s {
 	tfx_template_override_type type;
-	tfxU32 graph_index;
+	union {
+		tfxU32 graph_index;
+		tfxU32 force_index;
+	};
 	tfxKey path_hash;		//Key into the template's paths map
 	union {
 		void *user_data;
@@ -7861,6 +7865,7 @@ typedef struct tfx_template_override_s {
 		float amount;
 		tfxU32 count;
 		bool enabled;
+		float origin[3];	//Plain floats; tfx_vec3_t has a user-defined constructor
 	};
 } tfx_template_override_t;
 

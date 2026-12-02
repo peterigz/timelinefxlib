@@ -10750,6 +10750,17 @@ void tfx__apply_template_override(tfx_effect_template effect_template, tfx_templ
 	case tfx_template_override_gpu_sizing_rate:
 		descriptor->gpu_sizing_update_rate = template_override->amount;
 		break;
+	case tfx_template_override_force_origin: {
+		if (descriptor->type != tfxEmitterType || descriptor->state_properties.property_index == tfxINVALID) {
+			break;
+		}
+		tfx_particle_emitter_properties_t *properties = tfx__get_particle_emitter_properties(descriptor);
+		if (template_override->force_index >= properties->force_count) {
+			break;
+		}
+		properties->forces[template_override->force_index].origin = { template_override->origin[0], template_override->origin[1], template_override->origin[2] };
+		break;
+	}
 	case tfx_template_override_global_graph_scale: {
 		tfx_effect_descriptor original_effect = effect_template->original_effect;
 		tfx_graph_t *graph = &library->graphs[descriptor->state_properties.graph_list_index].graphs[template_override->graph_index];
@@ -10917,6 +10928,45 @@ void tfx_SetTemplateEmitterGPUKey(tfx_effect_template t, const char *emitter_pat
 	template_override.path_hash = path_key;
 	template_override.count = key;
 	tfx__set_template_override(t, &template_override);
+}
+
+void tfx_SetTemplateEmitterForceOrigin(tfx_effect_template t, const char *emitter_path, tfxU32 force_index, float x, float y, float z) {
+	TFX_ASSERT_HANDLE(t);	//Not a valid effect template handle
+	tfxKey path_key;
+	if (!tfx__require_template_path(t, emitter_path, &path_key)) {
+		return;
+	}
+	tfx_effect_descriptor descriptor = t->paths.At(path_key);
+	if (descriptor->type != tfxEmitterType || descriptor->state_properties.property_index == tfxINVALID) {
+		return;
+	}
+	tfx_particle_emitter_properties_t *properties = tfx__get_particle_emitter_properties(descriptor);
+	if (force_index >= properties->force_count) {
+		tfxTIP("\"%s\" has %u forces, so force_index %u is out of range.", emitter_path, properties->force_count, force_index);
+		return;
+	}
+#ifndef TFX_DISABLE_TIPS
+	const tfx_force_t &force = properties->forces[force_index];
+	if (force.type == tfxForceWind) {
+		tfxTIP("Force %u on \"%s\" is Wind, which ignores origin.", force_index, emitter_path);
+	} else if (force.type == tfxForceNoise && force.radius <= 0.f) {
+		tfxTIP("Force %u on \"%s\" is unbounded Noise (radius <= 0), which ignores origin.", force_index, emitter_path);
+	}
+#endif
+	tfx_template_override_t template_override = {};
+	template_override.type = tfx_template_override_force_origin;
+	template_override.force_index = force_index;
+	template_override.path_hash = path_key;
+	template_override.origin[0] = x;
+	template_override.origin[1] = y;
+	template_override.origin[2] = z;
+	tfx__set_template_override(t, &template_override);
+}
+
+void tfx_SetTemplateEmitterForceOriginVec3(tfx_effect_template t, const char *emitter_path, tfxU32 force_index, float origin[3]) {
+	TFX_ASSERT(origin);	//Origin array must not be null
+	if (!origin) return;
+	tfx_SetTemplateEmitterForceOrigin(t, emitter_path, force_index, origin[0], origin[1], origin[2]);
 }
 
 void tfx_ScaleTemplateEmitterGraph(tfx_effect_template t, const char *emitter_path, tfx_emitter_graph_index graph_index, float amount) {
