@@ -84,6 +84,7 @@
 		-[Initialisation_functions]		Startup and shutdown timelinefx
 		-[Library_functions]			Functions for loading and accessing timelinefx libraries
 		-[Particle_Manager_functions]	Create and update functions for stages where the main work is done to update particles every frame
+		-[Global_forces]				Stage-level global force fields (wind, attract/repel, vortex, shockwave) updated in real time
 		-[Animation_manager]			Animation manager functions for playing pre-recorded effect data
 		-[Effect_templates]				Functions for working with effect templates which help modify effects in the library without actually changing the base effect in the library.
 		-[Editing_graphs]				Functions to configure effect/emitter graphs
@@ -157,6 +158,7 @@ typedef int32_t tfxS32;
 typedef uint64_t tfxU64;
 typedef int64_t tfxS64;
 typedef tfxU32 tfxEffectID;
+typedef tfxU32 tfxGlobalForceID;
 typedef tfxU32 tfxAnimationID;
 typedef tfxU64 tfxSpawnLocationID;
 #define tfxINVALID_SPAWN_LOCATION 0xFFFFFFFFFFFFFFFFull
@@ -654,6 +656,35 @@ typedef struct tfx_stage_info_s {
 	bool(*grow_staging_buffer_callback)(tfxU32 new_size, tfx_stage stage, void *user_data);
 } tfx_stage_info_t;
 
+#define tfxMAX_GLOBAL_FORCES 32
+
+typedef enum {
+	tfxGlobalForce_wind,
+	tfxGlobalForce_attract,
+	tfxGlobalForce_vortex,
+	tfxGlobalForce_shockwave,
+} tfx_global_force_type;
+
+typedef struct tfx_global_force_info_s {
+	tfx_global_force_type type;
+	bool enabled;						//Default true
+	float position[3];					//World origin (+Y up), used by attract, vortex and shockwave. Default {0, 0, 0}
+	float direction[3];					//Wind direction (normalised internally). Default {1, 0, 0}
+	float axis[3];						//Vortex spin axis (normalised internally). Default {0, 1, 0}
+	float strength;						//Default 1 (wind), -1 (attract), 5 (vortex), 10 (shockwave)
+	float radius;						//World extent for attract, vortex and shockwave. Default 5
+	float radial_ratio;					//Vortex inward/outward ratio. Default 0
+	float axial_ratio;					//Vortex axial flow ratio. Default 0
+	float fluctuation;					//Vortex fluctuation amount, 0 for uniform. Default 0
+	float fluctuation_speed;			//Vortex fluctuation speed in rev/s. Default 0.5
+	tfxU32 fluctuation_lobes;			//Vortex fluctuation lobes, 1..8. Default 3
+	tfxU32 fluctuation_seed;			//Default 0
+	float speed;						//Shockwave front speed in units/s. Default 5
+	float thickness;					//Shockwave shell thickness in units. Default 1
+	float profile[4];					//Falloff segment {from, curve1, curve2, to}. Default {1, 1, 1, 1}
+	bool profile_is_bezier;				//False for linear from->to, true for cubic bezier. Default false
+} tfx_global_force_info_t;
+
 typedef struct tfx_ribbon_dispatch_s {
 	tfx_ribbon_bucket_t *ribbon_data;
 	tfxU32 index_offset;
@@ -748,9 +779,9 @@ typedef struct tfx_gpu_particle_tick_s {	//64 bytes
 	float acceleration_scale;				//Seconds of acceleration that survive the drag
 	float drag_alpha_variation;
 	float acceleration_scale_variation;
-	tfxU32 force_offset;					//Row of this tick's first force in the same array as the ticks, see tfx_gpu_particle_frame_t force_rows
-	tfxU32 force_count;						//Rows, so a fluctuating vortex counts twice
-	tfxU32 flags;							//tfxGPUParticleTickFlags
+	tfxU32 force_offset;					//Row of this tick's first emitter force in the same array as the ticks, see tfx_gpu_particle_frame_t force_rows
+	tfxU32 force_count;						//[15:0] emitter force rows, [31:16] shared stage global force rows (a fluctuating vortex counts twice)
+	tfxU32 flags;							//[0] tfxGPUParticleTickFlags_generated, [7:1] reserved, [31:8] shared stage global force row offset in ticks
 	float location_age_offset;				//Milliseconds the ticks after this one in the fetch added to an unpaused location's age
 } tfx_gpu_particle_tick_t;
 
@@ -760,6 +791,12 @@ typedef enum {
 } tfx_gpu_particle_tick_flag_bits;
 
 typedef tfxU32 tfxGPUParticleTickFlags;			//tfx_gpu_particle_tick_flag_bits
+
+#define tfxGPU_TICK_EMITTER_FORCE_COUNT_MASK  0xFFFFu
+#define tfxGPU_TICK_GLOBAL_FORCE_COUNT_SHIFT  16
+#define tfxGPU_TICK_GLOBAL_FORCE_OFFSET_SHIFT 8
+#define tfxGPU_TICK_FLAGS_MASK                0xFFu
+#define tfxGPU_TICK_GLOBAL_FORCE_OFFSET_MAX   0xFFFFFFu
 
 //tfx_gpu_particle_force_t type_flags & tfxGPU_FORCE_TYPE_MASK
 typedef enum {
@@ -3133,7 +3170,8 @@ Get the total number of instances ready for rendering in the stage.
 tfxAPI tfxU32 tfx_TotalSpriteCount(tfx_stage stage);
 
 /*
-Clear all particles, instance_data and effects in a stage, and reset the stage's GPU dropped spawn count. If you don't need to use the stage again then call tfx_FreeStage to also
+Clear all particles, instance_data and effects in a stage, and reset the stage's GPU dropped spawn count. Stage global forces are
+left intact; call tfx_ClearGlobalForces to remove them. If you don't need to use the stage again then call tfx_FreeStage to also
 free all the memory associated with the stage.
 * @param stage                     A pointer to an initialised tfx_stage_t.
 * @param free_particle_banks    Set to true if you want to free the memory associated with the particle banks and release back to the memory pool
@@ -3802,6 +3840,16 @@ update has completed (see the threading contract).
 tfxAPI void tfx_SetEffectAmountMultiplier(tfx_stage stage, tfxEffectID effect_id, float amount);
 
 /*
+Override whether this effect's particle emitters respond to stage global forces, taking precedence over each emitter's authored
+enable_global_forces flag. Unset by default so each emitter follows its own flag. Preserved across tfx_RefreshLibrary restarts.
+Call before tfx_UpdateStage, or once the update has completed (see the threading contract).
+* @param stage           A pointer to a tfx_stage_t where the effect is being managed
+* @param effect_id       The id of the effect, returned when you added it to the stage
+* @param enabled         True to opt every particle emitter in the effect into stage global forces, false to opt them all out
+*/
+tfxAPI void tfx_SetEffectEnableGlobalForces(tfx_stage stage, tfxEffectID effect_id, bool enabled);
+
+/*
 Set the overall scale of an effect, a simple way to change its size. It replaces the effect's own overall scale graph from the next
 tfx_UpdateStage for the rest of the effect's life. Call it before tfx_UpdateStage, or once the update has completed (see the threading contract).
 * @param stage           A pointer to a tfx_stage_t where the effect is being managed.
@@ -3818,6 +3866,167 @@ Set the base noise offset for an effect
 						value by setting it here. The most ideal time to set this would be immediately after you have added the effect to the stage, but you could call it any time you wanted for a constantly changing noise offset.
 */
 tfxAPI void tfx_SetEffectBaseNoiseOffset(tfx_stage stage, tfxEffectID effect_id, float noise_offset);
+
+
+//--------------------------------
+//Global_forces
+//--------------------------------
+
+/*
+Build a tfx_global_force_info_t populated with sensible defaults for the given force type.
+* @param type            The global force type (wind, attract, vortex or shockwave)
+* @returns               Defaults struct ready to tweak and pass to tfx_AddGlobalForce
+*/
+tfxAPI tfx_global_force_info_t tfx_CreateGlobalForceInfo(tfx_global_force_type type);
+
+/*
+Add a global force field to a stage (up to tfxMAX_GLOBAL_FORCES, 32, active per stage). Only particle emitters with enable_global_forces set (or effects
+overridden with tfx_SetEffectEnableGlobalForces) are affected. Safe to call from the stage-driving thread while tfx_UpdateStage is
+in flight; takes effect on the next tfx_UpdateStage. Shockwaves start at age 0 and fire once until re-fired with tfx_TriggerGlobalForce.
+* @param stage           Handle to a valid tfx_stage
+* @param info            Force parameters (copied; caller need not keep the struct alive)
+* @returns               Generational tfxGlobalForceID handle, or an invalid id if the stage is full (check with tfx_GlobalForceIDIsValid)
+*/
+tfxAPI tfxGlobalForceID tfx_AddGlobalForce(tfx_stage stage, const tfx_global_force_info_t *info);
+
+/*
+Remove a global force from a stage and retire its handle. Stale handles are silent no-ops. Safe to call from the stage-driving
+thread while tfx_UpdateStage is in flight; takes effect on the next tfx_UpdateStage.
+* @param stage           Handle to a valid tfx_stage
+* @param force_id        Handle returned by tfx_AddGlobalForce
+*/
+tfxAPI void tfx_RemoveGlobalForce(tfx_stage stage, tfxGlobalForceID force_id);
+
+/*
+Check whether a global force id is structurally valid (not the invalid sentinel returned when a stage's 32 slots are full).
+* @param force_id        Handle returned by tfx_AddGlobalForce
+* @returns               True if the id is valid
+*/
+tfxAPI bool tfx_GlobalForceIDIsValid(tfxGlobalForceID force_id);
+
+/*
+Remove all global forces from a stage and retire every existing handle. Separate from tfx_ClearStage, which leaves global forces intact.
+Safe to call from the stage-driving thread while tfx_UpdateStage is in flight; takes effect on the next tfx_UpdateStage.
+* @param stage           Handle to a valid tfx_stage
+*/
+tfxAPI void tfx_ClearGlobalForces(tfx_stage stage);
+
+/*
+Enable or disable all global forces on a stage without removing them (enabled by default). Safe to call from the stage-driving
+thread while tfx_UpdateStage is in flight; takes effect on the next tfx_UpdateStage.
+* @param stage           Handle to a valid tfx_stage
+* @param enabled         True to evaluate active global forces, false to mute them all
+*/
+tfxAPI void tfx_SetStageGlobalForcesEnabled(tfx_stage stage, bool enabled);
+
+/*
+Query whether global forces are enabled on a stage.
+* @param stage           Handle to a valid tfx_stage
+* @returns               True if global forces are enabled on the stage
+*/
+tfxAPI bool tfx_StageGlobalForcesEnabled(tfx_stage stage);
+
+/*
+Enable or disable an individual global force without removing it. Stale handles are silent no-ops. Safe to call from the
+stage-driving thread while tfx_UpdateStage is in flight; takes effect on the next tfx_UpdateStage.
+* @param stage           Handle to a valid tfx_stage
+* @param force_id        Handle returned by tfx_AddGlobalForce
+* @param enabled         True to enable, false to mute
+*/
+tfxAPI void tfx_SetGlobalForceEnabled(tfx_stage stage, tfxGlobalForceID force_id, bool enabled);
+
+/*
+Set the world position (+Y up) of an attract, vortex or shockwave global force. Stale handles are silent no-ops. Safe to call
+from the stage-driving thread while tfx_UpdateStage is in flight; takes effect on the next tfx_UpdateStage.
+* @param stage           Handle to a valid tfx_stage
+* @param force_id        Handle returned by tfx_AddGlobalForce
+* @param x               World X coordinate
+* @param y               World Y coordinate
+* @param z               World Z coordinate
+*/
+tfxAPI void tfx_SetGlobalForcePosition(tfx_stage stage, tfxGlobalForceID force_id, float x, float y, float z);
+
+/*
+Vec3 overload of tfx_SetGlobalForcePosition.
+* @param stage           Handle to a valid tfx_stage
+* @param force_id        Handle returned by tfx_AddGlobalForce
+* @param position        World XYZ coordinates
+*/
+tfxAPI void tfx_SetGlobalForcePositionVec3(tfx_stage stage, tfxGlobalForceID force_id, float position[3]);
+
+/*
+Set the strength of a global force (negative attracts for tfxGlobalForce_attract). Stale handles are silent no-ops. Safe to call
+from the stage-driving thread while tfx_UpdateStage is in flight; takes effect on the next tfx_UpdateStage.
+* @param stage           Handle to a valid tfx_stage
+* @param force_id        Handle returned by tfx_AddGlobalForce
+* @param strength        Field strength
+*/
+tfxAPI void tfx_SetGlobalForceStrength(tfx_stage stage, tfxGlobalForceID force_id, float strength);
+
+/*
+Set the wind direction of a global wind force (normalised internally). Stale handles are silent no-ops. Safe to call from the
+stage-driving thread while tfx_UpdateStage is in flight; takes effect on the next tfx_UpdateStage.
+* @param stage           Handle to a valid tfx_stage
+* @param force_id        Handle returned by tfx_AddGlobalForce
+* @param x               Direction X component
+* @param y               Direction Y component
+* @param z               Direction Z component
+*/
+tfxAPI void tfx_SetGlobalForceDirection(tfx_stage stage, tfxGlobalForceID force_id, float x, float y, float z);
+
+/*
+Vec3 overload of tfx_SetGlobalForceDirection.
+* @param stage           Handle to a valid tfx_stage
+* @param force_id        Handle returned by tfx_AddGlobalForce
+* @param direction       Direction XYZ vector
+*/
+tfxAPI void tfx_SetGlobalForceDirectionVec3(tfx_stage stage, tfxGlobalForceID force_id, float direction[3]);
+
+/*
+Set the spin axis of a global vortex force (normalised internally). Stale handles are silent no-ops. Safe to call from the
+stage-driving thread while tfx_UpdateStage is in flight; takes effect on the next tfx_UpdateStage.
+* @param stage           Handle to a valid tfx_stage
+* @param force_id        Handle returned by tfx_AddGlobalForce
+* @param x               Axis X component
+* @param y               Axis Y component
+* @param z               Axis Z component
+*/
+tfxAPI void tfx_SetGlobalForceAxis(tfx_stage stage, tfxGlobalForceID force_id, float x, float y, float z);
+
+/*
+Vec3 overload of tfx_SetGlobalForceAxis.
+* @param stage           Handle to a valid tfx_stage
+* @param force_id        Handle returned by tfx_AddGlobalForce
+* @param axis            Axis XYZ vector
+*/
+tfxAPI void tfx_SetGlobalForceAxisVec3(tfx_stage stage, tfxGlobalForceID force_id, float axis[3]);
+
+/*
+Set the world extent radius of an attract, vortex or shockwave global force. Stale handles are silent no-ops. Safe to call from
+the stage-driving thread while tfx_UpdateStage is in flight; takes effect on the next tfx_UpdateStage.
+* @param stage           Handle to a valid tfx_stage
+* @param force_id        Handle returned by tfx_AddGlobalForce
+* @param radius          World radius (<= 0 disables the field)
+*/
+tfxAPI void tfx_SetGlobalForceRadius(tfx_stage stage, tfxGlobalForceID force_id, float radius);
+
+/*
+Set the falloff profile segment {from, curve1, curve2, to} of an attract, vortex or shockwave global force. Stale handles are
+silent no-ops. Safe to call from the stage-driving thread while tfx_UpdateStage is in flight; takes effect on the next tfx_UpdateStage.
+* @param stage           Handle to a valid tfx_stage
+* @param force_id        Handle returned by tfx_AddGlobalForce
+* @param profile         Four control values {from, curve1, curve2, to}
+* @param is_bezier       False for linear from->to, true for cubic bezier
+*/
+tfxAPI void tfx_SetGlobalForceProfile(tfx_stage stage, tfxGlobalForceID force_id, const float profile[4], bool is_bezier);
+
+/*
+Reset a global force's internal clock to 0 (re-firing a shockwave or restarting vortex fluctuation phase). Stale handles are
+silent no-ops. Safe to call from the stage-driving thread while tfx_UpdateStage is in flight; takes effect on the next tfx_UpdateStage.
+* @param stage           Handle to a valid tfx_stage
+* @param force_id        Handle returned by tfx_AddGlobalForce
+*/
+tfxAPI void tfx_TriggerGlobalForce(tfx_stage stage, tfxGlobalForceID force_id);
 
 
 //--------------------------------

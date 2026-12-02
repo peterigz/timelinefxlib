@@ -3472,8 +3472,11 @@ static const uint tfx_particle_remove = 1 << 0;
 static const uint tfx_particle_user_flags_shift = 16;
 static const uint tfx_particle_user_flags_mask = 0xFFFF0000u;
 
-//tfx_gpu_particle_tick_flag_bits
+//tfx_gpu_particle_tick_flag_bits and packed global force fields on tick.force_count / tick.flags
 static const uint tfx_tick_generated = 1 << 0;
+static const uint tfx_tick_emitter_force_count_mask = 0xFFFFu;
+static const uint tfx_tick_global_force_count_shift = 16;
+static const uint tfx_tick_global_force_offset_shift = 8;
 
 //tfx_gpu_particle_force_type in type_flags & tfx_force_type_mask, tfx_gpu_particle_force_flag_bits above it
 static const uint tfx_force_type_mask = 0xFF;
@@ -3854,79 +3857,144 @@ tfx_gpu_particle_vortex_fluctuation tfx_location_fluctuation(tfx_gpu_particle_vo
 	return row;
 }
 
-//tfx_apply_forces over the tick's force rows, which the CPU packed in its order: wind, vortices, attracts, shockwaves, the same at
-//locations, noise
-float3 tfx_force_medium(tfx_particle_context context, tfx_gpu_particle_hot hot, tfx_gpu_particle_cold cold) {
-	const uint first_row = context.tick.force_offset;
-	const uint end_row = first_row + context.tick.force_count;
-	bool location_forces = (context.dispatch.flags & tfx_dispatch_location_forces) != 0;
-	tfx_location_frame frame = { hot.position, float4(0.0, 0.0, 0.0, 1.0), 0.0, false };
-	if (location_forces) {
-		frame = tfx_particle_location_frame(context, hot, cold);
-	}
-	float3 medium = float3(0.0, 0.0, 0.0);
-	float3 location_medium = float3(0.0, 0.0, 0.0);
+//Shared per-tick stage global force rows in world space, with per-force radius/shell early-outs
+void tfx_apply_global_force_rows(tfx_particle_context context, uint first_row, uint end_row, float3 position, inout float3 medium) {
 	for (uint row = first_row; row < end_row; ++row) {
 		const tfx_gpu_particle_force force = tfx_load_force(context.push, row);
 		const uint type = force.type_flags & tfx_force_type_mask;
 		if (type == tfx_force_wind) {
-			if ((force.type_flags & tfx_force_location_delay) == 0) {
-				//The CPU seeds the medium with the summed wind rather than adding it
-				medium = force.axis;
-			} else if (!frame.alive || frame.time >= force.front) {
-				medium += force.axis;
-			}
+			//Global wind accumulates onto emitter medium rather than overwriting it
+			medium += force.axis;
 			continue;
 		}
-		if (type == tfx_force_noise) {
-			//The location flow joins before the noise, as on the CPU
-			if (location_forces && frame.alive) {
-				medium += tfx_rotate_vector(location_medium, frame.rotation);
-			}
-			const bool noise_at_location = location_forces && (force.type_flags & tfx_force_at_location) != 0;
-			//tfx__wide_location_delay_reached: a gone location's particles keep the noise
-			const bool noise_on = (force.type_flags & tfx_force_location_delay) == 0 || !frame.alive || frame.time >= force.front;
-			location_forces = false;
-			if (noise_on) {
-				medium += tfx_noise_medium(context.push, context.dispatch, force, context.tick, hot, cold, context.noise, context.life, noise_at_location ? frame.position : hot.position, !noise_at_location || frame.alive);
-			}
-			continue;
-		}
-		const bool at_location = location_forces && (force.type_flags & tfx_force_at_location) != 0;
-		const float3 position = at_location ? frame.position : hot.position;
-		float3 target = at_location ? location_medium : medium;
-		//An at_location attract or vortex holds its delay in front, waited out from the particle's location time
-		const bool switched_on = !at_location || frame.time >= force.front;
 		if (type == tfx_force_vortex) {
+			const bool fluctuating = (force.type_flags & tfx_force_fluctuating) != 0;
+			const uint fluctuation_row = row + 1;
+			if (fluctuating) {
+				++row;
+			}
+			const float3 offset = position - force.origin;
+			const float axial_distance = dot(offset, force.axis);
+			const float3 radial = offset - axial_distance * force.axis;
+			const float radial_length_squared = dot(radial, radial);
+			if (radial_length_squared * (force.falloff_scale * force.falloff_scale) >= 1.0) {
+				continue;
+			}
 			tfx_gpu_particle_vortex_fluctuation fluctuation = {};
-			if ((force.type_flags & tfx_force_fluctuating) != 0) {
-				fluctuation = tfx_load_fluctuation(context.push, ++row);
-				if (at_location) {
-					fluctuation = tfx_location_fluctuation(fluctuation, frame.time);
-				}
+			if (fluctuating) {
+				fluctuation = tfx_load_fluctuation(context.push, fluctuation_row);
 			}
-			if (switched_on) {
-				tfx_apply_vortex_force(force, fluctuation, position, target);
-			}
+			tfx_apply_vortex_force(force, fluctuation, position, medium);
 		} else if (type == tfx_force_attract) {
-			if (switched_on) {
-				tfx_apply_attract_force(force, position, target);
+			const float3 offset = position - force.origin;
+			const float length_squared = dot(offset, offset);
+			if (length_squared * (force.falloff_scale * force.falloff_scale) >= 1.0) {
+				continue;
 			}
+			tfx_apply_attract_force(force, position, medium);
 		} else if (type == tfx_force_shockwave) {
-			if (at_location) {
-				tfx_apply_location_shockwave_force(force, frame.time, position, target);
-			} else {
-				tfx_apply_shockwave_force(force, force.front, position, target);
+			const float3 offset = position - force.origin;
+			const float length_squared = dot(offset, offset);
+			const float inner = max(force.front - 1.0 / force.falloff_scale, 0.0);
+			if (length_squared > force.front * force.front || length_squared < inner * inner) {
+				continue;
 			}
-		}
-		if (at_location) {
-			location_medium = target;
-		} else {
-			medium = target;
+			tfx_apply_shockwave_force(force, force.front, position, medium);
 		}
 	}
-	if (location_forces && frame.alive) {
-		medium += tfx_rotate_vector(location_medium, frame.rotation);
+}
+
+//tfx_apply_forces over the tick's force rows, which the CPU packed in its order: wind, vortices, attracts, shockwaves, the same at
+//locations, noise; followed by any shared stage global force rows
+float3 tfx_force_medium(tfx_particle_context context, tfx_gpu_particle_hot hot, tfx_gpu_particle_cold cold) {
+	const uint first_row = context.tick.force_offset;
+	const uint emitter_count = context.tick.force_count & tfx_tick_emitter_force_count_mask;
+	const uint end_row = first_row + emitter_count;
+	const uint global_count = context.tick.force_count >> tfx_tick_global_force_count_shift;
+	float3 medium = float3(0.0, 0.0, 0.0);
+	if (emitter_count != 0) {
+		bool location_forces = (context.dispatch.flags & tfx_dispatch_location_forces) != 0;
+		tfx_location_frame frame = { hot.position, float4(0.0, 0.0, 0.0, 1.0), 0.0, false };
+		if (location_forces) {
+			frame = tfx_particle_location_frame(context, hot, cold);
+		}
+		float3 location_medium = float3(0.0, 0.0, 0.0);
+		for (uint row = first_row; row < end_row; ++row) {
+			const tfx_gpu_particle_force force = tfx_load_force(context.push, row);
+			const uint type = force.type_flags & tfx_force_type_mask;
+			if (type == tfx_force_wind) {
+				if ((force.type_flags & tfx_force_location_delay) == 0) {
+					//The CPU seeds the medium with the summed wind rather than adding it
+					medium = force.axis;
+				} else if (!frame.alive || frame.time >= force.front) {
+					medium += force.axis;
+				}
+				continue;
+			}
+			if (type == tfx_force_noise) {
+				//The location flow joins before the noise, as on the CPU
+				if (location_forces && frame.alive) {
+					medium += tfx_rotate_vector(location_medium, frame.rotation);
+				}
+				const bool noise_at_location = location_forces && (force.type_flags & tfx_force_at_location) != 0;
+				//tfx__wide_location_delay_reached: a gone location's particles keep the noise
+				const bool noise_on = (force.type_flags & tfx_force_location_delay) == 0 || !frame.alive || frame.time >= force.front;
+				location_forces = false;
+				if (noise_on) {
+					medium += tfx_noise_medium(context.push, context.dispatch, force, context.tick, hot, cold, context.noise, context.life, noise_at_location ? frame.position : hot.position, !noise_at_location || frame.alive);
+				}
+				continue;
+			}
+			const bool at_location = location_forces && (force.type_flags & tfx_force_at_location) != 0;
+			const float3 position = at_location ? frame.position : hot.position;
+			float3 target = at_location ? location_medium : medium;
+			//An at_location attract or vortex holds its delay in front, waited out from the particle's location time
+			const bool switched_on = !at_location || frame.time >= force.front;
+			if (type == tfx_force_vortex) {
+				tfx_gpu_particle_vortex_fluctuation fluctuation = {};
+				if ((force.type_flags & tfx_force_fluctuating) != 0) {
+					fluctuation = tfx_load_fluctuation(context.push, ++row);
+					if (at_location) {
+						fluctuation = tfx_location_fluctuation(fluctuation, frame.time);
+					}
+				}
+				if (switched_on) {
+					tfx_apply_vortex_force(force, fluctuation, position, target);
+				}
+			} else if (type == tfx_force_attract) {
+				if (switched_on) {
+					tfx_apply_attract_force(force, position, target);
+				}
+			} else if (type == tfx_force_shockwave) {
+				if (at_location) {
+					tfx_apply_location_shockwave_force(force, frame.time, position, target);
+				} else {
+					tfx_apply_shockwave_force(force, force.front, position, target);
+				}
+			}
+			if (at_location) {
+				location_medium = target;
+			} else {
+				medium = target;
+			}
+		}
+		if (location_forces && frame.alive) {
+			medium += tfx_rotate_vector(location_medium, frame.rotation);
+		}
+	}
+	if (global_count != 0) {
+		const uint global_first_row = context.tick.flags >> tfx_tick_global_force_offset_shift;
+		const uint global_end_row = global_first_row + global_count;
+		if ((context.dispatch.flags & tfx_dispatch_relative_location) != 0) {
+			const tfx_ring_transform transform = context.ring_transform(cold);
+			if (transform.location_id == cold.spawn_location) {
+				float3 global_medium = float3(0.0, 0.0, 0.0);
+				tfx_apply_global_force_rows(context, global_first_row, global_end_row, transform.to_world(hot.position), global_medium);
+				medium += transform.direction_to_ring(global_medium);
+			}
+		} else {
+			tfx_apply_global_force_rows(context, global_first_row, global_end_row, hot.position, medium);
+		}
 	}
 	return medium;
 }

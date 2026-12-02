@@ -5300,6 +5300,7 @@ void tfx__initialise_dictionary(tfx_data_types_dictionary_t *dictionary) {
 	names_and_types.Insert("hidden", tfxBool);
 	names_and_types.Insert("use_path_as_trajectory", tfxBool);
 	names_and_types.Insert("orient_to_camera", tfxBool);
+	names_and_types.Insert("enable_global_forces", tfxBool);
 	names_and_types.Insert("resimulate_on_edit", tfxBool);
 	names_and_types.Insert("version", tfxUInt);
 
@@ -6176,6 +6177,7 @@ tfxINTERNAL bool tfx__descriptor_property(tfx_effect_descriptor effect, tfx_prop
 	if (tfx__property_is(query, "alt_size_lifetime_sampling")) return tfx__property_bool(out_value, state_properties.property_flags & tfxEmitterPropertyFlags_alt_size_lifetime_sampling);
 	if (tfx__property_is(query, "use_path_as_trajectory")) return tfx__property_bool(out_value, state_properties.property_flags & tfxEmitterPropertyFlags_use_path_as_trajectory);
 	if (tfx__property_is(query, "orient_to_camera")) return tfx__property_bool(out_value, state_properties.property_flags & tfxEmitterPropertyFlags_orient_to_camera);
+	if (tfx__property_is(query, "enable_global_forces")) return tfx__property_bool(out_value, state_properties.property_flags & tfxEmitterPropertyFlags_enable_global_forces);
 
 	if (tfx__property_is(query, "static_ribbon")) return tfx__property_bool(out_value, effect->ribbon_flags & tfxRibbonPropertyFlags_static);
 	if (tfx__property_is(query, "ribbon_path_morph")) return tfx__property_bool(out_value, effect->ribbon_flags & tfxRibbonPropertyFlags_enable_morph);
@@ -6770,6 +6772,8 @@ void tfx__assign_effector_property_bool(tfx_effect_descriptor effect, tfx_str256
 		if (value) { effect->state_properties.property_flags |= tfxEmitterPropertyFlags_use_path_as_trajectory; } else { effect->state_properties.property_flags &= ~tfxEmitterPropertyFlags_use_path_as_trajectory; }
 	} else if (*field == "orient_to_camera") {
 		if (value) { effect->state_properties.property_flags |= tfxEmitterPropertyFlags_orient_to_camera; } else { effect->state_properties.property_flags &= ~tfxEmitterPropertyFlags_orient_to_camera; }
+	} else if (*field == "enable_global_forces") {
+		if (value) { effect->state_properties.property_flags |= tfxEmitterPropertyFlags_enable_global_forces; } else { effect->state_properties.property_flags &= ~tfxEmitterPropertyFlags_enable_global_forces; }
 	} else if (*field == "spawn_location_source") {
 		if (value) { effect->state_properties.shared_flags |= tfxSharedEmitterPropertyFlags_spawn_location_source; } else { effect->state_properties.shared_flags &= ~tfxSharedEmitterPropertyFlags_spawn_location_source; }
 	} else if (*field == "use_color_hint") {
@@ -11924,7 +11928,8 @@ void tfx__restart_stage_effect(tfx_stage pm, tfxU32 effect_slot) {
 	tfxU32 gpu_key = effect.gpu_key;
 	tfxEmitterStateFlags overrides = effect.state_flags & (tfxEffectStateFlags_override_overall_scale
 		| tfxEffectStateFlags_override_orientiation | tfxEffectStateFlags_override_width_multiplier
-		| tfxEffectStateFlags_override_height_multiplier | tfxEffectStateFlags_override_depth_multiplier);
+		| tfxEffectStateFlags_override_height_multiplier | tfxEffectStateFlags_override_depth_multiplier
+		| tfxEffectStateFlags_override_global_forces | tfxEffectStateFlags_enable_global_forces);
 
 	tfx__release_stage_effect_emitters(pm, effect_slot);
 	tfx__reset_effect_state(pm, effect_slot, source_effect);
@@ -12550,6 +12555,8 @@ tfxINTERNAL void tfx__update_stage_tick(tfx_stage pm, double elapsed_time, bool 
 		tfxU32 current_warmup_buffer = 0;
 		pm->flags |= tfxStageFlags_warming_up | tfxStageFlags_skip_instance_writes;
 		tfx__set_stage_timings(pm, pm->warmup_delta_time, pm->max_frame_length);
+		//Warmup sees ambient global wind/attract/vortex, skips shockwaves, and never advances global clocks
+		tfx__resolve_stage_global_forces(pm, false);
 		while (pm->warmup_effects[current_warmup_buffer].current_size > 0) {
 			tfxU32 next_warmup_buffer = current_warmup_buffer ^ 1;
 
@@ -12739,6 +12746,7 @@ tfxINTERNAL void tfx__update_stage_tick(tfx_stage pm, double elapsed_time, bool 
 
 	tfxBENCH_PHASE_BEGIN(spawn);
 	tfx__set_stage_timings(pm, elapsed_time, pm->max_frame_length);
+	tfx__resolve_stage_global_forces(pm, true);
 	if (!write_instances) {
 		pm->flags |= tfxStageFlags_skip_instance_writes;
 	}
@@ -13126,6 +13134,7 @@ tfxINTERNAL void tfx__do_stage_update(tfx_stage pm, double step_length, tfxU32 s
 		tfx__track_write_span(pm, step_length, step_count, write_step_count);
 		tfx__sync_unlock(&pm->update_thread_mutex);
 		tfx__apply_user_spawn_locations(pm, (float)(tfx__Min(step_length, (double)pm->max_frame_length) * step_count));
+		tfx__apply_global_forces(pm);
 		tfx__update_stage(pm);
 	} else {
 		tfx__sync_lock(&pm->update_thread_mutex);
@@ -13146,6 +13155,7 @@ tfxINTERNAL void tfx__do_stage_update(tfx_stage pm, double step_length, tfxU32 s
 		tfx__track_write_span(pm, step_length, step_count, write_step_count);
 		//No update is running now so this is the one point where the update's view of the locations can change
 		tfx__apply_user_spawn_locations(pm, (float)(tfx__Min(step_length, (double)pm->max_frame_length) * step_count));
+		tfx__apply_global_forces(pm);
 		bool spawned = tfx__ensure_update_thread_locked(pm);
 		if (spawned) {
 			//Publish the work and wake the thread. This does NOT wait for it - the update
@@ -13933,181 +13943,235 @@ void tfx_setup_forces_policy::apply(tfx_control_work_entry_t *work_entry, tfx_po
 	tfx_particle_emitter_properties_t *properties = work_entry->properties;
 	ctx.emitter = emitter;
 
-	//Every chain carries this policy now, so a force free emitter has to leave the accumulator and the anisotropic split alone.
-	if (!(emitter->state_properties.control_profile & tfxEmitterControlProfile_forces)) {
+	const bool has_emitter_forces = (emitter->state_properties.control_profile & tfxEmitterControlProfile_forces) != 0;
+	const bool stage_has_global_forces = pm.has_global_wind || pm.resolved_global_force_count != 0;
+	tfx_effect_state_t *parent_effect = &pm.effects[emitter->parent_index];
+	const bool uses_global_forces = stage_has_global_forces && tfx__emitter_uses_global_forces(*parent_effect, *emitter);
+
+	//Every chain carries this policy, so an emitter with neither local nor global forces leaves the accumulator and anisotropic split alone.
+	if (!has_emitter_forces && !uses_global_forces) {
 		return;
 	}
 
-	tfx_effect_state_t *parent_effect = &pm.effects[emitter->parent_index];
-	float global_force_scalar = parent_effect->noise;
-
-	//The frame the authored direction is resolved against. World is the default because the medium does not
-	//rotate with anything - two emitters in one effect must agree on which way the wind blows - while effect and
-	//emitter space let a force be carried around by whatever it is attached to.
-	tfx_force_space_t space;
-	tfx__get_force_space(&pm, emitter, work_entry->overall_scale, &space);
-
-	//Wind is position independent, so the whole wind group collapses to one vector and only reaches resolved_forces
-	//when some user spawn locations haven't reached its delay. The position dependent types cannot collapse, so they
-	//are packed one type at a time, giving each a contiguous run for its own loop to walk.
-	tfx_user_spawn_locations_t *force_locations = tfx__force_frame_user_spawn_locations(&pm, *emitter, work_entry->shared_properties->emission_type);
-	tfx_user_spawn_locations_t *timing_locations = tfx__location_timed_user_spawn_locations(&pm, *emitter, work_entry->shared_properties->emission_type);
-	work_entry->force_locations = timing_locations;
-	work_entry->force_locations_in_place = force_locations == nullptr;
-	work_entry->force_location_anchor = emitter->world_position - emitter->user_spawn_offset;
-	work_entry->location_delay = emitter->state_properties.delay_spawning;
-	work_entry->location_loop_length = emitter->source_emitter->state_properties.loop_length;
-	work_entry->location_inverse_loop_length = work_entry->location_loop_length > 0.f ? 1.f / work_entry->location_loop_length : 0.f;
-	const tfxU32 location_pass_count = timing_locations ? 2 : 1;
-
 	tfx_vec3_t summed_medium = { 0.f, 0.f, 0.f };
-	tfxU32 resolved_count = 0;
-	for (tfxU32 group_type = 0; group_type != tfxFORCE_TYPE_COUNT; ++group_type) {
-		work_entry->force_group_start[group_type] = resolved_count;
-		for (tfxU32 location_pass = 0; location_pass != location_pass_count; ++location_pass) {
-			for (tfxU32 i = 0; i != properties->force_count; ++i) {
-				const tfx_force_t *force = &properties->forces[i];
-				if ((tfxU32)force->type != group_type) continue;
-				if (!(force->flags & tfxForceFlags_enabled)) continue;
-				const bool position_force = force->type == tfxForceAttract || force->type == tfxForceVortex || force->type == tfxForceShockwave;
-				//A local bank only needs the location pass for a force that's timed by the location
-				const bool at_locations = position_force && timing_locations && force->space != tfxForceSpaceWorld && (force_locations || tfx__force_needs_location_clock(force));
-				if (at_locations != (location_pass == 1)) continue;
-				//Wind and noise stay in the first pass and time each lane themselves
-				const bool timed_in_place = !position_force && timing_locations && force->space != tfxForceSpaceWorld && tfx__force_needs_location_clock(force);
-				if (force->delay > emitter->age && !at_locations && !timed_in_place) continue;
+	if (has_emitter_forces) {
+		//The frame the authored direction is resolved against. World is the default because the medium does not
+		//rotate with anything - two emitters in one effect must agree on which way the wind blows - while effect and
+		//emitter space let a force be carried around by whatever it is attached to.
+		tfx_force_space_t space;
+		tfx__get_force_space(&pm, emitter, work_entry->overall_scale, &space);
+		float global_force_scalar = parent_effect->noise;
 
-				float strength = force->strength * global_force_scalar;
+		//Wind is position independent, so the whole wind group collapses to one vector and only reaches resolved_forces
+		//when some user spawn locations haven't reached its delay. The position dependent types cannot collapse, so they
+		//are packed one type at a time, giving each a contiguous run for its own loop to walk.
+		tfx_user_spawn_locations_t *force_locations = tfx__force_frame_user_spawn_locations(&pm, *emitter, work_entry->shared_properties->emission_type);
+		tfx_user_spawn_locations_t *timing_locations = tfx__location_timed_user_spawn_locations(&pm, *emitter, work_entry->shared_properties->emission_type);
+		work_entry->force_locations = timing_locations;
+		work_entry->force_locations_in_place = force_locations == nullptr;
+		work_entry->force_location_anchor = emitter->world_position - emitter->user_spawn_offset;
+		work_entry->location_delay = emitter->state_properties.delay_spawning;
+		work_entry->location_loop_length = emitter->source_emitter->state_properties.loop_length;
+		work_entry->location_inverse_loop_length = work_entry->location_loop_length > 0.f ? 1.f / work_entry->location_loop_length : 0.f;
+		const tfxU32 location_pass_count = timing_locations ? 2 : 1;
 
-				switch (force->type) {
-					case tfxForceWind: {
-						const tfx_location_reach reach = timed_in_place ? tfx__location_force_reach(timing_locations, *emitter, force, nullptr) : tfx_location_reach_all;
-						if (reach == tfx_location_reach_none) continue;
-						if (reach == tfx_location_reach_all) {
-							if (!tfx__resolve_wind_force(force, &space, strength, &summed_medium)) continue;		//No direction means no flow, whatever the strength says
-							break;
-						}
-						tfx_vec3_t flow = { 0.f, 0.f, 0.f };
-						if (!tfx__resolve_wind_force(force, &space, strength, &flow)) continue;
-						tfx_force_resolved_t *resolved = &work_entry->resolved_forces[resolved_count];
-						*resolved = tfx_force_resolved_t{};
-						resolved->axis_x = tfxWideSetSingle(flow.x);
-						resolved->axis_y = tfxWideSetSingle(flow.y);
-						resolved->axis_z = tfxWideSetSingle(flow.z);
-						resolved->flags = tfx_force_resolved_flag_location_delay;
-						resolved->location_delay = force->delay;
-						ctx.flags |= tfx_ctx_policy_flag_location_clock;
-						resolved_count++;
-						break;
-					}
-					case tfxForceAttract:
-					case tfxForceVortex:
-					case tfxForceShockwave: {
-						tfx_resolved_position_force_t scalar;
-						if (!tfx__resolve_position_force(force, &space, strength, at_locations, &scalar)) continue;
-						const tfx_location_reach reach = at_locations ? tfx__location_force_reach(timing_locations, *emitter, force, &scalar) : tfx_location_reach_all;
-						if (reach == tfx_location_reach_none) continue;
-						tfx_force_resolved_t *resolved = &work_entry->resolved_forces[resolved_count];
-						*resolved = tfx_force_resolved_t{};
-						resolved->origin_x = tfxWideSetSingle(scalar.origin.x);
-						resolved->origin_y = tfxWideSetSingle(scalar.origin.y);
-						resolved->origin_z = tfxWideSetSingle(scalar.origin.z);
-						resolved->strength = tfxWideSetSingle(scalar.strength);
-						resolved->falloff_scale = tfxWideSetSingle(scalar.falloff_scale);
-						resolved->profile_graph = scalar.profile_graph;
-						resolved->flags = scalar.flags;
-						if (force->type == tfxForceVortex) {
-							resolved->axis_x = tfxWideSetSingle(scalar.axis.x);
-							resolved->axis_y = tfxWideSetSingle(scalar.axis.y);
-							resolved->axis_z = tfxWideSetSingle(scalar.axis.z);
-							resolved->vortex.radial_ratio = tfxWideSetSingle(scalar.radial_ratio);
-							resolved->vortex.axial_ratio = tfxWideSetSingle(scalar.axial_ratio);
-							if (scalar.flags & tfx_force_resolved_flag_fluctuating) {
-								memcpy(resolved->vortex.reference, scalar.reference, sizeof(scalar.reference));
-								memcpy(resolved->vortex.reference_turn, scalar.reference_turn, sizeof(scalar.reference_turn));
-								resolved->vortex.fluctuation = scalar.fluctuation;
-								if (at_locations) {
-									tfx__vortex_fluctuation_turns(&scalar.fluctuation_motion, force->delay, &resolved->vortex.turns);
-									ctx.location_fluctuations[resolved_count].local_id = tfxINVALID;
-								}
+		tfxU32 resolved_count = 0;
+		for (tfxU32 group_type = 0; group_type != tfxFORCE_TYPE_COUNT; ++group_type) {
+			work_entry->force_group_start[group_type] = resolved_count;
+			for (tfxU32 location_pass = 0; location_pass != location_pass_count; ++location_pass) {
+				for (tfxU32 i = 0; i != properties->force_count; ++i) {
+					const tfx_force_t *force = &properties->forces[i];
+					if ((tfxU32)force->type != group_type) continue;
+					if (!(force->flags & tfxForceFlags_enabled)) continue;
+					const bool position_force = force->type == tfxForceAttract || force->type == tfxForceVortex || force->type == tfxForceShockwave;
+					//A local bank only needs the location pass for a force that's timed by the location
+					const bool at_locations = position_force && timing_locations && force->space != tfxForceSpaceWorld && (force_locations || tfx__force_needs_location_clock(force));
+					if (at_locations != (location_pass == 1)) continue;
+					//Wind and noise stay in the first pass and time each lane themselves
+					const bool timed_in_place = !position_force && timing_locations && force->space != tfxForceSpaceWorld && tfx__force_needs_location_clock(force);
+					if (force->delay > emitter->age && !at_locations && !timed_in_place) continue;
+
+					float strength = force->strength * global_force_scalar;
+
+					switch (force->type) {
+						case tfxForceWind: {
+							const tfx_location_reach reach = timed_in_place ? tfx__location_force_reach(timing_locations, *emitter, force, nullptr) : tfx_location_reach_all;
+							if (reach == tfx_location_reach_none) continue;
+							if (reach == tfx_location_reach_all) {
+								if (!tfx__resolve_wind_force(force, &space, strength, &summed_medium)) continue;		//No direction means no flow, whatever the strength says
+								break;
 							}
-						} else if (force->type == tfxForceShockwave) {
-							resolved->shockwave.front = tfxWideSetSingle(scalar.front);
-							if (at_locations) {
-								resolved->shockwave.front_speed = tfxWideSetSingle(scalar.front_speed);
-								resolved->shockwave.radius = tfxWideSetSingle(scalar.front_radius);
-							}
-						}
-						if (at_locations) {
-							resolved->location_delay = force->delay;
-							resolved->flags |= force->type != tfxForceShockwave && reach == tfx_location_reach_some ? tfx_force_resolved_flag_location_delay : 0;
-							if (force->type == tfxForceShockwave || resolved->flags & (tfx_force_resolved_flag_location_delay | tfx_force_resolved_flag_fluctuating)) {
-								ctx.flags |= tfx_ctx_policy_flag_location_clock;
-							}
-						}
-						ctx.flags |= at_locations ? tfx_ctx_policy_flag_location_forces : tfx_ctx_policy_flag_has_position_forces;
-						resolved_count++;
-						break;
-					}
-					case tfxForceNoise: {
-						const tfx_location_reach reach = timed_in_place ? tfx__location_force_reach(timing_locations, *emitter, force, nullptr) : tfx_location_reach_all;
-						if (reach == tfx_location_reach_none) continue;
-						tfx_force_resolved_t *resolved = &work_entry->resolved_forces[resolved_count];
-						*resolved = tfx_force_resolved_t{};
-						resolved->noise.algorithm = force->noise.algorithm;
-						if (reach == tfx_location_reach_some) {
-							resolved->flags |= tfx_force_resolved_flag_location_delay;
+							tfx_vec3_t flow = { 0.f, 0.f, 0.f };
+							if (!tfx__resolve_wind_force(force, &space, strength, &flow)) continue;
+							tfx_force_resolved_t *resolved = &work_entry->resolved_forces[resolved_count];
+							*resolved = tfx_force_resolved_t{};
+							resolved->axis_x = tfxWideSetSingle(flow.x);
+							resolved->axis_y = tfxWideSetSingle(flow.y);
+							resolved->axis_z = tfxWideSetSingle(flow.z);
+							resolved->flags = tfx_force_resolved_flag_location_delay;
 							resolved->location_delay = force->delay;
 							ctx.flags |= tfx_ctx_policy_flag_location_clock;
+							resolved_count++;
+							break;
 						}
-						tfx_resolved_noise_force_t resolved_noise;
-						tfx__resolve_noise_force(force, emitter, parent_effect, &space.inverse_emitter_rotation, space.to_local_space, space.overall_scale, &resolved_noise);
-						resolved->strength = tfxWideSetSingle(resolved_noise.strength);
-						if (resolved_noise.profile_graph) {
-							resolved->origin_x = tfxWideSetSingle(resolved_noise.origin.x);
-							resolved->origin_y = tfxWideSetSingle(resolved_noise.origin.y);
-							resolved->origin_z = tfxWideSetSingle(resolved_noise.origin.z);
-							resolved->falloff_scale = tfxWideSetSingle(1.f / resolved_noise.falloff_distance);
-							resolved->profile_graph = resolved_noise.profile_graph;
-							resolved->flags |= tfx_force_resolved_flag_bounded;
-							resolved->flags |= tfx__graph_has_bezier_curves(resolved_noise.profile_graph) ? tfx_force_resolved_flag_profile_is_bezier : 0;
-							ctx.flags |= force_locations && force->space != tfxForceSpaceWorld ? tfx_ctx_policy_flag_location_noise : 0;
+						case tfxForceAttract:
+						case tfxForceVortex:
+						case tfxForceShockwave: {
+							tfx_resolved_position_force_t scalar;
+							if (!tfx__resolve_position_force(force, &space, strength, at_locations, &scalar)) continue;
+							const tfx_location_reach reach = at_locations ? tfx__location_force_reach(timing_locations, *emitter, force, &scalar) : tfx_location_reach_all;
+							if (reach == tfx_location_reach_none) continue;
+							tfx_force_resolved_t *resolved = &work_entry->resolved_forces[resolved_count];
+							*resolved = tfx_force_resolved_t{};
+							resolved->origin_x = tfxWideSetSingle(scalar.origin.x);
+							resolved->origin_y = tfxWideSetSingle(scalar.origin.y);
+							resolved->origin_z = tfxWideSetSingle(scalar.origin.z);
+							resolved->strength = tfxWideSetSingle(scalar.strength);
+							resolved->falloff_scale = tfxWideSetSingle(scalar.falloff_scale);
+							resolved->profile = &scalar.profile_graph->wide_graph;
+							resolved->flags = scalar.flags;
+							if (force->type == tfxForceVortex) {
+								resolved->axis_x = tfxWideSetSingle(scalar.axis.x);
+								resolved->axis_y = tfxWideSetSingle(scalar.axis.y);
+								resolved->axis_z = tfxWideSetSingle(scalar.axis.z);
+								resolved->vortex.radial_ratio = tfxWideSetSingle(scalar.radial_ratio);
+								resolved->vortex.axial_ratio = tfxWideSetSingle(scalar.axial_ratio);
+								if (scalar.flags & tfx_force_resolved_flag_fluctuating) {
+									memcpy(resolved->vortex.reference, scalar.reference, sizeof(scalar.reference));
+									memcpy(resolved->vortex.reference_turn, scalar.reference_turn, sizeof(scalar.reference_turn));
+									resolved->vortex.fluctuation = scalar.fluctuation;
+									if (at_locations) {
+										tfx__vortex_fluctuation_turns(&scalar.fluctuation_motion, force->delay, &resolved->vortex.turns);
+										ctx.location_fluctuations[resolved_count].local_id = tfxINVALID;
+									}
+								}
+							} else if (force->type == tfxForceShockwave) {
+								resolved->shockwave.front = tfxWideSetSingle(scalar.front);
+								if (at_locations) {
+									resolved->shockwave.front_speed = tfxWideSetSingle(scalar.front_speed);
+									resolved->shockwave.radius = tfxWideSetSingle(scalar.front_radius);
+								}
+							}
+							if (at_locations) {
+								resolved->location_delay = force->delay;
+								resolved->flags |= force->type != tfxForceShockwave && reach == tfx_location_reach_some ? tfx_force_resolved_flag_location_delay : 0;
+								if (force->type == tfxForceShockwave || resolved->flags & (tfx_force_resolved_flag_location_delay | tfx_force_resolved_flag_fluctuating)) {
+									ctx.flags |= tfx_ctx_policy_flag_location_clock;
+								}
+							}
+							ctx.flags |= at_locations ? tfx_ctx_policy_flag_location_forces : tfx_ctx_policy_flag_has_position_forces;
+							resolved_count++;
+							break;
 						}
-						if (force->noise.algorithm != tfxWhiteNoise) {
-							ctx.velocity_turbulance_graph = &work_entry->graphs->graphs[tfxEmitter_overtime_velocity_turbulance_index];
-							ctx.velocity_turbulance_easing = tfx__get_wide_easing_function(ctx.velocity_turbulance_graph->easing_type);
-							ctx.noise_resolution_graph = &work_entry->graphs->graphs[tfxEmitter_overtime_noise_resolution_index];
-							ctx.noise_resolution_easing = tfx__get_wide_easing_function(ctx.noise_resolution_graph->easing_type);
-							ctx.flags |= tfx__graph_has_bezier_curves(ctx.velocity_turbulance_graph) ? tfx_ctx_policy_flag_velocity_turbulance_is_bezier_graph : 0;
-							ctx.flags |= tfx__graph_can_oscillate(ctx.velocity_turbulance_graph) ? tfx_ctx_policy_flag_velocity_turbulance_has_oscillator : 0;
-							ctx.flags |= tfx__graph_has_bezier_curves(ctx.noise_resolution_graph) ? tfx_ctx_policy_flag_noise_resolution_is_bezier_graph : 0;
-							ctx.flags |= tfx__graph_can_oscillate(ctx.noise_resolution_graph) ? tfx_ctx_policy_flag_noise_resolution_has_oscillator : 0;
-							ctx.global_noise = tfxWideSetSingle(work_entry->global_noise);
-							tfx__setup_anisotropic_noise(work_entry, ctx);
-						} else if (force->noise.algorithm == tfxWhiteNoise) {
-							ctx.motion_randomness_base = tfxWideSetSingle(tfx__sample_motion_randomness_base(ctx.emitter));
-							ctx.motion_randomness_graph = &work_entry->graphs->graphs[tfxEmitter_overtime_motion_randomness_index];
-							ctx.motion_randomness_easing = tfx__get_wide_easing_function(ctx.motion_randomness_graph->easing_type);
-							ctx.flags |= tfx__graph_has_bezier_curves(ctx.motion_randomness_graph) ?  tfx_ctx_policy_flag_motion_randomness_is_bezier_graph : 0;
-							ctx.flags |= tfx__graph_can_oscillate(ctx.motion_randomness_graph) ?  tfx_ctx_policy_flag_motion_randomness_has_oscillator : 0;
-							ctx.global_noise = tfxWideSetSingle(work_entry->global_noise);
-							tfx__setup_anisotropic_noise(work_entry, ctx);
+						case tfxForceNoise: {
+							const tfx_location_reach reach = timed_in_place ? tfx__location_force_reach(timing_locations, *emitter, force, nullptr) : tfx_location_reach_all;
+							if (reach == tfx_location_reach_none) continue;
+							tfx_force_resolved_t *resolved = &work_entry->resolved_forces[resolved_count];
+							*resolved = tfx_force_resolved_t{};
+							resolved->noise.algorithm = force->noise.algorithm;
+							if (reach == tfx_location_reach_some) {
+								resolved->flags |= tfx_force_resolved_flag_location_delay;
+								resolved->location_delay = force->delay;
+								ctx.flags |= tfx_ctx_policy_flag_location_clock;
+							}
+							tfx_resolved_noise_force_t resolved_noise;
+							tfx__resolve_noise_force(force, emitter, parent_effect, &space.inverse_emitter_rotation, space.to_local_space, space.overall_scale, &resolved_noise);
+							resolved->strength = tfxWideSetSingle(resolved_noise.strength);
+							if (resolved_noise.profile_graph) {
+								resolved->origin_x = tfxWideSetSingle(resolved_noise.origin.x);
+								resolved->origin_y = tfxWideSetSingle(resolved_noise.origin.y);
+								resolved->origin_z = tfxWideSetSingle(resolved_noise.origin.z);
+								resolved->falloff_scale = tfxWideSetSingle(1.f / resolved_noise.falloff_distance);
+								resolved->profile = &resolved_noise.profile_graph->wide_graph;
+								resolved->flags |= tfx_force_resolved_flag_bounded;
+								resolved->flags |= tfx__graph_has_bezier_curves(resolved_noise.profile_graph) ? tfx_force_resolved_flag_profile_is_bezier : 0;
+								ctx.flags |= force_locations && force->space != tfxForceSpaceWorld ? tfx_ctx_policy_flag_location_noise : 0;
+							}
+							if (force->noise.algorithm != tfxWhiteNoise) {
+								ctx.velocity_turbulance_graph = &work_entry->graphs->graphs[tfxEmitter_overtime_velocity_turbulance_index];
+								ctx.velocity_turbulance_easing = tfx__get_wide_easing_function(ctx.velocity_turbulance_graph->easing_type);
+								ctx.noise_resolution_graph = &work_entry->graphs->graphs[tfxEmitter_overtime_noise_resolution_index];
+								ctx.noise_resolution_easing = tfx__get_wide_easing_function(ctx.noise_resolution_graph->easing_type);
+								ctx.flags |= tfx__graph_has_bezier_curves(ctx.velocity_turbulance_graph) ? tfx_ctx_policy_flag_velocity_turbulance_is_bezier_graph : 0;
+								ctx.flags |= tfx__graph_can_oscillate(ctx.velocity_turbulance_graph) ? tfx_ctx_policy_flag_velocity_turbulance_has_oscillator : 0;
+								ctx.flags |= tfx__graph_has_bezier_curves(ctx.noise_resolution_graph) ? tfx_ctx_policy_flag_noise_resolution_is_bezier_graph : 0;
+								ctx.flags |= tfx__graph_can_oscillate(ctx.noise_resolution_graph) ? tfx_ctx_policy_flag_noise_resolution_has_oscillator : 0;
+								ctx.global_noise = tfxWideSetSingle(work_entry->global_noise);
+								tfx__setup_anisotropic_noise(work_entry, ctx);
+							} else if (force->noise.algorithm == tfxWhiteNoise) {
+								ctx.motion_randomness_base = tfxWideSetSingle(tfx__sample_motion_randomness_base(ctx.emitter));
+								ctx.motion_randomness_graph = &work_entry->graphs->graphs[tfxEmitter_overtime_motion_randomness_index];
+								ctx.motion_randomness_easing = tfx__get_wide_easing_function(ctx.motion_randomness_graph->easing_type);
+								ctx.flags |= tfx__graph_has_bezier_curves(ctx.motion_randomness_graph) ?  tfx_ctx_policy_flag_motion_randomness_is_bezier_graph : 0;
+								ctx.flags |= tfx__graph_can_oscillate(ctx.motion_randomness_graph) ?  tfx_ctx_policy_flag_motion_randomness_has_oscillator : 0;
+								ctx.global_noise = tfxWideSetSingle(work_entry->global_noise);
+								tfx__setup_anisotropic_noise(work_entry, ctx);
+							}
+							resolved_count++;
+							break;
 						}
-						resolved_count++;
-						break;
 					}
 				}
+				if (location_pass == 0) {
+					work_entry->force_location_start[group_type] = resolved_count;
+				}
 			}
-			if (location_pass == 0) {
-				work_entry->force_location_start[group_type] = resolved_count;
+			work_entry->force_group_count[group_type] = resolved_count - work_entry->force_group_start[group_type];
+		}
+		work_entry->resolved_force_count = resolved_count;
+		//Wind and noise delays only need each lane's location time, so the frame can leave the positions alone
+		if (!(ctx.flags & (tfx_ctx_policy_flag_location_forces | tfx_ctx_policy_flag_location_noise))) {
+			work_entry->force_locations_in_place = true;
+		}
+	} else {
+		//Work entries are recycled without zeroing, so clear the emitter counts before tfx_apply_forces runs
+		work_entry->resolved_force_count = 0;
+		for (tfxU32 group_type = 0; group_type != tfxFORCE_TYPE_COUNT; ++group_type) {
+			work_entry->force_group_count[group_type] = 0;
+		}
+	}
+
+	if (uses_global_forces) {
+		const tfx_emission_type emission_type = work_entry->shared_properties->emission_type;
+		const tfxSharedEmitterFlags shared_flags = emitter->state_properties.shared_flags;
+		tfx_user_spawn_locations_t *relative_locations = tfx__relative_user_spawn_locations(&pm, *emitter, emission_type);
+		const bool bank_is_relative = relative_locations != nullptr
+			|| ((shared_flags & tfxSharedEmitterPropertyFlags_relative_position) && emission_type != tfxOtherEmitter && emission_type != tfxSpawnOnRibbon)
+			|| (emitter->state_flags & tfxEmitterStateFlags_src_ribbon_is_also_relative) != 0;
+		if (!bank_is_relative) {
+			if (pm.has_global_wind) {
+				summed_medium.x += pm.global_wind_medium.x;
+				summed_medium.y += pm.global_wind_medium.y;
+				summed_medium.z += pm.global_wind_medium.z;
+			}
+			if (pm.resolved_global_force_count != 0) {
+				ctx.flags |= tfx_ctx_policy_flag_global_position_forces;
+			}
+		} else {
+			const bool has_location_rotation = relative_locations != nullptr && (relative_locations->flags & tfxUserSpawnLocationListFlags_has_rotation) != 0;
+			if (pm.has_global_wind && !has_location_rotation) {
+				tfx_quaternion_t inverse_emitter_rotation = emitter->rotation;
+				inverse_emitter_rotation.x = -inverse_emitter_rotation.x;
+				inverse_emitter_rotation.y = -inverse_emitter_rotation.y;
+				inverse_emitter_rotation.z = -inverse_emitter_rotation.z;
+				tfx_vec3_t local_wind = tfx__rotate_vector_quaternion(&inverse_emitter_rotation, pm.global_wind_medium);
+				summed_medium.x += local_wind.x;
+				summed_medium.y += local_wind.y;
+				summed_medium.z += local_wind.z;
+			}
+			if (pm.resolved_global_force_count != 0 || (pm.has_global_wind && has_location_rotation)) {
+				tfx_vec3_t handle = emission_type == tfxPath ? tfx_vec3_t(0.f, 0.f, 0.f) : emitter->handle;
+				if (relative_locations) {
+					handle += tfx__user_spawn_handle_offset(*emitter, emitter->rotation, work_entry->overall_scale);
+				}
+				ctx.global_relative_locations = relative_locations;
+				ctx.global_relative_handle = handle;
+				ctx.flags |= tfx_ctx_policy_flag_global_forces_relative;
+				if (pm.has_global_wind && has_location_rotation) {
+					ctx.flags |= tfx_ctx_policy_flag_global_relative_wind;
+				}
 			}
 		}
-		work_entry->force_group_count[group_type] = resolved_count - work_entry->force_group_start[group_type];
-	}
-	work_entry->resolved_force_count = resolved_count;
-	//Wind and noise delays only need each lane's location time, so the frame can leave the positions alone
-	if (!(ctx.flags & (tfx_ctx_policy_flag_location_forces | tfx_ctx_policy_flag_location_noise))) {
-		work_entry->force_locations_in_place = true;
 	}
 
 	ctx.force_medium_x = tfxWideSetSingle(summed_medium.x);
@@ -23092,6 +23156,69 @@ tfxINTERNAL void tfx__pack_gpu_force_rows(tfx_stage pm, tfx_particle_emitter_sta
 		}
 	}
 	tick->force_count = pm->gpu_force_rows.current_size - tick->force_offset;
+	TFX_ASSERT(tick->force_count <= tfxGPU_TICK_EMITTER_FORCE_COUNT_MASK);	//Emitter force row count exceeds 16-bit tick field
+}
+
+//Packs this tick's already-resolved stage global forces once into gpu_force_rows, shared by every opted-in GPU ring updated this tick
+tfxINTERNAL void tfx__pack_gpu_global_force_rows(tfx_stage stage, tfxU32 *out_offset, tfxU32 *out_count) {
+	*out_offset = stage->gpu_force_rows.current_size;
+	if (stage->has_global_wind) {
+		tfx_gpu_particle_force_t *row = tfx__push_gpu_force_row(stage);
+		row->type_flags = tfxGPUForceType_wind;
+		row->axis.x = stage->global_wind_medium.x;
+		row->axis.y = stage->global_wind_medium.y;
+		row->axis.z = stage->global_wind_medium.z;
+	}
+	//resolved_global_force_scalars is already grouped in Vortex, Attract, Shockwave order by tfx__resolve_stage_global_forces
+	for (tfxU32 force_index = 0; force_index != stage->resolved_global_force_count; ++force_index) {
+		const tfx_resolved_global_force_scalar_t &scalar = stage->resolved_global_force_scalars[force_index];
+		tfx_gpu_particle_force_type gpu_type = tfxGPUForceType_attract;
+		switch (scalar.type) {
+			case tfxGlobalForce_vortex:    gpu_type = tfxGPUForceType_vortex;    break;
+			case tfxGlobalForce_attract:   gpu_type = tfxGPUForceType_attract;   break;
+			case tfxGlobalForce_shockwave: gpu_type = tfxGPUForceType_shockwave; break;
+			default: continue;
+		}
+		tfx_gpu_particle_force_t *row = tfx__push_gpu_force_row(stage);
+		const bool is_bezier = (scalar.flags & tfx_force_resolved_flag_profile_is_bezier) != 0;
+		row->type_flags = (tfxU32)gpu_type | (is_bezier ? tfxGPUForceFlags_profile_bezier : 0);
+		row->profile.x = scalar.profile[0];
+		row->profile.w = scalar.profile[3];
+		if (is_bezier) {
+			row->profile.y = scalar.profile[1];
+			row->profile.z = scalar.profile[2];
+		} else {
+			row->profile.y = tfx__linear_sampler(scalar.profile[0], scalar.profile[3], 1.f / 3.f);
+			row->profile.z = tfx__linear_sampler(scalar.profile[0], scalar.profile[3], 2.f / 3.f);
+		}
+		row->strength = scalar.strength;
+		row->falloff_scale = scalar.falloff_scale;
+		row->front = scalar.front;
+		row->origin.x = scalar.origin.x;
+		row->origin.y = scalar.origin.y;
+		row->origin.z = scalar.origin.z;
+		row->radial_ratio = scalar.radial_ratio;
+		row->axis.x = scalar.axis.x;
+		row->axis.y = scalar.axis.y;
+		row->axis.z = scalar.axis.z;
+		row->axial_ratio = scalar.axial_ratio;
+		if (scalar.flags & tfx_force_resolved_flag_fluctuating) {
+			row->type_flags |= tfxGPUForceFlags_fluctuating;
+			tfx_gpu_particle_vortex_fluctuation_t fluctuation;
+			memset(&fluctuation, 0, sizeof(tfx_gpu_particle_vortex_fluctuation_t));
+			fluctuation.reference.x = scalar.reference[0];
+			fluctuation.reference.y = scalar.reference[1];
+			fluctuation.reference.z = scalar.reference[2];
+			fluctuation.reference_turn.x = scalar.reference_turn[0];
+			fluctuation.reference_turn.y = scalar.reference_turn[1];
+			fluctuation.reference_turn.z = scalar.reference_turn[2];
+			fluctuation.lobes = scalar.fluctuation.lobes;
+			memcpy(fluctuation.harmonic_cos, scalar.fluctuation.harmonic_cos, sizeof(scalar.fluctuation.harmonic_cos));
+			memcpy(fluctuation.harmonic_sin, scalar.fluctuation.harmonic_sin, sizeof(scalar.fluctuation.harmonic_sin));
+			memcpy(tfx__push_gpu_force_row(stage), &fluctuation, sizeof(tfx_gpu_particle_vortex_fluctuation_t));
+		}
+	}
+	*out_count = stage->gpu_force_rows.current_size - *out_offset;
 }
 
 //Serial over the rings once spawning has finished: reserves this tick's rows and slots and records the tick. The packing
@@ -23101,6 +23228,10 @@ void tfx__record_gpu_groups(tfx_stage pm) {
 	pm->gpu_pack_work.clear();
 	pm->gpu_pack_work.reserve(pm->gpu_groups.current_size);
 	const float delta_time_seconds = (float)pm->frame_length * 0.001f;
+	const bool stage_has_global_forces = pm->has_global_wind || pm->resolved_global_force_count != 0;
+	bool packed_global_forces = false;
+	tfxU32 global_force_offset = 0;
+	tfxU32 global_force_count = 0;
 	bool recorded_tick = false;
 	for (tfxU32 group_index = 0; group_index != pm->gpu_groups.current_size; ++group_index) {
 		tfx_gpu_particle_group_t &group = pm->gpu_groups[group_index];
@@ -23190,6 +23321,18 @@ void tfx__record_gpu_groups(tfx_stage pm) {
 		tick.location_age_offset = 0.f;
 		if (emitter.state_properties.control_profile & tfxEmitterControlProfile_forces) {
 			tfx__pack_gpu_force_rows(pm, emitter, properties, &tick);
+		}
+		if (stage_has_global_forces && tfx__emitter_uses_global_forces(pm->effects[emitter.parent_index], emitter)) {
+			if (!packed_global_forces) {
+				tfx__pack_gpu_global_force_rows(pm, &global_force_offset, &global_force_count);
+				packed_global_forces = true;
+			}
+			if (global_force_count != 0) {
+				TFX_ASSERT(global_force_count <= tfxGPU_TICK_EMITTER_FORCE_COUNT_MASK);	//Global force row count exceeds 16-bit tick field
+				TFX_ASSERT(global_force_offset <= tfxGPU_TICK_GLOBAL_FORCE_OFFSET_MAX);	//Global force row offset exceeds 24-bit tick flags field
+				tick.force_count |= global_force_count << tfxGPU_TICK_GLOBAL_FORCE_COUNT_SHIFT;
+				tick.flags |= global_force_offset << tfxGPU_TICK_GLOBAL_FORCE_OFFSET_SHIFT;
+			}
 		}
 		group.ticks.push_back(tick);
 		recorded_tick = true;
@@ -23563,6 +23706,11 @@ bool tfx_GetGPUParticleFrame(tfx_stage pm, tfx_gpu_particle_frame_t *frame) {
 		tick.force_offset += tick_count;
 		if (tick.flags & tfxGPUParticleTickFlags_generated) {
 			tick.upload_offset += tick_count;
+		}
+		if (tick.force_count >> tfxGPU_TICK_GLOBAL_FORCE_COUNT_SHIFT) {
+			const tfxU32 rebased_global_offset = (tick.flags >> tfxGPU_TICK_GLOBAL_FORCE_OFFSET_SHIFT) + tick_count;
+			TFX_ASSERT(rebased_global_offset <= tfxGPU_TICK_GLOBAL_FORCE_OFFSET_MAX);	//Rebased global force row offset exceeds 24-bit tick flags field
+			tick.flags = (tick.flags & tfxGPU_TICK_FLAGS_MASK) | (rebased_global_offset << tfxGPU_TICK_GLOBAL_FORCE_OFFSET_SHIFT);
 		}
 	}
 	if (force_row_count) {
@@ -24406,6 +24554,43 @@ float tfx__sample_graph(tfx_graph_t *graph, float t) {
 	return value;
 }
 
+template <typename LifePolicy, typename ForcePolicy>
+tfxINTERNAL void tfx__update_particles_position_with_forces(tfx_control_work_entry_t *work_entry, tfx_position_policy_context &ctx) {
+	if (!(ctx.flags & (tfx_ctx_policy_flag_global_position_forces | tfx_ctx_policy_flag_global_forces_relative))) {
+		tfx__update_particles_position<
+			LifePolicy,
+			tfx_apply_lookup_velocity,
+			tfx_apply_lookup_weight,
+			tfx_apply_load_position,
+			ForcePolicy,
+			tfx_apply_velocity,
+			tfx_apply_position
+		>(work_entry, ctx);
+	} else if (ctx.flags & tfx_ctx_policy_flag_global_position_forces) {
+		tfx__update_particles_position<
+			LifePolicy,
+			tfx_apply_lookup_velocity,
+			tfx_apply_lookup_weight,
+			tfx_apply_load_position,
+			ForcePolicy,
+			tfx_apply_global_forces,
+			tfx_apply_velocity,
+			tfx_apply_position
+		>(work_entry, ctx);
+	} else {
+		tfx__update_particles_position<
+			LifePolicy,
+			tfx_apply_lookup_velocity,
+			tfx_apply_lookup_weight,
+			tfx_apply_load_position,
+			ForcePolicy,
+			tfx_apply_global_forces_relative,
+			tfx_apply_velocity,
+			tfx_apply_position
+		>(work_entry, ctx);
+	}
+}
+
 void tfx__control_particles(tfx_work_queue_t *queue, void *data) {
 	tfxPROFILE;
 
@@ -24502,49 +24687,17 @@ void tfx__control_particles(tfx_work_queue_t *queue, void *data) {
 			//Spawned on a path but not traversing it, so the velocity graph is sampled from where the particle started.
 			tfx__setup_particles_position<tfx_setup_vecolity_lookup_policy, tfx_setup_weight_lookup_policy, tfx_setup_forces_policy, tfx_setup_path_life_policy>(work_entry, ctx);
 			if (ctx.flags & (tfx_ctx_policy_flag_location_forces | tfx_ctx_policy_flag_location_noise | tfx_ctx_policy_flag_location_clock)) {
-				tfx__update_particles_position<
-					tfx_apply_life_based_on_path,
-					tfx_apply_lookup_velocity,
-					tfx_apply_lookup_weight,
-					tfx_apply_load_position,
-					tfx_apply_location_forces,
-					tfx_apply_velocity,
-					tfx_apply_position
-				>(work_entry, ctx);
+				tfx__update_particles_position_with_forces<tfx_apply_life_based_on_path, tfx_apply_location_forces>(work_entry, ctx);
 			} else {
-				tfx__update_particles_position<
-					tfx_apply_life_based_on_path,
-					tfx_apply_lookup_velocity,
-					tfx_apply_lookup_weight,
-					tfx_apply_load_position,
-					tfx_apply_forces,
-					tfx_apply_velocity,
-					tfx_apply_position
-				>(work_entry, ctx);
+				tfx__update_particles_position_with_forces<tfx_apply_life_based_on_path, tfx_apply_forces>(work_entry, ctx);
 			}
 		} else {
 			//Basic position control.
 			tfx__setup_particles_position<tfx_setup_vecolity_lookup_policy, tfx_setup_weight_lookup_policy, tfx_setup_forces_policy>(work_entry, ctx);
 			if (ctx.flags & (tfx_ctx_policy_flag_location_forces | tfx_ctx_policy_flag_location_noise | tfx_ctx_policy_flag_location_clock)) {
-				tfx__update_particles_position<
-					tfx_apply_load_life,
-					tfx_apply_lookup_velocity,
-					tfx_apply_lookup_weight,
-					tfx_apply_load_position,
-					tfx_apply_location_forces,
-					tfx_apply_velocity,
-					tfx_apply_position
-				>(work_entry, ctx);
+				tfx__update_particles_position_with_forces<tfx_apply_load_life, tfx_apply_location_forces>(work_entry, ctx);
 			} else {
-				tfx__update_particles_position<
-					tfx_apply_load_life,
-					tfx_apply_lookup_velocity,
-					tfx_apply_lookup_weight,
-					tfx_apply_load_position,
-					tfx_apply_forces,
-					tfx_apply_velocity,
-					tfx_apply_position
-				>(work_entry, ctx);
+				tfx__update_particles_position_with_forces<tfx_apply_load_life, tfx_apply_forces>(work_entry, ctx);
 			}
 		}
 		if (emitter.state_properties.control_profile & tfxEmitterControlProfile_any_line) {
@@ -25412,6 +25565,12 @@ void tfx__init_common_stage(tfx_stage pm, tfxU32 max_particles, unsigned int eff
 	pm->ribbon_work.reserve(effects_limit);
 	pm->control_work.reserve(pm->info.max_emitters);
 	pm->age_work.reserve(pm->info.max_emitters);
+
+	pm->requested_global_forces_enabled = true;
+	pm->active_global_forces_enabled = true;
+	for (tfxU32 slot = 0; slot != tfxMAX_GLOBAL_FORCES; ++slot) {
+		pm->global_force_generations[slot] = 1u;
+	}
 }
 
 tfx_stage tfx_CreateStage(tfx_stage_info_t info) {
@@ -26368,6 +26527,18 @@ void tfx_SetEffectAmountMultiplier(tfx_stage stage, tfxEffectID effect_id, float
 	stage->effects[tfx__effect_slot(effect_id)].amount_multiplier = tfxMax(amount, 0.f);
 }
 
+void tfx_SetEffectEnableGlobalForces(tfx_stage stage, tfxEffectID effect_id, bool enabled) {
+	TFX_ASSERT_HANDLE(stage);	//Not a valid stage handle
+	TFX_VALIDATE_EFFECT(stage, effect_id, );
+	tfx_effect_state_t &effect = stage->effects[tfx__effect_slot(effect_id)];
+	effect.state_flags |= tfxEffectStateFlags_override_global_forces;
+	if (enabled) {
+		effect.state_flags |= tfxEffectStateFlags_enable_global_forces;
+	} else {
+		effect.state_flags &= ~tfxEffectStateFlags_enable_global_forces;
+	}
+}
+
 void tfx_SetEffectOverallScale(tfx_stage pm, tfxEffectID effect_index, float overall_scale) {
 	TFX_VALIDATE_EFFECT(pm, effect_index, );
 	tfx_effect_state_t &effect = pm->effects[tfx__effect_slot(effect_index)];
@@ -26393,6 +26564,370 @@ void tfx__release_effect_age(tfx_stage pm, tfxEffectID effect_id) {
 void tfx_SetEffectBaseNoiseOffset(tfx_stage pm, tfxEffectID effect_index, float noise_offset) {
 	TFX_VALIDATE_EFFECT(pm, effect_index, );
 	pm->effects[tfx__effect_slot(effect_index)].noise_base_offset = noise_offset;
+}
+
+//--------------------------------
+//Global_forces
+//--------------------------------
+
+tfx_global_force_info_t tfx_CreateGlobalForceInfo(tfx_global_force_type type) {
+	TFX_ASSERT((tfxU32)type <= (tfxU32)tfxGlobalForce_shockwave);	//Not a valid global force type
+	tfx_global_force_info_t info = {};
+	info.type = type;
+	info.enabled = true;
+	info.direction[0] = 1.f;
+	info.axis[1] = 1.f;
+	info.radius = 5.f;
+	info.fluctuation_speed = 0.5f;
+	info.fluctuation_lobes = 3;
+	info.speed = 5.f;
+	info.thickness = 1.f;
+	info.profile[0] = 1.f;
+	info.profile[1] = 1.f;
+	info.profile[2] = 1.f;
+	info.profile[3] = 1.f;
+	switch (type) {
+		case tfxGlobalForce_wind:      info.strength = 1.f;  break;
+		case tfxGlobalForce_attract:   info.strength = -1.f; break;
+		case tfxGlobalForce_vortex:    info.strength = 5.f;  break;
+		case tfxGlobalForce_shockwave: info.strength = 10.f; break;
+	}
+	return info;
+}
+
+tfxGlobalForceID tfx_AddGlobalForce(tfx_stage stage, const tfx_global_force_info_t *info) {
+	TFX_ASSERT_HANDLE(stage);	//Not a valid stage handle
+	TFX_ASSERT(info);			//Global force info must not be null
+	if (!info) return tfxINVALID;
+	TFX_ASSERT((tfxU32)info->type <= (tfxU32)tfxGlobalForce_shockwave);	//Not a valid global force type
+	if ((tfxU32)info->type > (tfxU32)tfxGlobalForce_shockwave) return tfxINVALID;
+	for (tfxU32 slot = 0; slot != tfxMAX_GLOBAL_FORCES; ++slot) {
+		if (!stage->requested_global_forces[slot].occupied) {
+			tfx_global_force_state_t &entry = stage->requested_global_forces[slot];
+			entry.info = *info;
+			entry.generation = stage->global_force_generations[slot];
+			entry.age = 0.0;
+			entry.occupied = true;
+			entry.retrigger = false;
+			stage->requested_global_force_count++;
+			return tfx__make_global_force_id(slot, entry.generation);
+		}
+	}
+	tfxTIP("Stage already has %u global forces (maximum %u). Remove one or call tfx_ClearGlobalForces first.", (tfxU32)tfxMAX_GLOBAL_FORCES, (tfxU32)tfxMAX_GLOBAL_FORCES);
+	return tfxINVALID;
+}
+
+void tfx_RemoveGlobalForce(tfx_stage stage, tfxGlobalForceID force_id) {
+	TFX_ASSERT_HANDLE(stage);	//Not a valid stage handle
+	TFX_VALIDATE_GLOBAL_FORCE(stage, force_id, );
+	const tfxU32 slot = tfx__global_force_slot(force_id);
+	stage->requested_global_forces[slot].occupied = false;
+	stage->requested_global_forces[slot].retrigger = false;
+	tfx__bump_global_force_generation(&stage->global_force_generations[slot]);
+	stage->requested_global_force_count--;
+}
+
+bool tfx_GlobalForceIDIsValid(tfxGlobalForceID force_id) {
+	return tfx__global_force_id_in_range(force_id);
+}
+
+void tfx_ClearGlobalForces(tfx_stage stage) {
+	TFX_ASSERT_HANDLE(stage);	//Not a valid stage handle
+	for (tfxU32 slot = 0; slot != tfxMAX_GLOBAL_FORCES; ++slot) {
+		if (stage->requested_global_forces[slot].occupied) {
+			stage->requested_global_forces[slot].occupied = false;
+			stage->requested_global_forces[slot].retrigger = false;
+			tfx__bump_global_force_generation(&stage->global_force_generations[slot]);
+		}
+	}
+	stage->requested_global_force_count = 0;
+}
+
+void tfx_SetStageGlobalForcesEnabled(tfx_stage stage, bool enabled) {
+	TFX_ASSERT_HANDLE(stage);	//Not a valid stage handle
+	stage->requested_global_forces_enabled = enabled;
+}
+
+bool tfx_StageGlobalForcesEnabled(tfx_stage stage) {
+	TFX_ASSERT_HANDLE(stage);	//Not a valid stage handle
+	return stage->requested_global_forces_enabled;
+}
+
+void tfx_SetGlobalForceEnabled(tfx_stage stage, tfxGlobalForceID force_id, bool enabled) {
+	TFX_ASSERT_HANDLE(stage);	//Not a valid stage handle
+	TFX_VALIDATE_GLOBAL_FORCE(stage, force_id, );
+	stage->requested_global_forces[tfx__global_force_slot(force_id)].info.enabled = enabled;
+}
+
+void tfx_SetGlobalForcePosition(tfx_stage stage, tfxGlobalForceID force_id, float x, float y, float z) {
+	TFX_ASSERT_HANDLE(stage);	//Not a valid stage handle
+	TFX_VALIDATE_GLOBAL_FORCE(stage, force_id, );
+	tfx_global_force_info_t &info = stage->requested_global_forces[tfx__global_force_slot(force_id)].info;
+	info.position[0] = x;
+	info.position[1] = y;
+	info.position[2] = z;
+}
+
+void tfx_SetGlobalForcePositionVec3(tfx_stage stage, tfxGlobalForceID force_id, float position[3]) {
+	TFX_ASSERT_HANDLE(stage);	//Not a valid stage handle
+	TFX_ASSERT(position);		//Position array must not be null
+	if (!position) return;
+	tfx_SetGlobalForcePosition(stage, force_id, position[0], position[1], position[2]);
+}
+
+void tfx_SetGlobalForceStrength(tfx_stage stage, tfxGlobalForceID force_id, float strength) {
+	TFX_ASSERT_HANDLE(stage);	//Not a valid stage handle
+	TFX_VALIDATE_GLOBAL_FORCE(stage, force_id, );
+	stage->requested_global_forces[tfx__global_force_slot(force_id)].info.strength = strength;
+}
+
+void tfx_SetGlobalForceDirection(tfx_stage stage, tfxGlobalForceID force_id, float x, float y, float z) {
+	TFX_ASSERT_HANDLE(stage);	//Not a valid stage handle
+	TFX_VALIDATE_GLOBAL_FORCE(stage, force_id, );
+	tfx_global_force_info_t &info = stage->requested_global_forces[tfx__global_force_slot(force_id)].info;
+	info.direction[0] = x;
+	info.direction[1] = y;
+	info.direction[2] = z;
+}
+
+void tfx_SetGlobalForceDirectionVec3(tfx_stage stage, tfxGlobalForceID force_id, float direction[3]) {
+	TFX_ASSERT_HANDLE(stage);	//Not a valid stage handle
+	TFX_ASSERT(direction);		//Direction array must not be null
+	if (!direction) return;
+	tfx_SetGlobalForceDirection(stage, force_id, direction[0], direction[1], direction[2]);
+}
+
+void tfx_SetGlobalForceAxis(tfx_stage stage, tfxGlobalForceID force_id, float x, float y, float z) {
+	TFX_ASSERT_HANDLE(stage);	//Not a valid stage handle
+	TFX_VALIDATE_GLOBAL_FORCE(stage, force_id, );
+	tfx_global_force_info_t &info = stage->requested_global_forces[tfx__global_force_slot(force_id)].info;
+	info.axis[0] = x;
+	info.axis[1] = y;
+	info.axis[2] = z;
+}
+
+void tfx_SetGlobalForceAxisVec3(tfx_stage stage, tfxGlobalForceID force_id, float axis[3]) {
+	TFX_ASSERT_HANDLE(stage);	//Not a valid stage handle
+	TFX_ASSERT(axis);			//Axis array must not be null
+	if (!axis) return;
+	tfx_SetGlobalForceAxis(stage, force_id, axis[0], axis[1], axis[2]);
+}
+
+void tfx_SetGlobalForceRadius(tfx_stage stage, tfxGlobalForceID force_id, float radius) {
+	TFX_ASSERT_HANDLE(stage);	//Not a valid stage handle
+	TFX_VALIDATE_GLOBAL_FORCE(stage, force_id, );
+	stage->requested_global_forces[tfx__global_force_slot(force_id)].info.radius = radius;
+}
+
+void tfx_SetGlobalForceProfile(tfx_stage stage, tfxGlobalForceID force_id, const float profile[4], bool is_bezier) {
+	TFX_ASSERT_HANDLE(stage);	//Not a valid stage handle
+	TFX_ASSERT(profile);		//Profile array must not be null
+	if (!profile) return;
+	TFX_VALIDATE_GLOBAL_FORCE(stage, force_id, );
+	tfx_global_force_info_t &info = stage->requested_global_forces[tfx__global_force_slot(force_id)].info;
+	info.profile[0] = profile[0];
+	info.profile[1] = profile[1];
+	info.profile[2] = profile[2];
+	info.profile[3] = profile[3];
+	info.profile_is_bezier = is_bezier;
+}
+
+void tfx_TriggerGlobalForce(tfx_stage stage, tfxGlobalForceID force_id) {
+	TFX_ASSERT_HANDLE(stage);	//Not a valid stage handle
+	TFX_VALIDATE_GLOBAL_FORCE(stage, force_id, );
+	stage->requested_global_forces[tfx__global_force_slot(force_id)].retrigger = true;
+}
+
+//Snapshots requested global force mutations into active storage at the tfx_UpdateStage join point (no workers running)
+void tfx__apply_global_forces(tfx_stage stage) {
+	stage->active_global_forces_enabled = stage->requested_global_forces_enabled;
+	if (stage->requested_global_force_count == 0 && stage->active_global_force_count == 0) {
+		return;
+	}
+	stage->active_global_force_count = stage->requested_global_force_count;
+	if (stage->requested_global_force_count == 0) {
+		for (tfxU32 slot = 0; slot != tfxMAX_GLOBAL_FORCES; ++slot) {
+			stage->active_global_forces[slot].occupied = false;
+		}
+		return;
+	}
+	for (tfxU32 slot = 0; slot != tfxMAX_GLOBAL_FORCES; ++slot) {
+		tfx_global_force_state_t &requested = stage->requested_global_forces[slot];
+		tfx_global_force_state_t &active = stage->active_global_forces[slot];
+		if (!requested.occupied) {
+			active.occupied = false;
+			continue;
+		}
+		const bool same_instance = active.occupied && active.generation == requested.generation && !requested.retrigger;
+		const double kept_age = same_instance ? active.age : 0.0;
+		active.info = requested.info;
+		active.generation = requested.generation;
+		active.age = kept_age;
+		active.occupied = true;
+		active.retrigger = false;
+		requested.retrigger = false;
+	}
+}
+
+//Resolves active stage global forces once per tick into stage-owned read-only tables shared by CPU control and GPU packing
+void tfx__resolve_stage_global_forces(tfx_stage stage, bool advance_clocks) {
+	stage->has_global_wind = false;
+	stage->resolved_global_force_count = 0;
+	if (!stage->active_global_forces_enabled || stage->active_global_force_count == 0) {
+		return;
+	}
+
+	const float frame_seconds = (float)stage->frame_length * 0.001f;
+	if (advance_clocks) {
+		for (tfxU32 slot = 0; slot != tfxMAX_GLOBAL_FORCES; ++slot) {
+			tfx_global_force_state_t &entry = stage->active_global_forces[slot];
+			if (!entry.occupied || !entry.info.enabled) continue;
+			if (entry.info.type == tfxGlobalForce_vortex || entry.info.type == tfxGlobalForce_shockwave) {
+				entry.age += stage->frame_length;
+			}
+		}
+	}
+
+	stage->global_wind_medium = { 0.f, 0.f, 0.f };
+	for (tfxU32 group_type = 0; group_type != tfxFORCE_TYPE_COUNT; ++group_type) {
+		stage->global_force_group_start[group_type] = 0;
+		stage->global_force_group_count[group_type] = 0;
+	}
+
+	//Collapse all enabled global winds into a single world-space medium vector
+	for (tfxU32 slot = 0; slot != tfxMAX_GLOBAL_FORCES; ++slot) {
+		const tfx_global_force_state_t &entry = stage->active_global_forces[slot];
+		if (!entry.occupied || !entry.info.enabled || entry.info.type != tfxGlobalForce_wind) continue;
+		if (entry.info.strength == 0.f) continue;
+		tfx_vec3_t direction = { entry.info.direction[0], entry.info.direction[1], entry.info.direction[2] };
+		const float direction_length = tfx__length_vec3(&direction);
+		if (direction_length <= 0.f) continue;
+		const float scale = entry.info.strength / direction_length;
+		stage->global_wind_medium.x += direction.x * scale;
+		stage->global_wind_medium.y += direction.y * scale;
+		stage->global_wind_medium.z += direction.z * scale;
+		stage->has_global_wind = true;
+	}
+
+	//Group bounded position forces by tfx_force_type in evaluation and GPU packing order so hot loops walk sequentially
+	const tfx_force_type position_groups[3] = { tfxForceVortex, tfxForceAttract, tfxForceShockwave };
+	const tfx_global_force_type global_types[3] = { tfxGlobalForce_vortex, tfxGlobalForce_attract, tfxGlobalForce_shockwave };
+	tfxU32 resolved_count = 0;
+	for (tfxU32 group_index = 0; group_index != 3; ++group_index) {
+		const tfx_force_type group_type = position_groups[group_index];
+		const tfx_global_force_type wanted_type = global_types[group_index];
+		stage->global_force_group_start[group_type] = resolved_count;
+
+		for (tfxU32 slot = 0; slot != tfxMAX_GLOBAL_FORCES; ++slot) {
+			const tfx_global_force_state_t &entry = stage->active_global_forces[slot];
+			if (!entry.occupied || !entry.info.enabled || entry.info.type != wanted_type) continue;
+			const tfx_global_force_info_t &info = entry.info;
+			if (info.strength == 0.f) continue;
+
+			tfx_resolved_global_force_scalar_t scalar = {};
+			scalar.type = info.type;
+			scalar.origin = { info.position[0], info.position[1], info.position[2] };
+			scalar.strength = info.strength;
+			scalar.profile[0] = info.profile[0];
+			scalar.profile[1] = info.profile[1];
+			scalar.profile[2] = info.profile[2];
+			scalar.profile[3] = info.profile[3];
+			scalar.flags = info.profile_is_bezier ? tfx_force_resolved_flag_profile_is_bezier : 0;
+
+			float falloff_distance = 0.f;
+			float outer_radius_sq = 0.f;
+			float inner_radius_sq = 0.f;
+
+			if (wanted_type == tfxGlobalForce_attract) {
+				if (info.radius <= 0.f) continue;
+				falloff_distance = info.radius;
+				outer_radius_sq = info.radius * info.radius;
+			} else if (wanted_type == tfxGlobalForce_vortex) {
+				if (info.radius <= 0.f) continue;
+				tfx_vec3_t axis = { info.axis[0], info.axis[1], info.axis[2] };
+				const float axis_length = tfx__length_vec3(&axis);
+				if (axis_length <= 0.f) continue;
+				axis.x /= axis_length;
+				axis.y /= axis_length;
+				axis.z /= axis_length;
+				scalar.axis = axis;
+				scalar.radial_ratio = info.radial_ratio;
+				scalar.axial_ratio = info.axial_ratio;
+				falloff_distance = info.radius;
+				outer_radius_sq = info.radius * info.radius;
+				if (info.fluctuation > 0.f) {
+					tfx_quaternion_t axis_frame = tfx__quaternion_from_up_to(axis);
+					tfx_vec3_t reference = tfx__rotate_vector_quaternion(&axis_frame, tfx_vec3_t(1.f, 0.f, 0.f));
+					tfx_vec3_t reference_turn = tfx__cross_product_vec3(axis, reference);
+					scalar.reference[0] = reference.x;
+					scalar.reference[1] = reference.y;
+					scalar.reference[2] = reference.z;
+					scalar.reference_turn[0] = reference_turn.x;
+					scalar.reference_turn[1] = reference_turn.y;
+					scalar.reference_turn[2] = reference_turn.z;
+					//Share tfx__get_vortex_fluctuation so harmonic ratios, phases and frame averaging match emitter vortices bit-for-bit
+					tfx_force_t temp_force = {};
+					temp_force.vortex.fluctuation = info.fluctuation;
+					temp_force.vortex.fluctuation_speed = info.fluctuation_speed;
+					temp_force.vortex.fluctuation_lobes = info.fluctuation_lobes;
+					temp_force.vortex.fluctuation_seed = info.fluctuation_seed;
+					tfx__get_vortex_fluctuation(&temp_force, (float)entry.age * 0.001f, frame_seconds, &scalar.fluctuation);
+					scalar.flags |= tfx_force_resolved_flag_fluctuating;
+				}
+			} else if (wanted_type == tfxGlobalForce_shockwave) {
+				//Warmup skips shockwaves so pre-simulating a newly added effect never triggers or consumes a transient blast
+				if (!advance_clocks) continue;
+				if (info.radius <= 0.f || info.thickness <= 0.f) continue;
+				const float front = info.speed * (float)entry.age * 0.001f;
+				if (front <= 0.f || front > info.radius) continue;
+				scalar.front = front;
+				falloff_distance = info.thickness;
+				outer_radius_sq = front * front;
+				const float inner = tfx__Max(front - info.thickness, 0.f);
+				inner_radius_sq = inner * inner;
+			}
+
+			scalar.falloff_scale = 1.f / falloff_distance;
+
+			tfx_graph_wide_t &wide_profile = stage->resolved_global_force_profiles[resolved_count];
+			wide_profile.from = tfxWideSetSingle(info.profile[0]);
+			wide_profile.curve1 = tfxWideSetSingle(info.profile[1]);
+			wide_profile.curve2 = tfxWideSetSingle(info.profile[2]);
+			wide_profile.to = tfxWideSetSingle(info.profile[3]);
+
+			tfx_force_resolved_t &resolved = stage->resolved_global_forces[resolved_count];
+			resolved = tfx_force_resolved_t{};
+			resolved.origin_x = tfxWideSetSingle(scalar.origin.x);
+			resolved.origin_y = tfxWideSetSingle(scalar.origin.y);
+			resolved.origin_z = tfxWideSetSingle(scalar.origin.z);
+			resolved.strength = tfxWideSetSingle(scalar.strength);
+			resolved.falloff_scale = tfxWideSetSingle(scalar.falloff_scale);
+			resolved.profile = &wide_profile;
+			resolved.flags = scalar.flags;
+			if (wanted_type == tfxGlobalForce_vortex) {
+				resolved.axis_x = tfxWideSetSingle(scalar.axis.x);
+				resolved.axis_y = tfxWideSetSingle(scalar.axis.y);
+				resolved.axis_z = tfxWideSetSingle(scalar.axis.z);
+				resolved.vortex.radial_ratio = tfxWideSetSingle(scalar.radial_ratio);
+				resolved.vortex.axial_ratio = tfxWideSetSingle(scalar.axial_ratio);
+				if (scalar.flags & tfx_force_resolved_flag_fluctuating) {
+					memcpy(resolved.vortex.reference, scalar.reference, sizeof(scalar.reference));
+					memcpy(resolved.vortex.reference_turn, scalar.reference_turn, sizeof(scalar.reference_turn));
+					resolved.vortex.fluctuation = scalar.fluctuation;
+				}
+			} else if (wanted_type == tfxGlobalForce_shockwave) {
+				resolved.shockwave.front = tfxWideSetSingle(scalar.front);
+			}
+
+			stage->resolved_global_force_scalars[resolved_count] = scalar;
+			stage->global_force_outer_radius_sq[resolved_count] = outer_radius_sq;
+			stage->global_force_inner_radius_sq[resolved_count] = inner_radius_sq;
+			resolved_count++;
+		}
+
+		stage->global_force_group_count[group_type] = resolved_count - stage->global_force_group_start[group_type];
+	}
+	stage->resolved_global_force_count = resolved_count;
 }
 
 tfx_version_t tfx_GetVersion() {
