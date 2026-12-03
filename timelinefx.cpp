@@ -4912,11 +4912,13 @@ void tfx__unshare_template_color_ramp(tfx_effect_descriptor emitter) {
 	if (!(emitter->effect_flags & tfxEffectPropertyFlags_shares_color_ramp)) {
 		return;
 	}
-	tfx_library library = emitter->library;
-	tfxU32 shared_index = emitter->state_properties.gpu_property_index;
-	tfxU32 own_index = tfx__allocate_library_particle_gpu_properties(library);
-	library->particle_gpu_properties[own_index] = library->particle_gpu_properties[shared_index];
-	emitter->state_properties.gpu_property_index = own_index;
+	if (emitter->type == tfxEmitterType) {
+		tfx_library library = emitter->library;
+		tfxU32 shared_index = emitter->state_properties.gpu_property_index;
+		tfxU32 own_index = tfx__allocate_library_particle_gpu_properties(library);
+		library->particle_gpu_properties[own_index] = library->particle_gpu_properties[shared_index];
+		emitter->state_properties.gpu_property_index = own_index;
+	}
 	emitter->effect_flags &= ~tfxEffectPropertyFlags_shares_color_ramp;
 }
 
@@ -10677,6 +10679,888 @@ void tfx_UpdateAnimationManagerBufferMetrics(tfx_animation_manager animation_man
 	animation_manager->buffer_metrics.ribbon_offsets_size_in_bytes = animation_manager->buffer_metrics.ribbon_offsets_size * sizeof(tfxU32) * animation_manager->buffer_metrics.instances_size;
 }
 
+typedef enum {
+	tfxTemplatePropTarget_effect            = 1 << tfxEffectType,
+	tfxTemplatePropTarget_emitter           = 1 << tfxEmitterType,
+	tfxTemplatePropTarget_ribbon            = 1 << tfxRibbonType,
+	tfxTemplatePropTarget_emitter_or_ribbon = tfxTemplatePropTarget_emitter | tfxTemplatePropTarget_ribbon,
+	tfxTemplatePropTarget_all               = tfxTemplatePropTarget_effect | tfxTemplatePropTarget_emitter | tfxTemplatePropTarget_ribbon,
+	tfxTemplatePropTarget_path              = 1 << 8,	//Requires state_properties.path_attributes != tfxINVALID
+} tfx_template_property_target_bits;
+
+typedef enum {
+	//Effect properties
+	tfxTemplateProp_sort_passes,
+	tfxTemplateProp_warmup_time,
+	tfxTemplateProp_lod_distance_1,
+	tfxTemplateProp_lod_distance_2,
+	tfxTemplateProp_lod_distance_3,
+	tfxTemplateProp_noise_base_offset_range,
+	tfxTemplateProp_global_uniform_size,
+	tfxTemplateProp_draw_order_by_age,
+	tfxTemplateProp_draw_order_by_depth,
+	tfxTemplateProp_guaranteed_draw_order,
+	tfxTemplateProp_user_spawn_locations,
+	tfxTemplateProp_lod,
+	//Shared across effects, emitters and ribbons
+	tfxTemplateProp_loop_length,
+	//Shared emitter and ribbon properties
+	tfxTemplateProp_delay_spawning,
+	tfxTemplateProp_emitter_handle_x,
+	tfxTemplateProp_emitter_handle_y,
+	tfxTemplateProp_emitter_handle_z,
+	tfxTemplateProp_color_interpolation_mode,
+	tfxTemplateProp_random_color,
+	tfxTemplateProp_exclude_from_global_hue,
+	tfxTemplateProp_relative_position,
+	tfxTemplateProp_single,
+	tfxTemplateProp_spawn_on_grid,
+	tfxTemplateProp_grid_spawn_clockwise,
+	tfxTemplateProp_fill_area,
+	tfxTemplateProp_grid_spawn_random,
+	tfxTemplateProp_uniform_distribution,
+	tfxTemplateProp_emitter_handle_auto_center,
+	tfxTemplateProp_image_reverse_animation,
+	tfxTemplateProp_image_play_once,
+	tfxTemplateProp_image_animate,
+	tfxTemplateProp_image_random_start_frame,
+	tfxTemplateProp_spawn_location_source,
+	tfxTemplateProp_use_color_hint,
+	tfxTemplateProp_spawn_amount,
+	tfxTemplateProp_spawn_amount_variation,
+	tfxTemplateProp_layer,
+	tfxTemplateProp_single_shot_limit,
+	tfxTemplateProp_single_decay_amount,
+	tfxTemplateProp_single_decay_time,
+	tfxTemplateProp_single_decay_shape,
+	tfxTemplateProp_grid_rows,
+	tfxTemplateProp_grid_columns,
+	tfxTemplateProp_grid_depth,
+	tfxTemplateProp_base_noise_step_x,
+	tfxTemplateProp_base_noise_step_y,
+	tfxTemplateProp_base_noise_step_z,
+	tfxTemplateProp_noise_offset_variation,
+	tfxTemplateProp_image_start_frame,
+	tfxTemplateProp_image_frame_rate,
+	//Particle emitter properties
+	tfxTemplateProp_relative_angle,
+	tfxTemplateProp_match_amount_to_grid_points,
+	tfxTemplateProp_wrap_single_sprite,
+	tfxTemplateProp_area_open_ends,
+	tfxTemplateProp_edge_traversal,
+	tfxTemplateProp_base_uniform_size,
+	tfxTemplateProp_lifetime_uniform_size,
+	tfxTemplateProp_use_spawn_ratio,
+	tfxTemplateProp_alt_velocity_lifetime_sampling,
+	tfxTemplateProp_alt_color_lifetime_sampling,
+	tfxTemplateProp_alt_size_lifetime_sampling,
+	tfxTemplateProp_use_path_as_trajectory,
+	tfxTemplateProp_orient_to_camera,
+	tfxTemplateProp_enable_global_forces,
+	tfxTemplateProp_emission_divisions,
+	tfxTemplateProp_roll_divisions,
+	tfxTemplateProp_vector_align_type,
+	tfxTemplateProp_angle_setting,
+	tfxTemplateProp_emission_direction,
+	tfxTemplateProp_noise_algorithm,
+	tfxTemplateProp_end_behaviour,
+	tfxTemplateProp_emission_distribution,
+	tfxTemplateProp_emission_layout,
+	tfxTemplateProp_roll_distribution,
+	tfxTemplateProp_drag_half_life,
+	tfxTemplateProp_noise_speed_bias,
+	tfxTemplateProp_spawn_impulse,
+	tfxTemplateProp_spawn_impulse_variation,
+	tfxTemplateProp_spawn_distance_spacing,
+	tfxTemplateProp_spawn_distance_max_rate,
+	tfxTemplateProp_drag_variation,
+	tfxTemplateProp_emission_jitter,
+	tfxTemplateProp_roll_jitter,
+	tfxTemplateProp_emission_steps_restart,
+	tfxTemplateProp_emission_ring,
+	tfxTemplateProp_roll_steps_restart,
+	tfxTemplateProp_angle_offset,
+	tfxTemplateProp_angle_offset_pitch,
+	tfxTemplateProp_angle_offset_yaw,
+	//GPU particle properties
+	tfxTemplateProp_billboard_option,
+	tfxTemplateProp_alpha_threshold,
+	tfxTemplateProp_lighting_roundness,
+	tfxTemplateProp_lighting_wrap,
+	tfxTemplateProp_image_handle_x,
+	tfxTemplateProp_image_handle_y,
+	//Ribbon properties
+	tfxTemplateProp_ribbon_path_morph,
+	tfxTemplateProp_ribbon_noise,
+	tfxTemplateProp_ribbon_lag,
+	tfxTemplateProp_ribbon_orient_to_surface_normal,
+	tfxTemplateProp_ribbon_segment_count,
+	tfxTemplateProp_ribbon_tessellation,
+	tfxTemplateProp_ribbon_shader_type,
+	tfxTemplateProp_ribbon_noise_algorithm,
+	tfxTemplateProp_ribbon_noise_octaves,
+	tfxTemplateProp_ribbon_noise_frequency,
+	tfxTemplateProp_ribbon_noise_speed,
+	tfxTemplateProp_ribbon_noise_phase_range,
+	tfxTemplateProp_ribbon_noise_lock_rate,
+	tfxTemplateProp_ribbon_lag_time,
+	tfxTemplateProp_ribbon_alpha_threshold,
+	tfxTemplateProp_ribbon_lighting_roundness,
+	tfxTemplateProp_ribbon_lighting_wrap,
+	tfxTemplateProp_ribbon_normal,
+	tfxTemplateProp_ribbon_fixed_angle_normal_x,
+	tfxTemplateProp_ribbon_fixed_angle_normal_y,
+	tfxTemplateProp_ribbon_fixed_angle_normal_z,
+	//Path settings
+	tfxTemplateProp_maximum_active_paths,
+	tfxTemplateProp_maximum_path_cycles,
+	tfxTemplateProp_path_rotation_divisions,
+	tfxTemplateProp_path_extrusion_type,
+	tfxTemplateProp_path_rotation_distribution,
+	tfxTemplateProp_path_rotation_range,
+	tfxTemplateProp_path_rotation_pitch,
+	tfxTemplateProp_path_rotation_yaw,
+	tfxTemplateProp_path_rotation_lifetime,
+	tfxTemplateProp_path_rotation_stagger,
+	tfxTemplateProp_path_rotation_jitter,
+	tfxTemplateProp_path_handle_x,
+	tfxTemplateProp_path_handle_y,
+	tfxTemplateProp_path_handle_z,
+	tfxTemplateProp_path_mode_origin,
+	tfxTemplateProp_path_mode_node,
+	tfxTemplateProp_path_rotation_range_yaw_only,
+	tfxTemplateProp_path_rotation_steps_restart,
+	tfxTemplateProp_path_reverse_direction,
+	tfxTemplateProp_max,
+} tfx_template_property_id;
+
+typedef struct tfx_template_property_info_s {
+	tfx_template_property_id id;
+	const char *name;
+	tfx_data_type type;
+	tfxU32 target_mask;
+} tfx_template_property_info_t;
+
+//Allow-list of properties tfx_SetTemplateProperty can modify, indexed directly by tfx_template_property_id
+static const tfx_template_property_info_t tfx__template_properties[] = {
+	//Effect properties
+	{ tfxTemplateProp_sort_passes,                     "sort_passes",                     tfxUInt,  tfxTemplatePropTarget_effect },
+	{ tfxTemplateProp_warmup_time,                     "warmup_time",                     tfxFloat, tfxTemplatePropTarget_effect },
+	{ tfxTemplateProp_lod_distance_1,                  "lod_distance_1",                  tfxFloat, tfxTemplatePropTarget_effect },
+	{ tfxTemplateProp_lod_distance_2,                  "lod_distance_2",                  tfxFloat, tfxTemplatePropTarget_effect },
+	{ tfxTemplateProp_lod_distance_3,                  "lod_distance_3",                  tfxFloat, tfxTemplatePropTarget_effect },
+	{ tfxTemplateProp_noise_base_offset_range,         "noise_base_offset_range",         tfxFloat, tfxTemplatePropTarget_effect },
+	{ tfxTemplateProp_global_uniform_size,             "global_uniform_size",             tfxBool,  tfxTemplatePropTarget_effect },
+	{ tfxTemplateProp_draw_order_by_age,               "draw_order_by_age",               tfxBool,  tfxTemplatePropTarget_effect },
+	{ tfxTemplateProp_draw_order_by_depth,             "draw_order_by_depth",             tfxBool,  tfxTemplatePropTarget_effect },
+	{ tfxTemplateProp_guaranteed_draw_order,           "guaranteed_draw_order",           tfxBool,  tfxTemplatePropTarget_effect },
+	{ tfxTemplateProp_user_spawn_locations,            "user_spawn_locations",            tfxBool,  tfxTemplatePropTarget_effect },
+	{ tfxTemplateProp_lod,                             "lod",                             tfxBool,  tfxTemplatePropTarget_effect },
+	//Shared across effects, emitters and ribbons
+	{ tfxTemplateProp_loop_length,                     "loop_length",                     tfxFloat, tfxTemplatePropTarget_all },
+	//Shared emitter and ribbon properties
+	{ tfxTemplateProp_delay_spawning,                  "delay_spawning",                  tfxFloat, tfxTemplatePropTarget_emitter_or_ribbon },
+	{ tfxTemplateProp_emitter_handle_x,                "emitter_handle_x",                tfxFloat, tfxTemplatePropTarget_emitter_or_ribbon },
+	{ tfxTemplateProp_emitter_handle_y,                "emitter_handle_y",                tfxFloat, tfxTemplatePropTarget_emitter_or_ribbon },
+	{ tfxTemplateProp_emitter_handle_z,                "emitter_handle_z",                tfxFloat, tfxTemplatePropTarget_emitter_or_ribbon },
+	{ tfxTemplateProp_color_interpolation_mode,        "color_interpolation_mode",        tfxSInt,  tfxTemplatePropTarget_emitter_or_ribbon },
+	{ tfxTemplateProp_random_color,                    "random_color",                    tfxBool,  tfxTemplatePropTarget_emitter_or_ribbon },
+	{ tfxTemplateProp_exclude_from_global_hue,         "exclude_from_global_hue",         tfxBool,  tfxTemplatePropTarget_emitter_or_ribbon },
+	{ tfxTemplateProp_relative_position,               "relative_position",               tfxBool,  tfxTemplatePropTarget_emitter_or_ribbon },
+	{ tfxTemplateProp_single,                          "single",                          tfxBool,  tfxTemplatePropTarget_emitter_or_ribbon },
+	{ tfxTemplateProp_spawn_on_grid,                   "spawn_on_grid",                   tfxBool,  tfxTemplatePropTarget_emitter_or_ribbon },
+	{ tfxTemplateProp_grid_spawn_clockwise,            "grid_spawn_clockwise",            tfxBool,  tfxTemplatePropTarget_emitter_or_ribbon },
+	{ tfxTemplateProp_fill_area,                       "fill_area",                       tfxBool,  tfxTemplatePropTarget_emitter_or_ribbon },
+	{ tfxTemplateProp_grid_spawn_random,               "grid_spawn_random",               tfxBool,  tfxTemplatePropTarget_emitter_or_ribbon },
+	{ tfxTemplateProp_uniform_distribution,            "uniform_distribution",            tfxBool,  tfxTemplatePropTarget_emitter_or_ribbon },
+	{ tfxTemplateProp_emitter_handle_auto_center,      "emitter_handle_auto_center",      tfxBool,  tfxTemplatePropTarget_emitter_or_ribbon },
+	{ tfxTemplateProp_image_reverse_animation,         "image_reverse_animation",         tfxBool,  tfxTemplatePropTarget_emitter_or_ribbon },
+	{ tfxTemplateProp_image_play_once,                 "image_play_once",                 tfxBool,  tfxTemplatePropTarget_emitter_or_ribbon },
+	{ tfxTemplateProp_image_animate,                   "image_animate",                   tfxBool,  tfxTemplatePropTarget_emitter_or_ribbon },
+	{ tfxTemplateProp_image_random_start_frame,        "image_random_start_frame",        tfxBool,  tfxTemplatePropTarget_emitter_or_ribbon },
+	{ tfxTemplateProp_spawn_location_source,           "spawn_location_source",           tfxBool,  tfxTemplatePropTarget_emitter_or_ribbon },
+	{ tfxTemplateProp_use_color_hint,                  "use_color_hint",                  tfxBool,  tfxTemplatePropTarget_emitter_or_ribbon },
+	{ tfxTemplateProp_spawn_amount,                    "spawn_amount",                    tfxUInt,  tfxTemplatePropTarget_emitter_or_ribbon },
+	{ tfxTemplateProp_spawn_amount_variation,          "spawn_amount_variation",          tfxUInt,  tfxTemplatePropTarget_emitter_or_ribbon },
+	{ tfxTemplateProp_layer,                           "layer",                           tfxUInt,  tfxTemplatePropTarget_emitter_or_ribbon },
+	{ tfxTemplateProp_single_shot_limit,               "single_shot_limit",               tfxUInt,  tfxTemplatePropTarget_emitter_or_ribbon },
+	{ tfxTemplateProp_single_decay_amount,             "single_decay_amount",             tfxUInt,  tfxTemplatePropTarget_emitter_or_ribbon },
+	{ tfxTemplateProp_single_decay_time,               "single_decay_time",               tfxFloat, tfxTemplatePropTarget_emitter_or_ribbon },
+	{ tfxTemplateProp_single_decay_shape,              "single_decay_shape",              tfxFloat, tfxTemplatePropTarget_emitter_or_ribbon },
+	{ tfxTemplateProp_grid_rows,                       "grid_rows",                       tfxFloat, tfxTemplatePropTarget_emitter_or_ribbon },
+	{ tfxTemplateProp_grid_columns,                    "grid_columns",                    tfxFloat, tfxTemplatePropTarget_emitter_or_ribbon },
+	{ tfxTemplateProp_grid_depth,                      "grid_depth",                      tfxFloat, tfxTemplatePropTarget_emitter_or_ribbon },
+	{ tfxTemplateProp_base_noise_step_x,               "base_noise_step_x",               tfxFloat, tfxTemplatePropTarget_emitter_or_ribbon },
+	{ tfxTemplateProp_base_noise_step_y,               "base_noise_step_y",               tfxFloat, tfxTemplatePropTarget_emitter_or_ribbon },
+	{ tfxTemplateProp_base_noise_step_z,               "base_noise_step_z",               tfxFloat, tfxTemplatePropTarget_emitter_or_ribbon },
+	{ tfxTemplateProp_noise_offset_variation,          "noise_offset_variation",          tfxFloat, tfxTemplatePropTarget_emitter_or_ribbon },
+	{ tfxTemplateProp_image_start_frame,               "image_start_frame",               tfxFloat, tfxTemplatePropTarget_emitter_or_ribbon },
+	{ tfxTemplateProp_image_frame_rate,                "image_frame_rate",                tfxFloat, tfxTemplatePropTarget_emitter_or_ribbon },
+	//Particle emitter properties
+	{ tfxTemplateProp_relative_angle,                  "relative_angle",                  tfxBool,  tfxTemplatePropTarget_emitter },
+	{ tfxTemplateProp_match_amount_to_grid_points,     "match_amount_to_grid_points",     tfxBool,  tfxTemplatePropTarget_emitter },
+	{ tfxTemplateProp_wrap_single_sprite,              "wrap_single_sprite",              tfxBool,  tfxTemplatePropTarget_emitter },
+	{ tfxTemplateProp_area_open_ends,                  "area_open_ends",                  tfxBool,  tfxTemplatePropTarget_emitter },
+	{ tfxTemplateProp_edge_traversal,                  "edge_traversal",                  tfxBool,  tfxTemplatePropTarget_emitter },
+	{ tfxTemplateProp_base_uniform_size,               "base_uniform_size",               tfxBool,  tfxTemplatePropTarget_emitter },
+	{ tfxTemplateProp_lifetime_uniform_size,           "lifetime_uniform_size",           tfxBool,  tfxTemplatePropTarget_emitter },
+	{ tfxTemplateProp_use_spawn_ratio,                 "use_spawn_ratio",                 tfxBool,  tfxTemplatePropTarget_emitter },
+	{ tfxTemplateProp_alt_velocity_lifetime_sampling,  "alt_velocity_lifetime_sampling",  tfxBool,  tfxTemplatePropTarget_emitter },
+	{ tfxTemplateProp_alt_color_lifetime_sampling,     "alt_color_lifetime_sampling",     tfxBool,  tfxTemplatePropTarget_emitter },
+	{ tfxTemplateProp_alt_size_lifetime_sampling,      "alt_size_lifetime_sampling",      tfxBool,  tfxTemplatePropTarget_emitter },
+	{ tfxTemplateProp_use_path_as_trajectory,          "use_path_as_trajectory",          tfxBool,  tfxTemplatePropTarget_emitter },
+	{ tfxTemplateProp_orient_to_camera,                "orient_to_camera",                tfxBool,  tfxTemplatePropTarget_emitter },
+	{ tfxTemplateProp_enable_global_forces,            "enable_global_forces",            tfxBool,  tfxTemplatePropTarget_emitter },
+	{ tfxTemplateProp_emission_divisions,              "emission_divisions",              tfxUInt,  tfxTemplatePropTarget_emitter },
+	{ tfxTemplateProp_roll_divisions,                  "roll_divisions",                  tfxUInt,  tfxTemplatePropTarget_emitter },
+	{ tfxTemplateProp_vector_align_type,               "vector_align_type",               tfxUInt,  tfxTemplatePropTarget_emitter },
+	{ tfxTemplateProp_angle_setting,                   "angle_setting",                   tfxUInt,  tfxTemplatePropTarget_emitter },
+	{ tfxTemplateProp_emission_direction,              "emission_direction",              tfxSInt,  tfxTemplatePropTarget_emitter },
+	{ tfxTemplateProp_noise_algorithm,                 "noise_algorithm",                 tfxSInt,  tfxTemplatePropTarget_emitter },
+	{ tfxTemplateProp_end_behaviour,                   "end_behaviour",                   tfxSInt,  tfxTemplatePropTarget_emitter },
+	{ tfxTemplateProp_emission_distribution,           "emission_distribution",           tfxSInt,  tfxTemplatePropTarget_emitter },
+	{ tfxTemplateProp_emission_layout,                 "emission_layout",                 tfxSInt,  tfxTemplatePropTarget_emitter },
+	{ tfxTemplateProp_roll_distribution,               "roll_distribution",               tfxSInt,  tfxTemplatePropTarget_emitter },
+	{ tfxTemplateProp_drag_half_life,                  "drag_half_life",                  tfxFloat, tfxTemplatePropTarget_emitter },
+	{ tfxTemplateProp_noise_speed_bias,                "noise_speed_bias",                tfxFloat, tfxTemplatePropTarget_emitter },
+	{ tfxTemplateProp_spawn_impulse,                   "spawn_impulse",                   tfxFloat, tfxTemplatePropTarget_emitter },
+	{ tfxTemplateProp_spawn_impulse_variation,         "spawn_impulse_variation",         tfxFloat, tfxTemplatePropTarget_emitter },
+	{ tfxTemplateProp_spawn_distance_spacing,          "spawn_distance_spacing",          tfxFloat, tfxTemplatePropTarget_emitter },
+	{ tfxTemplateProp_spawn_distance_max_rate,         "spawn_distance_max_rate",         tfxFloat, tfxTemplatePropTarget_emitter },
+	{ tfxTemplateProp_drag_variation,                  "drag_variation",                  tfxFloat, tfxTemplatePropTarget_emitter },
+	{ tfxTemplateProp_emission_jitter,                 "emission_jitter",                 tfxFloat, tfxTemplatePropTarget_emitter },
+	{ tfxTemplateProp_roll_jitter,                     "roll_jitter",                     tfxFloat, tfxTemplatePropTarget_emitter },
+	{ tfxTemplateProp_emission_steps_restart,          "emission_steps_restart",          tfxBool,  tfxTemplatePropTarget_emitter },
+	{ tfxTemplateProp_emission_ring,                   "emission_ring",                   tfxBool,  tfxTemplatePropTarget_emitter },
+	{ tfxTemplateProp_roll_steps_restart,              "roll_steps_restart",              tfxBool,  tfxTemplatePropTarget_emitter },
+	{ tfxTemplateProp_angle_offset,                    "angle_offset",                    tfxFloat, tfxTemplatePropTarget_emitter },
+	{ tfxTemplateProp_angle_offset_pitch,              "angle_offset_pitch",              tfxFloat, tfxTemplatePropTarget_emitter },
+	{ tfxTemplateProp_angle_offset_yaw,                "angle_offset_yaw",                tfxFloat, tfxTemplatePropTarget_emitter },
+	//GPU particle properties
+	{ tfxTemplateProp_billboard_option,                "billboard_option",                tfxUInt,  tfxTemplatePropTarget_emitter },
+	{ tfxTemplateProp_alpha_threshold,                 "alpha_threshold",                 tfxFloat, tfxTemplatePropTarget_emitter },
+	{ tfxTemplateProp_lighting_roundness,              "lighting_roundness",              tfxFloat, tfxTemplatePropTarget_emitter },
+	{ tfxTemplateProp_lighting_wrap,                   "lighting_wrap",                   tfxFloat, tfxTemplatePropTarget_emitter },
+	{ tfxTemplateProp_image_handle_x,                  "image_handle_x",                  tfxFloat, tfxTemplatePropTarget_emitter },
+	{ tfxTemplateProp_image_handle_y,                  "image_handle_y",                  tfxFloat, tfxTemplatePropTarget_emitter },
+	//Ribbon properties
+	{ tfxTemplateProp_ribbon_path_morph,               "ribbon_path_morph",               tfxBool,  tfxTemplatePropTarget_ribbon },
+	{ tfxTemplateProp_ribbon_noise,                    "ribbon_noise",                    tfxBool,  tfxTemplatePropTarget_ribbon },
+	{ tfxTemplateProp_ribbon_lag,                      "ribbon_lag",                      tfxBool,  tfxTemplatePropTarget_ribbon },
+	{ tfxTemplateProp_ribbon_orient_to_surface_normal, "ribbon_orient_to_surface_normal", tfxBool,  tfxTemplatePropTarget_ribbon },
+	{ tfxTemplateProp_ribbon_segment_count,            "ribbon_segment_count",            tfxUInt,  tfxTemplatePropTarget_ribbon },
+	{ tfxTemplateProp_ribbon_tessellation,             "ribbon_tessellation",             tfxUInt,  tfxTemplatePropTarget_ribbon },
+	{ tfxTemplateProp_ribbon_shader_type,              "ribbon_shader_type",              tfxUInt,  tfxTemplatePropTarget_ribbon },
+	{ tfxTemplateProp_ribbon_noise_algorithm,          "ribbon_noise_algorithm",          tfxUInt,  tfxTemplatePropTarget_ribbon },
+	{ tfxTemplateProp_ribbon_noise_octaves,            "ribbon_noise_octaves",            tfxUInt,  tfxTemplatePropTarget_ribbon },
+	{ tfxTemplateProp_ribbon_noise_frequency,          "ribbon_noise_frequency",          tfxFloat, tfxTemplatePropTarget_ribbon },
+	{ tfxTemplateProp_ribbon_noise_speed,              "ribbon_noise_speed",              tfxFloat, tfxTemplatePropTarget_ribbon },
+	{ tfxTemplateProp_ribbon_noise_phase_range,        "ribbon_noise_phase_range",        tfxFloat, tfxTemplatePropTarget_ribbon },
+	{ tfxTemplateProp_ribbon_noise_lock_rate,          "ribbon_noise_lock_rate",          tfxFloat, tfxTemplatePropTarget_ribbon },
+	{ tfxTemplateProp_ribbon_lag_time,                 "ribbon_lag_time",                 tfxFloat, tfxTemplatePropTarget_ribbon },
+	{ tfxTemplateProp_ribbon_alpha_threshold,          "ribbon_alpha_threshold",          tfxFloat, tfxTemplatePropTarget_ribbon },
+	{ tfxTemplateProp_ribbon_lighting_roundness,       "ribbon_lighting_roundness",       tfxFloat, tfxTemplatePropTarget_ribbon },
+	{ tfxTemplateProp_ribbon_lighting_wrap,            "ribbon_lighting_wrap",            tfxFloat, tfxTemplatePropTarget_ribbon },
+	{ tfxTemplateProp_ribbon_normal,                   "ribbon_normal",                   tfxUInt,  tfxTemplatePropTarget_ribbon },
+	{ tfxTemplateProp_ribbon_fixed_angle_normal_x,     "ribbon_fixed_angle_normal_x",     tfxFloat, tfxTemplatePropTarget_ribbon },
+	{ tfxTemplateProp_ribbon_fixed_angle_normal_y,     "ribbon_fixed_angle_normal_y",     tfxFloat, tfxTemplatePropTarget_ribbon },
+	{ tfxTemplateProp_ribbon_fixed_angle_normal_z,     "ribbon_fixed_angle_normal_z",     tfxFloat, tfxTemplatePropTarget_ribbon },
+	//Path settings
+	{ tfxTemplateProp_maximum_active_paths,            "maximum_active_paths",            tfxUInt,  tfxTemplatePropTarget_emitter_or_ribbon | tfxTemplatePropTarget_path },
+	{ tfxTemplateProp_maximum_path_cycles,             "maximum_path_cycles",             tfxUInt,  tfxTemplatePropTarget_emitter_or_ribbon | tfxTemplatePropTarget_path },
+	{ tfxTemplateProp_path_rotation_divisions,         "path_rotation_divisions",         tfxUInt,  tfxTemplatePropTarget_emitter_or_ribbon | tfxTemplatePropTarget_path },
+	{ tfxTemplateProp_path_extrusion_type,             "path_extrusion_type",             tfxSInt,  tfxTemplatePropTarget_emitter_or_ribbon | tfxTemplatePropTarget_path },
+	{ tfxTemplateProp_path_rotation_distribution,      "path_rotation_distribution",      tfxSInt,  tfxTemplatePropTarget_emitter_or_ribbon | tfxTemplatePropTarget_path },
+	{ tfxTemplateProp_path_rotation_range,             "path_rotation_range",             tfxFloat, tfxTemplatePropTarget_emitter_or_ribbon | tfxTemplatePropTarget_path },
+	{ tfxTemplateProp_path_rotation_pitch,             "path_rotation_pitch",             tfxFloat, tfxTemplatePropTarget_emitter_or_ribbon | tfxTemplatePropTarget_path },
+	{ tfxTemplateProp_path_rotation_yaw,               "path_rotation_yaw",               tfxFloat, tfxTemplatePropTarget_emitter_or_ribbon | tfxTemplatePropTarget_path },
+	{ tfxTemplateProp_path_rotation_lifetime,          "path_rotation_lifetime",          tfxFloat, tfxTemplatePropTarget_emitter_or_ribbon | tfxTemplatePropTarget_path },
+	{ tfxTemplateProp_path_rotation_stagger,           "path_rotation_stagger",           tfxFloat, tfxTemplatePropTarget_emitter_or_ribbon | tfxTemplatePropTarget_path },
+	{ tfxTemplateProp_path_rotation_jitter,            "path_rotation_jitter",            tfxFloat, tfxTemplatePropTarget_emitter_or_ribbon | tfxTemplatePropTarget_path },
+	{ tfxTemplateProp_path_handle_x,                   "path_handle_x",                   tfxFloat, tfxTemplatePropTarget_emitter_or_ribbon | tfxTemplatePropTarget_path },
+	{ tfxTemplateProp_path_handle_y,                   "path_handle_y",                   tfxFloat, tfxTemplatePropTarget_emitter_or_ribbon | tfxTemplatePropTarget_path },
+	{ tfxTemplateProp_path_handle_z,                   "path_handle_z",                   tfxFloat, tfxTemplatePropTarget_emitter_or_ribbon | tfxTemplatePropTarget_path },
+	{ tfxTemplateProp_path_mode_origin,                "path_mode_origin",                tfxBool,  tfxTemplatePropTarget_emitter_or_ribbon | tfxTemplatePropTarget_path },
+	{ tfxTemplateProp_path_mode_node,                  "path_mode_node",                  tfxBool,  tfxTemplatePropTarget_emitter_or_ribbon | tfxTemplatePropTarget_path },
+	{ tfxTemplateProp_path_rotation_range_yaw_only,    "path_rotation_range_yaw_only",    tfxBool,  tfxTemplatePropTarget_emitter_or_ribbon | tfxTemplatePropTarget_path },
+	{ tfxTemplateProp_path_rotation_steps_restart,     "path_rotation_steps_restart",     tfxBool,  tfxTemplatePropTarget_emitter_or_ribbon | tfxTemplatePropTarget_path },
+	{ tfxTemplateProp_path_reverse_direction,          "path_reverse_direction",          tfxBool,  tfxTemplatePropTarget_emitter_or_ribbon | tfxTemplatePropTarget_path },
+};
+static_assert(sizeof(tfx__template_properties) / sizeof(tfx__template_properties[0]) == tfxTemplateProp_max, "tfx__template_properties must stay in step with tfx_template_property_id");
+
+tfxINTERNAL inline void tfx__set_flag_bit(tfxU32 *flags, tfxU32 bit, bool enabled) {
+	if (enabled) {
+		*flags |= bit;
+	} else {
+		*flags &= ~bit;
+	}
+}
+
+tfxINTERNAL bool tfx__has_gpu_child_emitter(tfx_effect_descriptor effect) {
+	for (tfx_effect_descriptor child : effect->children) {
+		if (child->type == tfxEmitterType && !tfx__is_descriptor_hidden(child) && (child->state_properties.property_flags & tfxEmitterPropertyFlags_run_on_gpu)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+tfxINTERNAL const tfx_template_property_info_t *tfx__find_template_property(const char *name) {
+	for (tfxU32 property_index = 0; property_index != tfxTemplateProp_max; ++property_index) {
+		if (strcmp(tfx__template_properties[property_index].name, name) == 0) {
+			return &tfx__template_properties[property_index];
+		}
+	}
+	return nullptr;
+}
+
+#ifndef TFX_DISABLE_TIPS
+tfxINTERNAL const char *tfx__data_type_name(tfx_data_type type) {
+	switch (type) {
+	case tfxBool: return "bool";
+	case tfxFloat: return "float";
+	case tfxUInt: return "uint";
+	case tfxSInt: return "int";
+	case tfxUInt64: return "uint64";
+	case tfxString: return "string";
+	default: return "unknown";
+	}
+}
+#endif
+
+tfxINTERNAL void tfx__apply_template_property_override(tfx_effect_descriptor descriptor, tfx_template_override_t *template_override) {
+	if (template_override->property_id >= tfxTemplateProp_max) {
+		return;
+	}
+	const tfx_template_property_info_t &info = tfx__template_properties[template_override->property_id];
+	if (descriptor->type > tfxFolder || !(info.target_mask & (1u << descriptor->type))) {
+		return;
+	}
+	if ((info.target_mask & tfxTemplatePropTarget_path) && descriptor->state_properties.path_attributes == tfxINVALID) {
+		return;
+	}
+	tfx_library library = descriptor->library;
+	tfx_common_state_properties_t &state_properties = descriptor->state_properties;
+	tfx_shared_properties_t *shared_properties = tfx__get_shared_emitter_properties(descriptor);
+	tfx_particle_emitter_properties_t *emitter_properties = descriptor->type == tfxEmitterType ? tfx__get_particle_emitter_properties(descriptor) : nullptr;
+	tfx_ribbon_emitter_properties_t *ribbon_properties = descriptor->type == tfxRibbonType ? tfx__get_ribbon_emitter_properties(descriptor) : nullptr;
+	tfx_emitter_path_t *path = state_properties.path_attributes != tfxINVALID ? &library->paths[state_properties.path_attributes] : nullptr;
+
+	switch ((tfx_template_property_id)template_override->property_id) {
+	//Effect properties
+	case tfxTemplateProp_sort_passes:
+		descriptor->sort_passes = tfxMin((tfxU32)5, template_override->count);
+		break;
+	case tfxTemplateProp_warmup_time:
+		descriptor->warmup_time = tfxMax(0.f, template_override->amount);
+		break;
+	case tfxTemplateProp_lod_distance_1:
+		descriptor->lod_distances[0] = tfx__Clamp(0.f, tfxLOD_MAX_DISTANCE, template_override->amount);
+		descriptor->lod_distances[1] = tfxMax(descriptor->lod_distances[1], descriptor->lod_distances[0]);
+		descriptor->lod_distances[2] = tfxMax(descriptor->lod_distances[2], descriptor->lod_distances[1]);
+		break;
+	case tfxTemplateProp_lod_distance_2:
+		descriptor->lod_distances[1] = tfx__Clamp(descriptor->lod_distances[0], tfxLOD_MAX_DISTANCE, template_override->amount);
+		descriptor->lod_distances[2] = tfxMax(descriptor->lod_distances[2], descriptor->lod_distances[1]);
+		break;
+	case tfxTemplateProp_lod_distance_3:
+		descriptor->lod_distances[2] = tfx__Clamp(descriptor->lod_distances[1], tfxLOD_MAX_DISTANCE, template_override->amount);
+		break;
+	case tfxTemplateProp_noise_base_offset_range:
+		descriptor->noise_base_offset_range = tfxMax(0.f, template_override->amount);
+		break;
+	case tfxTemplateProp_global_uniform_size:
+		tfx__set_flag_bit(&descriptor->effect_flags, tfxEffectPropertyFlags_global_uniform_size, template_override->enabled);
+		break;
+	case tfxTemplateProp_draw_order_by_age:
+		tfx__set_flag_bit(&descriptor->effect_flags, tfxEffectPropertyFlags_age_order, template_override->enabled);
+		if (template_override->enabled) {
+			descriptor->effect_flags &= ~tfxEffectPropertyFlags_depth_draw_order;
+		}
+		break;
+	case tfxTemplateProp_draw_order_by_depth:
+		tfx__set_flag_bit(&descriptor->effect_flags, tfxEffectPropertyFlags_depth_draw_order, template_override->enabled);
+		if (template_override->enabled) {
+			descriptor->effect_flags &= ~tfxEffectPropertyFlags_age_order;
+		}
+		break;
+	case tfxTemplateProp_guaranteed_draw_order:
+		tfx__set_flag_bit(&descriptor->effect_flags, tfxEffectPropertyFlags_guaranteed_order, template_override->enabled);
+		break;
+	case tfxTemplateProp_user_spawn_locations:
+		if (!template_override->enabled && tfx__has_gpu_child_emitter(descriptor)) {
+			break;
+		}
+		tfx__set_flag_bit(&descriptor->effect_flags, tfxEffectPropertyFlags_user_spawn_locations, template_override->enabled);
+		break;
+	case tfxTemplateProp_lod:
+		tfx__set_flag_bit(&descriptor->effect_flags, tfxEffectPropertyFlags_lod, template_override->enabled);
+		break;
+
+	//Shared across effects, emitters and ribbons
+	case tfxTemplateProp_loop_length:
+		state_properties.loop_length = tfxMax(0.f, template_override->amount);
+		break;
+
+	//Shared emitter and ribbon properties
+	case tfxTemplateProp_delay_spawning:
+		state_properties.delay_spawning = tfxMax(0.f, template_override->amount);
+		break;
+	case tfxTemplateProp_emitter_handle_x:
+		descriptor->emitter_handle.x = template_override->amount;
+		break;
+	case tfxTemplateProp_emitter_handle_y:
+		descriptor->emitter_handle.y = template_override->amount;
+		break;
+	case tfxTemplateProp_emitter_handle_z:
+		descriptor->emitter_handle.z = template_override->amount;
+		break;
+	case tfxTemplateProp_color_interpolation_mode:
+		if (state_properties.graph_list_index != tfxINVALID) {
+			tfx__unshare_template_color_ramp(descriptor);
+			tfx_graph_list_t *graph_list = &library->graphs[state_properties.graph_list_index];
+			graph_list->color_ramps.interpolation_mode = (tfx_color_interpolation_mode)template_override->int_value;
+			tfx__edit_color_ramp_bitmap(library, graph_list);
+			if (descriptor->type == tfxEmitterType) {
+				tfx__update_emitter_gpu_properties(descriptor);
+			}
+		}
+		break;
+	case tfxTemplateProp_random_color:
+		tfx__set_flag_bit(&state_properties.shared_flags, tfxSharedEmitterPropertyFlags_random_color, template_override->enabled);
+		break;
+	case tfxTemplateProp_exclude_from_global_hue:
+		tfx__set_flag_bit(&state_properties.shared_flags, tfxSharedEmitterPropertyFlags_exclude_from_hue_adjustments, template_override->enabled);
+		break;
+	case tfxTemplateProp_relative_position:
+		tfx__set_flag_bit(&state_properties.shared_flags, tfxSharedEmitterPropertyFlags_relative_position, template_override->enabled);
+		break;
+	case tfxTemplateProp_single:
+		tfx__set_flag_bit(&state_properties.shared_flags, tfxSharedEmitterPropertyFlags_single, template_override->enabled);
+		break;
+	case tfxTemplateProp_spawn_on_grid:
+		tfx__set_flag_bit(&state_properties.shared_flags, tfxSharedEmitterPropertyFlags_spawn_on_grid, template_override->enabled);
+		break;
+	case tfxTemplateProp_grid_spawn_clockwise:
+		tfx__set_flag_bit(&state_properties.shared_flags, tfxSharedEmitterPropertyFlags_grid_spawn_clockwise, template_override->enabled);
+		break;
+	case tfxTemplateProp_fill_area:
+		tfx__set_flag_bit(&state_properties.shared_flags, tfxSharedEmitterPropertyFlags_fill_area, template_override->enabled);
+		break;
+	case tfxTemplateProp_grid_spawn_random:
+		tfx__set_flag_bit(&state_properties.shared_flags, tfxSharedEmitterPropertyFlags_grid_spawn_random, template_override->enabled);
+		break;
+	case tfxTemplateProp_uniform_distribution:
+		tfx__set_flag_bit(&state_properties.shared_flags, tfxSharedEmitterPropertyFlags_uniform_distribution, template_override->enabled);
+		break;
+	case tfxTemplateProp_emitter_handle_auto_center:
+		tfx__set_flag_bit(&state_properties.shared_flags, tfxSharedEmitterPropertyFlags_emitter_handle_auto_center, template_override->enabled);
+		break;
+	case tfxTemplateProp_image_reverse_animation:
+		tfx__set_flag_bit(&state_properties.shared_flags, tfxSharedEmitterPropertyFlags_reverse_animation, template_override->enabled);
+		break;
+	case tfxTemplateProp_image_play_once:
+		tfx__set_flag_bit(&state_properties.shared_flags, tfxSharedEmitterPropertyFlags_play_once, template_override->enabled);
+		break;
+	case tfxTemplateProp_image_animate:
+		tfx__set_flag_bit(&state_properties.shared_flags, tfxSharedEmitterPropertyFlags_animate, template_override->enabled);
+		break;
+	case tfxTemplateProp_image_random_start_frame:
+		tfx__set_flag_bit(&state_properties.shared_flags, tfxSharedEmitterPropertyFlags_random_start_frame, template_override->enabled);
+		break;
+	case tfxTemplateProp_spawn_location_source:
+		tfx__set_flag_bit(&state_properties.shared_flags, tfxSharedEmitterPropertyFlags_spawn_location_source, template_override->enabled);
+		break;
+	case tfxTemplateProp_use_color_hint:
+		tfx__set_flag_bit(&state_properties.shared_flags, tfxSharedEmitterPropertyFlags_use_color_hint, template_override->enabled);
+		break;
+	case tfxTemplateProp_spawn_amount:
+		if (shared_properties) shared_properties->spawn_amount = template_override->count;
+		break;
+	case tfxTemplateProp_spawn_amount_variation:
+		if (shared_properties) shared_properties->spawn_amount_variation = template_override->count;
+		break;
+	case tfxTemplateProp_layer:
+		if (shared_properties) shared_properties->layer = template_override->count >= tfxLAYERS ? tfxLAYERS - 1 : template_override->count;
+		break;
+	case tfxTemplateProp_single_shot_limit:
+		if (shared_properties) shared_properties->single_shot_limit = template_override->count;
+		break;
+	case tfxTemplateProp_single_decay_amount:
+		if (shared_properties) shared_properties->single_decay_amount = template_override->count;
+		break;
+	case tfxTemplateProp_single_decay_time:
+		if (shared_properties) shared_properties->single_decay_time = tfxMax(0.f, template_override->amount);
+		break;
+	case tfxTemplateProp_single_decay_shape:
+		if (shared_properties) shared_properties->single_decay_shape = tfxMax(0.f, template_override->amount);
+		break;
+	case tfxTemplateProp_grid_rows:
+		if (shared_properties) {
+			shared_properties->grid_points.x = shared_properties->emission_type == tfxIcosphere ? tfx__Clamp(0.f, 5.f, template_override->amount) : tfxMax(1.f, template_override->amount);
+		}
+		break;
+	case tfxTemplateProp_grid_columns:
+		if (shared_properties) shared_properties->grid_points.y = tfxMax(1.f, template_override->amount);
+		break;
+	case tfxTemplateProp_grid_depth:
+		if (shared_properties) shared_properties->grid_points.z = tfxMax(1.f, template_override->amount);
+		break;
+	case tfxTemplateProp_base_noise_step_x:
+		if (shared_properties) shared_properties->base_noise_step.x = template_override->amount;
+		break;
+	case tfxTemplateProp_base_noise_step_y:
+		if (shared_properties) shared_properties->base_noise_step.y = template_override->amount;
+		break;
+	case tfxTemplateProp_base_noise_step_z:
+		if (shared_properties) shared_properties->base_noise_step.z = template_override->amount;
+		break;
+	case tfxTemplateProp_noise_offset_variation:
+		if (shared_properties) shared_properties->noise_offset_variation = tfxMax(0.f, template_override->amount);
+		break;
+	case tfxTemplateProp_image_start_frame:
+		if (shared_properties) {
+			float max_frame = state_properties.end_frame;
+			//During tfx_RefreshLibrary replay, shape references haven't updated state_properties.end_frame yet
+			if (library->particle_shapes.ValidKey(shared_properties->image_hash)) {
+				float frames = library->particle_shapes.At(shared_properties->image_hash).animation_frames;
+				max_frame = frames > 0.f ? frames - 1.f : 0.f;
+			} else if (library->particle_shapes.Size() > 0) {
+				float frames = library->particle_shapes.data[0].animation_frames;
+				max_frame = frames > 0.f ? frames - 1.f : 0.f;
+			}
+			shared_properties->start_frame = tfx__Clamp(0.f, max_frame, template_override->amount);
+		}
+		break;
+	case tfxTemplateProp_image_frame_rate:
+		if (shared_properties) shared_properties->frame_rate = template_override->amount;
+		break;
+
+	//Particle emitter properties
+	case tfxTemplateProp_relative_angle:
+		tfx__set_flag_bit(&state_properties.property_flags, tfxEmitterPropertyFlags_relative_angle, template_override->enabled);
+		break;
+	case tfxTemplateProp_match_amount_to_grid_points:
+		tfx__set_flag_bit(&state_properties.property_flags, tfxEmitterPropertyFlags_match_amount_to_grid_points, template_override->enabled);
+		break;
+	case tfxTemplateProp_wrap_single_sprite:
+		tfx__set_flag_bit(&state_properties.property_flags, tfxEmitterPropertyFlags_wrap_single_sprite, template_override->enabled);
+		break;
+	case tfxTemplateProp_area_open_ends:
+		tfx__set_flag_bit(&state_properties.property_flags, tfxEmitterPropertyFlags_area_open_ends, template_override->enabled);
+		break;
+	case tfxTemplateProp_edge_traversal:
+		tfx__set_flag_bit(&state_properties.property_flags, tfxEmitterPropertyFlags_edge_traversal, template_override->enabled);
+		break;
+	case tfxTemplateProp_base_uniform_size:
+		tfx__set_flag_bit(&state_properties.property_flags, tfxEmitterPropertyFlags_base_uniform_size, template_override->enabled);
+		break;
+	case tfxTemplateProp_lifetime_uniform_size:
+		tfx__set_flag_bit(&state_properties.property_flags, tfxEmitterPropertyFlags_lifetime_uniform_size, template_override->enabled);
+		break;
+	case tfxTemplateProp_use_spawn_ratio:
+		tfx__set_flag_bit(&state_properties.property_flags, tfxEmitterPropertyFlags_use_spawn_ratio, template_override->enabled);
+		break;
+	case tfxTemplateProp_alt_velocity_lifetime_sampling:
+		tfx__set_flag_bit(&state_properties.property_flags, tfxEmitterPropertyFlags_alt_velocity_lifetime_sampling, template_override->enabled);
+		break;
+	case tfxTemplateProp_alt_color_lifetime_sampling:
+		tfx__set_flag_bit(&state_properties.property_flags, tfxEmitterPropertyFlags_alt_color_lifetime_sampling, template_override->enabled);
+		break;
+	case tfxTemplateProp_alt_size_lifetime_sampling:
+		tfx__set_flag_bit(&state_properties.property_flags, tfxEmitterPropertyFlags_alt_size_lifetime_sampling, template_override->enabled);
+		break;
+	case tfxTemplateProp_use_path_as_trajectory:
+		tfx__set_flag_bit(&state_properties.property_flags, tfxEmitterPropertyFlags_use_path_as_trajectory, template_override->enabled);
+		break;
+	case tfxTemplateProp_orient_to_camera:
+		tfx__set_flag_bit(&state_properties.property_flags, tfxEmitterPropertyFlags_orient_to_camera, template_override->enabled);
+		break;
+	case tfxTemplateProp_enable_global_forces:
+		tfx__set_flag_bit(&state_properties.property_flags, tfxEmitterPropertyFlags_enable_global_forces, template_override->enabled);
+		break;
+	case tfxTemplateProp_emission_divisions:
+		if (emitter_properties) emitter_properties->emission_steps.divisions = tfx__Max(template_override->count, (tfxU32)1);
+		break;
+	case tfxTemplateProp_roll_divisions:
+		if (emitter_properties) emitter_properties->roll_steps.divisions = tfx__Max(template_override->count, (tfxU32)1);
+		break;
+	case tfxTemplateProp_vector_align_type:
+		if (emitter_properties && template_override->count < tfxVectorAlignType_max) {
+			emitter_properties->vector_align_type = (tfx_vector_align_type)template_override->count;
+		}
+		break;
+	case tfxTemplateProp_angle_setting:
+		if (emitter_properties) emitter_properties->angle_settings = (tfxAngleSettingFlags)(template_override->count & 0xFFu);
+		break;
+	case tfxTemplateProp_emission_direction:
+		if (emitter_properties && template_override->int_value >= 0 && template_override->int_value < tfxMaxEmissionDirection) {
+			emitter_properties->emission_direction = (tfx_emission_direction)template_override->int_value;
+		}
+		break;
+	case tfxTemplateProp_noise_algorithm:
+		if (emitter_properties && template_override->int_value >= 0 && template_override->int_value <= tfxValueNoise) {
+			emitter_properties->noise_algorithm = (tfx_noise_type)template_override->int_value;
+		}
+		break;
+	case tfxTemplateProp_end_behaviour:
+		if (emitter_properties && template_override->int_value >= 0 && template_override->int_value <= tfxLetFree) {
+			emitter_properties->end_behaviour = (tfx_line_traversal_end_behaviour)template_override->int_value;
+		}
+		break;
+	case tfxTemplateProp_emission_distribution:
+		if (emitter_properties && template_override->int_value >= 0 && template_override->int_value < tfxAngleStepDistribution_max) {
+			emitter_properties->emission_steps.distribution = (tfx_angle_step_distribution)template_override->int_value;
+		}
+		break;
+	case tfxTemplateProp_emission_layout:
+		if (emitter_properties && template_override->int_value >= 0 && template_override->int_value < tfxEmissionStepLayout_max) {
+			tfx__set_emission_step_layout(&emitter_properties->emission_steps, (tfx_emission_step_layout)template_override->int_value);
+		}
+		break;
+	case tfxTemplateProp_roll_distribution:
+		if (emitter_properties && template_override->int_value >= 0 && template_override->int_value < tfxAngleStepDistribution_max) {
+			emitter_properties->roll_steps.distribution = (tfx_angle_step_distribution)template_override->int_value;
+		}
+		break;
+	case tfxTemplateProp_drag_half_life:
+		if (emitter_properties) emitter_properties->drag_half_life = tfxMax(0.f, template_override->amount);
+		break;
+	case tfxTemplateProp_noise_speed_bias:
+		if (emitter_properties) emitter_properties->noise_speed_bias = tfx__Clamp(-1.f, 1.f, template_override->amount);
+		break;
+	case tfxTemplateProp_spawn_impulse:
+		if (emitter_properties) emitter_properties->spawn_impulse = template_override->amount;
+		break;
+	case tfxTemplateProp_spawn_impulse_variation:
+		if (emitter_properties) emitter_properties->spawn_impulse_variation = template_override->amount;
+		break;
+	case tfxTemplateProp_spawn_distance_spacing:
+		if (emitter_properties) emitter_properties->spawn_distance_spacing = tfxMax(0.f, template_override->amount);
+		break;
+	case tfxTemplateProp_spawn_distance_max_rate:
+		if (emitter_properties) emitter_properties->spawn_distance_max_rate = tfxMax(0.f, template_override->amount);
+		break;
+	case tfxTemplateProp_drag_variation:
+		if (emitter_properties) emitter_properties->drag_variation = tfxMax(0.f, template_override->amount);
+		break;
+	case tfxTemplateProp_emission_jitter:
+		if (emitter_properties) emitter_properties->emission_steps.jitter = tfx__Clamp(0.f, 1.f, template_override->amount);
+		break;
+	case tfxTemplateProp_roll_jitter:
+		if (emitter_properties) emitter_properties->roll_steps.jitter = tfx__Clamp(0.f, 1.f, template_override->amount);
+		break;
+	case tfxTemplateProp_emission_steps_restart:
+		if (emitter_properties) tfx__set_flag_bit(&emitter_properties->emission_steps.flags, tfxAngleStepFlags_restart_each_spawn, template_override->enabled);
+		break;
+	case tfxTemplateProp_emission_ring:
+		if (emitter_properties) {
+			tfx__set_flag_bit(&emitter_properties->emission_steps.flags, tfxAngleStepFlags_ring, template_override->enabled);
+			if (template_override->enabled) {
+				emitter_properties->emission_steps.flags &= ~tfxAngleStepFlags_cap;
+			}
+		}
+		break;
+	case tfxTemplateProp_roll_steps_restart:
+		if (emitter_properties) tfx__set_flag_bit(&emitter_properties->roll_steps.flags, tfxAngleStepFlags_restart_each_spawn, template_override->enabled);
+		break;
+	case tfxTemplateProp_angle_offset:
+		state_properties.angle_offsets.roll = template_override->amount;
+		break;
+	case tfxTemplateProp_angle_offset_pitch:
+		state_properties.angle_offsets.pitch = template_override->amount;
+		break;
+	case tfxTemplateProp_angle_offset_yaw:
+		state_properties.angle_offsets.yaw = template_override->amount;
+		break;
+
+	//GPU particle properties: unshare before writing so the library original and sibling templates stay intact
+	case tfxTemplateProp_billboard_option:
+	case tfxTemplateProp_alpha_threshold:
+	case tfxTemplateProp_lighting_roundness:
+	case tfxTemplateProp_lighting_wrap:
+	case tfxTemplateProp_image_handle_x:
+	case tfxTemplateProp_image_handle_y: {
+		tfx__unshare_template_color_ramp(descriptor);
+		tfx_gpu_particle_properties_t *gpu_properties = tfx__get_gpu_particle_properties(descriptor);
+		if (template_override->property_id == tfxTemplateProp_billboard_option) {
+			gpu_properties->flags = (gpu_properties->flags & ~0x3u) | (template_override->count & 0x3u);
+		} else if (template_override->property_id == tfxTemplateProp_alpha_threshold) {
+			gpu_properties->alpha_threshold = tfx__Clamp(0.f, 1.f, template_override->amount);
+		} else if (template_override->property_id == tfxTemplateProp_lighting_roundness) {
+			gpu_properties->lighting = tfx__set_lighting_unorm8(gpu_properties->lighting, tfxLIGHTING_ROUNDNESS_SHIFT, template_override->amount);
+		} else if (template_override->property_id == tfxTemplateProp_lighting_wrap) {
+			gpu_properties->lighting = tfx__set_lighting_unorm8(gpu_properties->lighting, tfxLIGHTING_WRAP_SHIFT, template_override->amount);
+		} else if (template_override->property_id == tfxTemplateProp_image_handle_x) {
+			gpu_properties->image_handle.x = template_override->amount;
+		} else if (template_override->property_id == tfxTemplateProp_image_handle_y) {
+			gpu_properties->image_handle.y = template_override->amount;
+		}
+		library->particle_properties_version++;
+		break;
+	}
+
+	//Ribbon properties
+	case tfxTemplateProp_ribbon_path_morph:
+		if (template_override->enabled && state_properties.morph_path_attributes == tfxINVALID) {
+			break;
+		}
+		tfx__set_flag_bit(&descriptor->ribbon_flags, tfxRibbonPropertyFlags_enable_morph, template_override->enabled);
+		break;
+	case tfxTemplateProp_ribbon_noise:
+		tfx__set_flag_bit(&descriptor->ribbon_flags, tfxRibbonPropertyFlags_enable_noise, template_override->enabled);
+		break;
+	case tfxTemplateProp_ribbon_lag:
+		tfx__set_flag_bit(&descriptor->ribbon_flags, tfxRibbonPropertyFlags_enable_lag, template_override->enabled);
+		break;
+	case tfxTemplateProp_ribbon_orient_to_surface_normal:
+		tfx__set_flag_bit(&descriptor->ribbon_flags, tfxRibbonPropertyFlags_orient_to_surface_normal, template_override->enabled);
+		break;
+	case tfxTemplateProp_ribbon_segment_count:
+		if (ribbon_properties) ribbon_properties->bucket_info.segment_count = tfx__Clamp((tfxU32)tfxMIN_SEGMENT_COUNT, (tfxU32)tfxMAX_SEGMENT_COUNT, template_override->count);
+		break;
+	case tfxTemplateProp_ribbon_tessellation:
+		if (ribbon_properties) ribbon_properties->bucket_info.tessellation = tfx__Clamp((tfxU32)1, (tfxU32)tfxRIBBON_MAX_TESSELLATION, template_override->count);
+		break;
+	case tfxTemplateProp_ribbon_shader_type:
+		if (ribbon_properties && template_override->count <= tfxRibbonShader_half_pipe) {
+			ribbon_properties->angle_type = (tfxRibbonBucketComputeShaderType)template_override->count;
+		}
+		break;
+	case tfxTemplateProp_ribbon_noise_algorithm:
+		if (ribbon_properties && template_override->count <= tfxValueNoise) {
+			ribbon_properties->noise_algorithm = (tfx_noise_type)template_override->count;
+		}
+		break;
+	case tfxTemplateProp_ribbon_noise_octaves:
+		if (ribbon_properties) ribbon_properties->noise_octaves = tfx__Clamp((tfxU32)1, (tfxU32)15, template_override->count);
+		break;
+	case tfxTemplateProp_ribbon_noise_frequency:
+		if (ribbon_properties) ribbon_properties->noise_frequency = template_override->amount;
+		break;
+	case tfxTemplateProp_ribbon_noise_speed:
+		if (ribbon_properties) ribbon_properties->noise_speed = template_override->amount;
+		break;
+	case tfxTemplateProp_ribbon_noise_phase_range:
+		if (ribbon_properties) ribbon_properties->noise_phase_range = template_override->amount;
+		break;
+	case tfxTemplateProp_ribbon_noise_lock_rate:
+		if (ribbon_properties) ribbon_properties->noise_lock_rate = template_override->amount;
+		break;
+	case tfxTemplateProp_ribbon_lag_time:
+		if (ribbon_properties) ribbon_properties->lag_time = tfxMax(0.f, template_override->amount);
+		break;
+	case tfxTemplateProp_ribbon_alpha_threshold:
+		if (ribbon_properties) ribbon_properties->alpha_threshold = tfx__Clamp(0.f, 1.f, template_override->amount);
+		break;
+	case tfxTemplateProp_ribbon_lighting_roundness:
+		if (ribbon_properties) ribbon_properties->lighting = tfx__set_lighting_unorm8(ribbon_properties->lighting, tfxLIGHTING_ROUNDNESS_SHIFT, template_override->amount);
+		break;
+	case tfxTemplateProp_ribbon_lighting_wrap:
+		if (ribbon_properties) ribbon_properties->lighting = tfx__set_lighting_unorm8(ribbon_properties->lighting, tfxLIGHTING_WRAP_SHIFT, template_override->amount);
+		break;
+	case tfxTemplateProp_ribbon_normal:
+		if (ribbon_properties && template_override->count < tfxRibbonNormal_max) {
+			ribbon_properties->lighting = (ribbon_properties->lighting & ~0xFFu) | template_override->count;
+		}
+		break;
+	case tfxTemplateProp_ribbon_fixed_angle_normal_x:
+		if (ribbon_properties) ribbon_properties->fixed_angle_normal.x = template_override->amount;
+		break;
+	case tfxTemplateProp_ribbon_fixed_angle_normal_y:
+		if (ribbon_properties) ribbon_properties->fixed_angle_normal.y = template_override->amount;
+		break;
+	case tfxTemplateProp_ribbon_fixed_angle_normal_z:
+		if (ribbon_properties) ribbon_properties->fixed_angle_normal.z = template_override->amount;
+		break;
+
+	//Path settings
+	case tfxTemplateProp_maximum_active_paths:
+		if (path) path->settings.maximum_active_paths = template_override->count;
+		break;
+	case tfxTemplateProp_maximum_path_cycles:
+		if (path) path->settings.maximum_paths = template_override->count;
+		break;
+	case tfxTemplateProp_path_rotation_divisions:
+		if (path) path->settings.rotation_steps.divisions = tfx__Max(template_override->count, (tfxU32)1);
+		break;
+	case tfxTemplateProp_path_extrusion_type:
+		if (path && template_override->int_value >= 0 && template_override->int_value <= tfxExtrusionLinear) {
+			path->settings.extrusion_type = (tfx_path_extrusion_type)template_override->int_value;
+		}
+		break;
+	case tfxTemplateProp_path_rotation_distribution:
+		if (path && template_override->int_value >= 0 && template_override->int_value < tfxAngleStepDistribution_max) {
+			path->settings.rotation_steps.distribution = (tfx_angle_step_distribution)template_override->int_value;
+		}
+		break;
+	case tfxTemplateProp_path_rotation_range:
+		if (path) path->settings.rotation_range = template_override->amount;
+		break;
+	case tfxTemplateProp_path_rotation_pitch:
+		if (path) path->settings.rotation_pitch = template_override->amount;
+		break;
+	case tfxTemplateProp_path_rotation_yaw:
+		if (path) path->settings.rotation_yaw = template_override->amount;
+		break;
+	case tfxTemplateProp_path_rotation_lifetime:
+		if (path) path->settings.rotation_cycle_length = template_override->amount;
+		break;
+	case tfxTemplateProp_path_rotation_stagger:
+		if (path) path->settings.rotation_stagger = template_override->amount;
+		break;
+	case tfxTemplateProp_path_rotation_jitter:
+		if (path) path->settings.rotation_steps.jitter = tfx__Clamp(0.f, 1.f, template_override->amount);
+		break;
+	case tfxTemplateProp_path_handle_x:
+	case tfxTemplateProp_path_handle_y:
+	case tfxTemplateProp_path_handle_z:
+		if (path) {
+			if (template_override->property_id == tfxTemplateProp_path_handle_x) path->settings.offset.x = template_override->amount;
+			else if (template_override->property_id == tfxTemplateProp_path_handle_y) path->settings.offset.y = template_override->amount;
+			else path->settings.offset.z = template_override->amount;
+			tfx__build_path_nodes(path);
+			//Bumped so ribbon buckets don't reuse cached static path segments sampled with the old offset
+			path->generation++;
+		}
+		break;
+	case tfxTemplateProp_path_mode_origin:
+		if (path) {
+			tfx__set_flag_bit(&path->settings.flags, tfxPathFlags_mode_origin, template_override->enabled);
+			if (template_override->enabled) path->settings.flags &= ~tfxPathFlags_mode_node;
+		}
+		break;
+	case tfxTemplateProp_path_mode_node:
+		if (path) {
+			tfx__set_flag_bit(&path->settings.flags, tfxPathFlags_mode_node, template_override->enabled);
+			if (template_override->enabled) path->settings.flags &= ~tfxPathFlags_mode_origin;
+		}
+		break;
+	case tfxTemplateProp_path_rotation_range_yaw_only:
+		if (path) tfx__set_flag_bit(&path->settings.flags, tfxPathFlags_rotation_range_yaw_only, template_override->enabled);
+		break;
+	case tfxTemplateProp_path_rotation_steps_restart:
+		if (path) tfx__set_flag_bit(&path->settings.rotation_steps.flags, tfxAngleStepFlags_restart_each_spawn, template_override->enabled);
+		break;
+	case tfxTemplateProp_path_reverse_direction:
+		if (path) {
+			tfx__set_flag_bit(&path->settings.flags, tfxPathFlags_reverse_direction, template_override->enabled);
+			tfx__build_path_nodes(path);
+			path->generation++;
+		}
+		break;
+	case tfxTemplateProp_max:
+		break;
+	}
+
+	if (descriptor->type == tfxEmitterType) {
+		tfx__update_emitter_control_profile(descriptor);
+		tfx__update_emitter_state_flags(descriptor);
+	} else if (descriptor->type == tfxRibbonType) {
+		tfx__update_emitter_state_flags(descriptor);
+	}
+}
+
 tfxINTERNAL tfxKey tfx__template_override_key(tfx_effect_template effect_template, tfx_template_override_t *template_override) {
 	struct {
 		tfxKey path_hash;
@@ -10720,9 +11604,6 @@ void tfx__apply_template_override(tfx_effect_template effect_template, tfx_templ
 	case tfx_template_override_update_callback:
 		descriptor->update_callback = template_override->update_callback;
 		break;
-	case tfx_template_override_warmup_time:
-		descriptor->warmup_time = template_override->amount;
-		break;
 	case tfx_template_override_emitter_enabled:
 		if (descriptor->type != tfxEmitterType) {
 			break;
@@ -10731,11 +11612,6 @@ void tfx__apply_template_override(tfx_effect_template effect_template, tfx_templ
 			descriptor->state_properties.shared_flags |= tfxSharedEmitterPropertyFlags_enabled;
 		} else {
 			descriptor->state_properties.shared_flags &= ~tfxSharedEmitterPropertyFlags_enabled;
-		}
-		break;
-	case tfx_template_override_single_spawn_amount:
-		if (descriptor->state_properties.shared_index != tfxINVALID) {
-			tfx__get_shared_emitter_properties(descriptor)->spawn_amount = template_override->count;
 		}
 		break;
 	case tfx_template_override_gpu_capacity:
@@ -10791,6 +11667,9 @@ void tfx__apply_template_override(tfx_effect_template effect_template, tfx_templ
 		}
 		break;
 	}
+	case tfx_template_override_property:
+		tfx__apply_template_property_override(descriptor, template_override);
+		break;
 	}
 }
 
@@ -10807,6 +11686,32 @@ void tfx__set_template_override(tfx_effect_template effect_template, tfx_templat
 			effect_template->overrides.Remove(key);
 		}
 		user_data_keys.free();
+	} else if (template_override->type == tfx_template_override_property) {
+		//Mutually exclusive or overlapping property pairs: clear the sibling's stored override so refresh replay stays order-independent
+		tfxU32 sibling_id = tfxTemplateProp_max;
+		if (template_override->property_id == tfxTemplateProp_draw_order_by_age && template_override->enabled) {
+			sibling_id = tfxTemplateProp_draw_order_by_depth;
+		} else if (template_override->property_id == tfxTemplateProp_draw_order_by_depth && template_override->enabled) {
+			sibling_id = tfxTemplateProp_draw_order_by_age;
+		} else if (template_override->property_id == tfxTemplateProp_path_mode_origin && template_override->enabled) {
+			sibling_id = tfxTemplateProp_path_mode_node;
+		} else if (template_override->property_id == tfxTemplateProp_path_mode_node && template_override->enabled) {
+			sibling_id = tfxTemplateProp_path_mode_origin;
+		} else if (template_override->property_id == tfxTemplateProp_emission_layout) {
+			sibling_id = tfxTemplateProp_emission_ring;
+		} else if (template_override->property_id == tfxTemplateProp_emission_ring) {
+			sibling_id = tfxTemplateProp_emission_layout;
+		}
+		if (sibling_id != tfxTemplateProp_max) {
+			tfx_template_override_t sibling = {};
+			sibling.type = tfx_template_override_property;
+			sibling.property_id = sibling_id;
+			sibling.path_hash = template_override->path_hash;
+			tfxKey sibling_key = tfx__template_override_key(effect_template, &sibling);
+			if (effect_template->overrides.ValidKey(sibling_key)) {
+				effect_template->overrides.Remove(sibling_key);
+			}
+		}
 	}
 	tfx_template_override_t &stored = effect_template->overrides.Insert(tfx__template_override_key(effect_template, template_override), *template_override);
 	tfx__apply_template_override(effect_template, &stored);
@@ -10902,7 +11807,8 @@ void tfx_SetTemplateSingleSpawnAmount(tfx_effect_template t, const char *emitter
 		return;
 	}
 	tfx_template_override_t template_override = {};
-	template_override.type = tfx_template_override_single_spawn_amount;
+	template_override.type = tfx_template_override_property;
+	template_override.property_id = tfxTemplateProp_spawn_amount;
 	template_override.path_hash = path_key;
 	template_override.count = amount;
 	tfx__set_template_override(t, &template_override);
@@ -10990,6 +11896,275 @@ void tfx_ScaleTemplateEmitterGraph(tfx_effect_template t, const char *emitter_pa
 	template_override.graph_index = (tfxU32)graph_index;
 	template_override.amount = amount;
 	tfx__set_template_override(t, &template_override);
+}
+
+tfxINTERNAL bool tfx__is_gpu_unsupported_flag(tfx_template_property_id id) {
+	return id == tfxTemplateProp_edge_traversal ||
+		id == tfxTemplateProp_use_path_as_trajectory ||
+		id == tfxTemplateProp_alt_velocity_lifetime_sampling ||
+		id == tfxTemplateProp_alt_color_lifetime_sampling ||
+		id == tfxTemplateProp_alt_size_lifetime_sampling;
+}
+
+bool tfx_SetTemplateProperty(tfx_effect_template t, const char *path, const char *property, tfx_property_value_t value) {
+	TFX_ASSERT_HANDLE(t);	//Not a valid effect template handle
+	TFX_ASSERT(property);	//Property name must not be null
+	if (!property) {
+		return false;
+	}
+	if (!t->effect) {
+		tfxTIP("Effect template has been reset and holds no effect.");
+		return false;
+	}
+	tfxKey path_key;
+	if (!path || path[0] == '\0') {
+		path_key = t->paths.MakeKey(t->effect->name.c_str());
+		if (!t->paths.ValidKey(path_key)) {
+			return false;
+		}
+	} else if (!tfx__require_template_path(t, path, &path_key)) {
+		return false;
+	}
+	tfx_effect_descriptor descriptor = t->paths.At(path_key);
+	const tfx_template_property_info_t *info = tfx__find_template_property(property);
+	if (!info) {
+#ifndef TFX_DISABLE_TIPS
+		if (tfxStore && tfxStore->data_types.names_and_types.ValidName(property)) {
+			tfx_data_type known_type = tfxStore->data_types.names_and_types.At(property);
+			if (known_type == tfxAttributeGraph || known_type == tfxTransformGraph) {
+				tfxTIP("\"%s\" is a graph, not a property. Use tfx_ScaleTemplateEmitterGraph or tfx_ScaleTemplateGlobalMultiplier.", property);
+			} else {
+				tfxTIP("Property \"%s\" cannot be set on an effect template (read-only or structural).", property);
+			}
+		} else if (strcmp(property, "name") == 0) {
+			tfxTIP("Property \"name\" cannot be set on an effect template (read-only or structural).");
+		} else {
+			tfxTIP("Unknown property \"%s\". Call tfx_PrintDescriptorProperties to list valid property names.", property);
+		}
+#endif
+		return false;
+	}
+	if (descriptor->type > tfxFolder || !(info->target_mask & (1u << descriptor->type))) {
+		tfxTIP("Property \"%s\" doesn't apply to \"%s\".", property, descriptor->name.c_str());
+		return false;
+	}
+	if ((info->target_mask & tfxTemplatePropTarget_path) && descriptor->state_properties.path_attributes == tfxINVALID) {
+		tfxTIP("Property \"%s\" requires a path on \"%s\".", property, descriptor->name.c_str());
+		return false;
+	}
+
+	tfx_template_override_t template_override = {};
+	template_override.type = tfx_template_override_property;
+	template_override.property_id = (tfxU32)info->id;
+	template_override.path_hash = path_key;
+
+	switch (info->type) {
+	case tfxBool:
+		if (value.type != tfxBool) {
+			tfxTIP("Property \"%s\" expects bool, not %s.", property, tfx__data_type_name(value.type));
+			return false;
+		}
+		template_override.enabled = value.bool_value;
+		break;
+	case tfxFloat:
+		if (value.type != tfxFloat) {
+			tfxTIP("Property \"%s\" expects float, not %s.", property, tfx__data_type_name(value.type));
+			return false;
+		}
+		if (!isfinite(value.float_value)) {
+			tfxTIP("Property \"%s\" requires a finite float value.", property);
+			return false;
+		}
+		template_override.amount = value.float_value;
+		break;
+	case tfxUInt:
+		if (value.type == tfxUInt) {
+			template_override.count = value.uint_value;
+		} else if (value.type == tfxSInt) {
+			if (value.int_value < 0) {
+				tfxTIP("Property \"%s\" requires a non-negative integer value (got %i).", property, value.int_value);
+				return false;
+			}
+			template_override.count = (tfxU32)value.int_value;
+		} else {
+			tfxTIP("Property \"%s\" expects uint, not %s.", property, tfx__data_type_name(value.type));
+			return false;
+		}
+		break;
+	case tfxSInt:
+		if (value.type == tfxSInt) {
+			template_override.int_value = value.int_value;
+		} else if (value.type == tfxUInt) {
+			if (value.uint_value > (tfxU32)INT_MAX) {
+				tfxTIP("Property \"%s\" value %u is out of range for int.", property, value.uint_value);
+				return false;
+			}
+			template_override.int_value = (int)value.uint_value;
+		} else {
+			tfxTIP("Property \"%s\" expects int, not %s.", property, tfx__data_type_name(value.type));
+			return false;
+		}
+		break;
+	default:
+		return false;
+	}
+
+	//Validate discrete ranges and template invariants before recording the override
+	switch (info->id) {
+	case tfxTemplateProp_layer:
+		if (template_override.count >= tfxLAYERS) {
+			tfxTIP("Property \"layer\" must be less than %u (got %u).", (tfxU32)tfxLAYERS, template_override.count);
+			return false;
+		}
+		break;
+	case tfxTemplateProp_billboard_option:
+		if (template_override.count >= tfxBillboarding_max) {
+			tfxTIP("Property \"billboard_option\" must be less than %u (got %u).", (tfxU32)tfxBillboarding_max, template_override.count);
+			return false;
+		}
+		break;
+	case tfxTemplateProp_vector_align_type:
+		if (template_override.count >= tfxVectorAlignType_max) {
+			tfxTIP("Property \"vector_align_type\" must be less than %u (got %u).", (tfxU32)tfxVectorAlignType_max, template_override.count);
+			return false;
+		}
+		break;
+	case tfxTemplateProp_angle_setting:
+		if (template_override.count & ~0xFFu) {
+			tfxTIP("Property \"angle_setting\" contains unknown flag bits (0x%x).", template_override.count);
+			return false;
+		}
+		break;
+	case tfxTemplateProp_emission_direction:
+		if (template_override.int_value < 0 || template_override.int_value >= tfxMaxEmissionDirection) {
+			tfxTIP("Property \"emission_direction\" must be 0..%i (got %i).", (int)tfxMaxEmissionDirection - 1, template_override.int_value);
+			return false;
+		}
+		break;
+	case tfxTemplateProp_noise_algorithm:
+		if (template_override.int_value < 0 || template_override.int_value > tfxValueNoise) {
+			tfxTIP("Property \"noise_algorithm\" must be 0..%i (got %i).", (int)tfxValueNoise, template_override.int_value);
+			return false;
+		}
+		break;
+	case tfxTemplateProp_end_behaviour:
+		if (template_override.int_value < 0 || template_override.int_value > tfxLetFree) {
+			tfxTIP("Property \"end_behaviour\" must be 0..%i (got %i).", (int)tfxLetFree, template_override.int_value);
+			return false;
+		}
+		break;
+	case tfxTemplateProp_emission_distribution:
+	case tfxTemplateProp_roll_distribution:
+	case tfxTemplateProp_path_rotation_distribution:
+		if (template_override.int_value < 0 || template_override.int_value >= tfxAngleStepDistribution_max) {
+			tfxTIP("Property \"%s\" must be 0..%i (got %i).", property, (int)tfxAngleStepDistribution_max - 1, template_override.int_value);
+			return false;
+		}
+		break;
+	case tfxTemplateProp_emission_layout:
+		if (template_override.int_value < 0 || template_override.int_value >= tfxEmissionStepLayout_max) {
+			tfxTIP("Property \"emission_layout\" must be 0..%i (got %i).", (int)tfxEmissionStepLayout_max - 1, template_override.int_value);
+			return false;
+		}
+		break;
+	case tfxTemplateProp_color_interpolation_mode:
+		if (template_override.int_value < 0 || template_override.int_value >= tfxColorInterpolation_max) {
+			tfxTIP("Property \"color_interpolation_mode\" must be 0..%i (got %i).", (int)tfxColorInterpolation_max - 1, template_override.int_value);
+			return false;
+		}
+		break;
+	case tfxTemplateProp_ribbon_shader_type:
+		if (template_override.count > tfxRibbonShader_half_pipe) {
+			tfxTIP("Property \"ribbon_shader_type\" must be 0..%u (got %u).", (tfxU32)tfxRibbonShader_half_pipe, template_override.count);
+			return false;
+		}
+		break;
+	case tfxTemplateProp_ribbon_noise_algorithm:
+		if (template_override.count > tfxValueNoise) {
+			tfxTIP("Property \"ribbon_noise_algorithm\" must be 0..%u (got %u).", (tfxU32)tfxValueNoise, template_override.count);
+			return false;
+		}
+		break;
+	case tfxTemplateProp_ribbon_normal:
+		if (template_override.count >= tfxRibbonNormal_max) {
+			tfxTIP("Property \"ribbon_normal\" must be 0..%u (got %u).", (tfxU32)tfxRibbonNormal_max - 1, template_override.count);
+			return false;
+		}
+		break;
+	case tfxTemplateProp_path_extrusion_type:
+		if (template_override.int_value < 0 || template_override.int_value > tfxExtrusionLinear) {
+			tfxTIP("Property \"path_extrusion_type\" must be 0..%i (got %i).", (int)tfxExtrusionLinear, template_override.int_value);
+			return false;
+		}
+		break;
+	case tfxTemplateProp_user_spawn_locations:
+		if (!template_override.enabled && tfx__has_gpu_child_emitter(descriptor)) {
+			tfxTIP("Property \"user_spawn_locations\" cannot be disabled on \"%s\" while it has a Run on GPU emitter.", descriptor->name.c_str());
+			return false;
+		}
+		break;
+	case tfxTemplateProp_ribbon_path_morph:
+		if (template_override.enabled && descriptor->state_properties.morph_path_attributes == tfxINVALID) {
+			tfxTIP("Property \"ribbon_path_morph\" requires a morph path on \"%s\".", descriptor->name.c_str());
+			return false;
+		}
+		break;
+	case tfxTemplateProp_relative_position:
+		if (template_override.enabled && tfx__get_shared_emitter_properties(descriptor)->emission_type == tfxOtherEmitter) {
+			tfxTIP("Property \"relative_position\" cannot be enabled on Other Emitter \"%s\".", descriptor->name.c_str());
+			return false;
+		}
+		break;
+	case tfxTemplateProp_single_shot_limit:
+		if (descriptor->type == tfxEmitterType && (descriptor->state_properties.property_flags & tfxEmitterPropertyFlags_run_on_gpu) && (descriptor->state_properties.shared_flags & tfxSharedEmitterPropertyFlags_single) && template_override.count != 1) {
+			tfxTIP("Property \"single_shot_limit\" is fixed to 1 on Run on GPU single emitter \"%s\".", descriptor->name.c_str());
+			return false;
+		}
+		break;
+	case tfxTemplateProp_spawn_distance_max_rate:
+		if ((descriptor->state_properties.property_flags & tfxEmitterPropertyFlags_run_on_gpu) && template_override.amount <= 0.f) {
+			tfxTIP("Property \"spawn_distance_max_rate\" must be positive on Run on GPU emitter \"%s\".", descriptor->name.c_str());
+			return false;
+		}
+		break;
+	default:
+		if (descriptor->type == tfxEmitterType && (descriptor->state_properties.property_flags & tfxEmitterPropertyFlags_run_on_gpu) && tfx__is_gpu_unsupported_flag(info->id) && template_override.enabled) {
+			tfxTIP("Property \"%s\" cannot be enabled on Run on GPU emitter \"%s\".", property, descriptor->name.c_str());
+			return false;
+		}
+		break;
+	}
+
+	tfx__set_template_override(t, &template_override);
+	return true;
+}
+
+bool tfx_SetTemplatePropertyBool(tfx_effect_template t, const char *path, const char *property, bool value) {
+	tfx_property_value_t property_value = {};
+	property_value.type = tfxBool;
+	property_value.bool_value = value;
+	return tfx_SetTemplateProperty(t, path, property, property_value);
+}
+
+bool tfx_SetTemplatePropertyFloat(tfx_effect_template t, const char *path, const char *property, float value) {
+	tfx_property_value_t property_value = {};
+	property_value.type = tfxFloat;
+	property_value.float_value = value;
+	return tfx_SetTemplateProperty(t, path, property, property_value);
+}
+
+bool tfx_SetTemplatePropertyU32(tfx_effect_template t, const char *path, const char *property, tfxU32 value) {
+	tfx_property_value_t property_value = {};
+	property_value.type = tfxUInt;
+	property_value.uint_value = value;
+	return tfx_SetTemplateProperty(t, path, property, property_value);
+}
+
+bool tfx_SetTemplatePropertyInt(tfx_effect_template t, const char *path, const char *property, int value) {
+	tfx_property_value_t property_value = {};
+	property_value.type = tfxSInt;
+	property_value.int_value = value;
+	return tfx_SetTemplateProperty(t, path, property, property_value);
 }
 
 void tfx_ClearBaseLifetimeGraph(tfx_effect_descriptor emitter, float v) {
@@ -11249,7 +12424,8 @@ void tfx_SetEffectTemplateWarmupTime(tfx_effect_template effect_template, float 
 	TFX_ASSERT_HANDLE(effect_template);
 	TFX_ASSERT(millisecs > 0.f);
 	tfx_template_override_t template_override = {};
-	template_override.type = tfx_template_override_warmup_time;
+	template_override.type = tfx_template_override_property;
+	template_override.property_id = tfxTemplateProp_warmup_time;
 	template_override.path_hash = effect_template->paths.MakeKey(effect_template->effect->name.c_str());
 	template_override.amount = millisecs;
 	tfx__set_template_override(effect_template, &template_override);
@@ -11962,9 +13138,7 @@ void tfx__restart_stage_effect(tfx_stage pm, tfxU32 effect_slot) {
 void tfx__update_library_control_profiles(tfx_library library) {
 	TFX_ASSERT_HANDLE(library);		//Not a valid library handle
 	tmpStack(tfx_effect_descriptor, stack);
-	for (tfx_effect_descriptor effect : library->effects) {
-		stack.push_back(effect);
-	}
+	tfx__push_library_roots(library, &stack);
 	while (stack.size()) {
 		tfx_effect_descriptor current = stack.pop_back();
 		if (current->type == tfxEmitterType) {

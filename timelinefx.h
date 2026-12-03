@@ -500,7 +500,7 @@ typedef enum {
 	tfxGraphProperty,
 } tfx_data_type;
 
-//A property read with tfx_GetDescriptorProperty. type is one of tfxUInt, tfxSInt, tfxFloat, tfxBool, tfxUInt64 or tfxString
+//A property read with tfx_GetDescriptorProperty or set with tfx_SetTemplateProperty. type is one of tfxUInt, tfxSInt, tfxFloat, tfxBool, tfxUInt64 or tfxString
 typedef struct tfx_property_value_s {
 	tfx_data_type type;
 	union {
@@ -520,6 +520,104 @@ typedef enum {
 	tfxColorInterpolation_linear_rgb,
 	tfxColorInterpolation_max
 } tfx_color_interpolation_mode;
+
+typedef enum {
+	tfxExtrusionArc,
+	tfxExtrusionLinear
+} tfx_path_extrusion_type;
+
+//These must not change, values are used in the save file. Append only.
+typedef enum {
+	tfxNoNoise,
+	tfxWhiteNoise,
+	tfxSimplexNoise,
+	tfxCurlNoise,
+	tfxValueNoise,
+} tfx_noise_type;
+
+//Determines how for area, line and ellipse emitters the direction that particles should travel when they spawn
+//These must not change, values are used in the save file.
+typedef enum {
+	tfxInwards,
+	tfxOutwards,
+	tfxBothways,
+	tfxSpecified,
+	tfxSurface,
+	tfxPathGradient,
+	tfxMaxEmissionDirection
+} tfx_emission_direction;
+
+//For line effects where traverse line is switched on
+//These must not change, values are used in the save file.
+typedef enum {
+	tfxLoop,
+	tfxKill,
+	tfxLetFree
+} tfx_line_traversal_end_behaviour;
+
+typedef enum {
+	tfxBillboarding_align_to_camera                             = 0,            //Align to Camera only
+	tfxBillboarding_free_align                                  = 1,            //Free align
+	tfxBillboarding_align_to_camera_and_vector                  = 2,            //Align to camera and vector
+	tfxBillboarding_align_to_vector                             = 3,            //Align to vector
+	tfxBillboarding_max                                         = 4
+} tfx_billboarding_option;
+
+//These values must stay the same
+typedef enum {
+	tfxVectorAlignType_motion,
+	tfxVectorAlignType_emission,
+	tfxVectorAlignType_emitter,
+	tfxVectorAlignType_velocity,
+	tfxVectorAlignType_max,
+} tfx_vector_align_type;
+
+//How an angle is picked within its range. Values are serialized so must stay the same.
+typedef enum {
+	tfxAngleStepDistribution_random,
+	tfxAngleStepDistribution_sequential,
+	tfxAngleStepDistribution_ping_pong,
+	tfxAngleStepDistribution_shuffled,
+	tfxAngleStepDistribution_max,
+} tfx_angle_step_distribution;
+
+typedef enum {
+	tfxEmissionStepLayout_fan,
+	tfxEmissionStepLayout_ring,
+	tfxEmissionStepLayout_cap,
+	tfxEmissionStepLayout_max,
+} tfx_emission_step_layout;
+
+//Particle property that defines how a particle will rotate
+typedef enum {
+	tfxAngleSettingFlags_none                                   = 0,            //No flag
+	tfxAngleSettingFlags_align_roll                             = 1 << 0,       //Align the particle with it's direction of travel in
+	tfxAngleSettingFlags_random_roll                            = 1 << 1,       //Chose a random angle at spawn time/state_flags
+	tfxAngleSettingFlags_specify_roll                           = 1 << 2,       //Specify the angle at spawn time
+	tfxAngleSettingFlags_align_with_emission                    = 1 << 3,       //Align the particle with the emission direction only
+	tfxAngleSettingFlags_random_pitch                           = 1 << 4,       //3d mode allows for rotating pitch and yaw when not using billboarding (when particle always faces the camera)
+	tfxAngleSettingFlags_random_yaw                             = 1 << 5,
+	tfxAngleSettingFlags_specify_pitch                          = 1 << 6,
+	tfxAngleSettingFlags_specify_yaw                            = 1 << 7
+} tfx_angle_setting_flag_bits;
+
+typedef tfxU32 tfxAngleSettingFlags;            //tfx_angle_setting_flag_bits
+
+typedef enum {
+	tfxRibbonShader_always_face_camera,
+	tfxRibbonShader_fixed_angle,
+	tfxRibbonShader_minimal_twist,
+	tfxRibbonShader_half_pipe,				//Faces the camera with a semicircle cross section that bulges towards it, depth from the lighting roundness
+} tfx_ribbon_compute_shader_type;
+
+typedef tfxU32 tfxRibbonBucketComputeShaderType;//tfx_ribbon_compute_shader_type
+
+//Where a lit ribbon's normal points. Radial is 0 so that baked ribbons from before lighting read as the default
+typedef enum {
+	tfxRibbonNormal_radial,					//Out from the ribbon's origin, for ribbons that wrap around it
+	tfxRibbonNormal_surface,				//The ribbon's face, turned towards the camera
+	tfxRibbonNormal_max
+} tfx_ribbon_normal_mode;
 
 typedef enum {
 	tfxGraphEasingType_constant                                 = 0,
@@ -4664,6 +4762,71 @@ just those. Scaling the base alone leaves the variation where it was.
 * @param scale_amount             The amount to scale the graph by.
 */
 tfxAPI void tfx_ScaleTemplateEmitterGraph(tfx_effect_template t, const char *emitter_path, tfx_emitter_graph_index graph_index, float scale_amount);
+
+/*
+Set a property of an effect, emitter or ribbon in the template by the same name tfx_GetDescriptorProperty reads, for example
+"spawn_on_grid", "fill_area", "grid_rows", "relative_position" or "warmup_time". Pass nullptr or "" for path to target the
+root effect, or "Effect/Emitter" (or the emitter's tfx_GetDescriptorPath) for a child emitter or ribbon.
+Changes are recorded on the template and replayed when tfx_RefreshLibrary rebuilds it. Configure templates before calling
+tfx_AddEffectTemplateToStage: flags and unshared GPU property entries are copied at add time so they only apply to effects
+added after the call, while shared property structs and paths are mutated in place and read by any already-running instances
+on the next tick. Never call while a stage running effects from this template is updating; call before tfx_UpdateStage or
+after tfx_CompleteStageWork.
+Setting a GPU particle property ("billboard_option", "alpha_threshold", "lighting_roundness", "lighting_wrap",
+"image_handle_x", "image_handle_y") unshares the emitter's GPU property entry and bumps tfx_GetParticlePropertiesVersion;
+setting "color_interpolation_mode" also unshares and replots its color ramp and bumps tfx_GetColorRampsVersion.
+Integer properties (tfxSInt and tfxUInt) accept either tfxSInt or tfxUInt values when in range.
+Read-only, editor-only and structural properties ("name", "version", "hidden", "image_hash", "image_end_frame", "spawn_map_*",
+"paired_emitter_hash", "path_node_count", "run_on_gpu", "emission_type", "static_ribbon", "preview_*" and "sprite_data_*") are
+rejected. Use tfx_GetDescriptorProperty on tfx_GetEffectFromTemplate / tfx_GetEmitterFromTemplate to read the current value,
+and tfx_PrintDescriptorProperties to list property names.
+* @param t                        Handle to a valid effect template
+* @param path                     Path to the effect, emitter or ribbon in the template, or nullptr / "" for the root effect
+* @param property                 Name of the property to set
+* @param value                    Value and its type (tfxBool, tfxFloat, tfxUInt or tfxSInt)
+* @returns bool                   True if the property was set; false on unknown, read-only, inapplicable or invalid input (prints a tip)
+*/
+tfxAPI bool tfx_SetTemplateProperty(tfx_effect_template t, const char *path, const char *property, tfx_property_value_t value);
+
+/*
+Set a boolean property on an effect template. Convenience wrapper around tfx_SetTemplateProperty.
+* @param t                        Handle to a valid effect template
+* @param path                     Path to the effect, emitter or ribbon in the template, or nullptr / "" for the root effect
+* @param property                 Name of the property to set
+* @param value                    New boolean value
+* @returns bool                   True if the property was set; false otherwise (prints a tip)
+*/
+tfxAPI bool tfx_SetTemplatePropertyBool(tfx_effect_template t, const char *path, const char *property, bool value);
+
+/*
+Set a float property on an effect template. Convenience wrapper around tfx_SetTemplateProperty.
+* @param t                        Handle to a valid effect template
+* @param path                     Path to the effect, emitter or ribbon in the template, or nullptr / "" for the root effect
+* @param property                 Name of the property to set
+* @param value                    New float value (must be finite)
+* @returns bool                   True if the property was set; false otherwise (prints a tip)
+*/
+tfxAPI bool tfx_SetTemplatePropertyFloat(tfx_effect_template t, const char *path, const char *property, float value);
+
+/*
+Set an unsigned integer property on an effect template (also accepts tfxSInt properties when in range). Convenience wrapper around tfx_SetTemplateProperty.
+* @param t                        Handle to a valid effect template
+* @param path                     Path to the effect, emitter or ribbon in the template, or nullptr / "" for the root effect
+* @param property                 Name of the property to set
+* @param value                    New unsigned integer value
+* @returns bool                   True if the property was set; false otherwise (prints a tip)
+*/
+tfxAPI bool tfx_SetTemplatePropertyU32(tfx_effect_template t, const char *path, const char *property, tfxU32 value);
+
+/*
+Set a signed integer property on an effect template (also accepts tfxUInt properties when non-negative). Convenience wrapper around tfx_SetTemplateProperty.
+* @param t                        Handle to a valid effect template
+* @param path                     Path to the effect, emitter or ribbon in the template, or nullptr / "" for the root effect
+* @param property                 Name of the property to set
+* @param value                    New signed integer value
+* @returns bool                   True if the property was set; false otherwise (prints a tip)
+*/
+tfxAPI bool tfx_SetTemplatePropertyInt(tfx_effect_template t, const char *path, const char *property, int value);
 
 //--------------------------------
 //Editing_graphs

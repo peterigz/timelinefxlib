@@ -2895,20 +2895,6 @@ typedef enum {
 	tfxGPUSpawnPath_spawn_source,
 } tfx_gpu_spawn_path;
 
-typedef enum {
-	tfxExtrusionArc,
-	tfxExtrusionLinear
-} tfx_path_extrusion_type;
-
-//These must not change, values are used in the save file. Append only.
-typedef enum {
-	tfxNoNoise,
-	tfxWhiteNoise,
-	tfxSimplexNoise,
-	tfxCurlNoise,
-	tfxValueNoise,
-} tfx_noise_type;
-
 //These must not change, values are used in the save file. Append only.
 typedef enum {
 	tfxForceWind,
@@ -2927,26 +2913,6 @@ typedef enum {
 	tfxForceSpaceEffect,
 	tfxForceSpaceEmitter,
 } tfx_force_space;
-
-//Determines how for area, line and ellipse emitters the direction that particles should travel when they spawn
-//These must not change, values are used in the save file.
-typedef enum {
-	tfxInwards,
-	tfxOutwards,
-	tfxBothways,
-	tfxSpecified,
-	tfxSurface,
-	tfxPathGradient,
-	tfxMaxEmissionDirection
-} tfx_emission_direction;
-
-//For line effects where traverse line is switched on
-//These must not change, values are used in the save file.
-typedef enum {
-	tfxLoop,
-	tfxKill,
-	tfxLetFree
-} tfx_line_traversal_end_behaviour;
 
 //tfx_graph_t data can be looked up in one of 2 ways, either by just using linear/bezier interpolation (slower), or look up the value in a pre-compiled look up table.
 typedef enum {
@@ -3036,10 +3002,8 @@ typedef tfxU32 tfxEmitterStateFlags;            //tfx_emitter_state_flag_bits
 typedef tfxU32 tfxRibbonEmitterStateFlags;      //tfx_ribbon_emitter_state_flag_bits
 typedef tfxU32 tfxRibbonFlags;		            //tfx_ribbon_flag_bits
 typedef tfxU32 tfxRibbonBucketFlags;            //tfx_ribbon_bucket_flag_bits
-typedef tfxU32 tfxRibbonBucketComputeShaderType;//tfx_ribbon_compute_shader_type
 typedef tfxU32 tfxEffectStateFlags;             //tfx_effect_state_flag_bits
 typedef tfxU32 tfxAttributeNodeFlags;           //tfx_attribute_node_flag_bits
-typedef tfxU32 tfxAngleSettingFlags;            //tfx_angle_setting_flag_bits
 typedef tfxU32 tfxStageFlags;					//tfx_stage_flag_bits
 typedef tfxU32 tfxEffectCloningFlags;           //tfx_effect_cloning_flag_bits
 typedef tfxU32 tfxAnimationFlags;               //tfx_animation_flag_bits
@@ -3072,14 +3036,6 @@ typedef enum {
 	tfxEffectCloningFlags_share_gpu_data                        = 1 << 4,		//Templates: use the source's ramp rows, GPU property entries and graph lookups until an override changes them
 	tfxEffectCloningFlags_camera_and_graphs		                = tfxEffectCloningFlags_clone_graphs | tfxEffectCloningFlags_clone_camera_settings 
 } tfx_effect_cloning_flag_bits;
-
-typedef enum {
-	tfxBillboarding_align_to_camera                             = 0,            //Align to Camera only
-	tfxBillboarding_free_align                                  = 1,            //Free align
-	tfxBillboarding_align_to_camera_and_vector                  = 2,            //Align to camera and vector
-	tfxBillboarding_align_to_vector                             = 3,            //Align to vector
-	tfxBillboarding_max                                         = 4
-} tfx_billboarding_option;
 
 //Seconds of travel a stretch of 1 streaks a particle over, whatever the update rate
 #define tfxSTRETCH_REFERENCE_TIME (1.f / 60.f)
@@ -3171,15 +3127,6 @@ typedef enum {
 	tfxStageFlags_unfetched_tip_shown               	= 1 << 30,
 } tfx_stage_flag_bits;
 
-//These values must stay the same
-typedef enum {
-	tfxVectorAlignType_motion,
-	tfxVectorAlignType_emission,
-	tfxVectorAlignType_emitter,
-	tfxVectorAlignType_velocity,
-	tfxVectorAlignType_max,
-} tfx_vector_align_type;
-
 typedef enum {
 	tfxPathFlags_none,
 	tfxPathFlags_mode_origin                                    = 1 << 1,
@@ -3188,41 +3135,12 @@ typedef enum {
 	tfxPathFlags_rotation_range_yaw_only                        = 1 << 5
 } tfx_emitter_path_flag_bits;
 
-//How an angle is picked within its range. Values are serialized so must stay the same.
-typedef enum {
-	tfxAngleStepDistribution_random,
-	tfxAngleStepDistribution_sequential,
-	tfxAngleStepDistribution_ping_pong,
-	tfxAngleStepDistribution_shuffled,
-	tfxAngleStepDistribution_max,
-} tfx_angle_step_distribution;
-
 typedef enum {
 	tfxAngleStepFlags_none                                      = 0,
 	tfxAngleStepFlags_restart_each_spawn                        = 1 << 0,      //Start from the first division on every spawn batch
 	tfxAngleStepFlags_ring                                      = 1 << 1,      //Emission only: step around the edge of the emission cone instead of across it
 	tfxAngleStepFlags_cap                                       = 1 << 2       //Emission only: spread the divisions evenly over the whole emission cone on a fibonacci spiral
 } tfx_angle_step_flag_bits;
-
-typedef enum {
-	tfxEmissionStepLayout_fan,
-	tfxEmissionStepLayout_ring,
-	tfxEmissionStepLayout_cap,
-	tfxEmissionStepLayout_max,
-} tfx_emission_step_layout;
-
-                                                                                //Particle property that defines how a particle will rotate
-typedef enum {
-	tfxAngleSettingFlags_none                                   = 0,            //No flag
-	tfxAngleSettingFlags_align_roll                             = 1 << 0,       //Align the particle with it's direction of travel in
-	tfxAngleSettingFlags_random_roll                            = 1 << 1,       //Chose a random angle at spawn time/state_flags
-	tfxAngleSettingFlags_specify_roll                           = 1 << 2,       //Specify the angle at spawn time
-	tfxAngleSettingFlags_align_with_emission                    = 1 << 3,       //Align the particle with the emission direction only
-	tfxAngleSettingFlags_random_pitch                           = 1 << 4,       //3d mode allows for rotating pitch and yaw when not using billboarding (when particle always faces the camera)
-	tfxAngleSettingFlags_random_yaw                             = 1 << 5,
-	tfxAngleSettingFlags_specify_pitch                          = 1 << 6,
-	tfxAngleSettingFlags_specify_yaw                            = 1 << 7
-} tfx_angle_setting_flag_bits;
 
 typedef enum {
 	tfxEffectPropertyFlags_none                                 = 0,
@@ -3367,23 +3285,9 @@ typedef enum {
 	tfxRibbonBucketFlags_removed_emitters                       = 1 << 2,       //The bucket update removed ribbon emitters whose slots the update thread frees after the pass
 } tfx_ribbon_bucket_flag_bits;
 
-typedef enum {
-	tfxRibbonShader_always_face_camera,
-	tfxRibbonShader_fixed_angle,
-	tfxRibbonShader_minimal_twist,
-	tfxRibbonShader_half_pipe,				//Faces the camera with a semicircle cross section that bulges towards it, depth from the lighting roundness
-} tfx_ribbon_compute_shader_type;
-
 //Tessellation is packed into 3 bits of each ribbon vertex
 #define tfxRIBBON_MAX_TESSELLATION 7
 #define tfxRIBBON_DEFAULT_TESSELLATION 3
-
-//Where a lit ribbon's normal points. Radial is 0 so that baked ribbons from before lighting read as the default
-typedef enum {
-	tfxRibbonNormal_radial,					//Out from the ribbon's origin, for ribbons that wrap around it
-	tfxRibbonNormal_surface,				//The ribbon's face, turned towards the camera
-	tfxRibbonNormal_max
-} tfx_ribbon_normal_mode;
 
 //An emitter's lighting word, [wrap unorm8 << 16 | roundness unorm8 << 8 | tfx_ribbon_normal_mode], which the lit entry points read on a lit layer
 #define tfxLIGHTING_NORMAL_SHIFT 0
@@ -7908,9 +7812,7 @@ typedef enum {
 	tfx_template_override_user_data,
 	tfx_template_override_user_data_all,
 	tfx_template_override_update_callback,
-	tfx_template_override_warmup_time,
 	tfx_template_override_emitter_enabled,
-	tfx_template_override_single_spawn_amount,
 	tfx_template_override_global_graph_scale,
 	tfx_template_override_emitter_graph_scale,
 	tfx_template_override_gpu_capacity,
@@ -7918,6 +7820,7 @@ typedef enum {
 	tfx_template_override_gpu_location_count,
 	tfx_template_override_gpu_sizing_rate,
 	tfx_template_override_force_origin,
+	tfx_template_override_property,
 } tfx_template_override_type;
 
 //A template setter call, kept so it can be replayed when a refresh rebuilds the template's clone
@@ -7926,6 +7829,7 @@ typedef struct tfx_template_override_s {
 	union {
 		tfxU32 graph_index;
 		tfxU32 force_index;
+		tfxU32 property_id;
 	};
 	tfxKey path_hash;		//Key into the template's paths map
 	union {
@@ -7933,6 +7837,7 @@ typedef struct tfx_template_override_s {
 		void(*update_callback)(tfx_stage pm, tfxEffectID effect_index);
 		float amount;
 		tfxU32 count;
+		int int_value;
 		bool enabled;
 		float origin[3];	//Plain floats; tfx_vec3_t has a user-defined constructor
 	};
