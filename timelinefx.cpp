@@ -16,23 +16,7 @@
 #include <dirent.h>
 #endif
 
-//static asserts for tfx_str_t to pin the c++ layouts to the the exact layout the c mirrors are forced to have 
-#define tfx__pin_str_mirror(size)	\
-static_assert(sizeof(tfx_str##size##_t) == size + sizeof(tfxU32), "tfx_str" #size "_t layout no longer matches the C mirror struct in timelinefx.h");	\
-static_assert(offsetof(tfx_str##size##_t, data) == 0, "tfx_str" #size "_t layout no longer matches the C mirror struct in timelinefx.h");	\
-static_assert(offsetof(tfx_str##size##_t, current_size) == size, "tfx_str" #size "_t layout no longer matches the C mirror struct in timelinefx.h")
-
-tfx__pin_str_mirror(32);
-tfx__pin_str_mirror(64);
-tfx__pin_str_mirror(128);
-tfx__pin_str_mirror(256);
-tfx__pin_str_mirror(512);
-#undef tfx__pin_str_mirror
-
 static_assert(sizeof(tfx_ribbon_t) == tfxRIBBON_SIZE, "tfx_ribbon_t changed size, update tfxRIBBON_SIZE in timelinefx.h");
-static_assert(sizeof(tfx_vec2_t) == 8, "tfx_vec2_t layout no longer matches the C mirror struct in timelinefx.h");
-static_assert(offsetof(tfx_vec2_t, x) == 0, "tfx_vec2_t layout no longer matches the C mirror struct in timelinefx.h");
-static_assert(offsetof(tfx_vec2_t, y) == 4, "tfx_vec2_t layout no longer matches the C mirror struct in timelinefx.h");
 static_assert(sizeof(tfx_gpu_particle_push_t) % 16 == 0, "Uniform blocks must be a multiple of 16 bytes");
 static_assert(sizeof(tfx_ribbon_bucket_globals_t) % 16 == 0, "Uniform blocks must be a multiple of 16 bytes");
 static_assert(sizeof(tfx_sprite_data_push_t) % 16 == 0, "Uniform blocks must be a multiple of 16 bytes");
@@ -204,92 +188,85 @@ void tfx__free_handle(tfx_allocator *allocator, void *handle) {
     }
 }
 
-//freed_counts is indexed by struct type >> 16
-void tfx__scan_memory_and_free_resources(tfxU32 *freed_counts) {
+template <typename Visitor>
+tfxINTERNAL inline void tfx__for_each_tracked_allocation(Visitor &visitor) {
 	tfx_pool **memory_pools = tfxStore->memory_pools;
 	tfxU32 memory_pool_count = tfxStore->memory_pool_count;
 	tfx_allocator *allocator = tfxMemoryAllocator;
-    tfx_pool_stats_t stats = tfx_CreateMemorySnapshot(tfx_GetPool(allocator));
-    if (stats.used_blocks == 0) {
-        return;
-    }
-    tfx_vector_t<void*> memory_to_free;
-    memory_to_free.reserve((tfxU32)stats.used_blocks);
-	tfx_header *current_block = 0;
-	for (tfxU32 i = 0; i != memory_pool_count; i++) {
-		if (i == 0) {
-			current_block = tfx__first_block_in_pool(tfx_GetPool(allocator));
-		} else {
-			current_block = tfx__first_block_in_pool((tfx_pool*)memory_pools[i]);
-		}
+	for (tfxU32 pool_index = 0; pool_index != memory_pool_count; ++pool_index) {
+		tfx_pool *pool = pool_index == 0 ? tfx_GetPool(allocator) : (tfx_pool *)memory_pools[pool_index];
+		tfx_header *current_block = tfx__first_block_in_pool(pool);
 		while (!tfx__is_last_block_in_pool(current_block)) {
 			if (!tfx__is_free_block(current_block)) {
 				void *allocation = (void *)((char *)current_block + tfx__BLOCK_POINTER_OFFSET);
 				if (TFX_VALID_IDENTIFIER(allocation)) {
-					tfx_struct_type struct_type = (tfx_struct_type)TFX_STRUCT_TYPE(allocation);
-					switch (struct_type) {
-						case tfx_struct_type_effect_library:	
-						case tfx_struct_type_stage:
-						case tfx_struct_type_stream:
-						case tfx_struct_type_animation_manager:
-						case tfx_struct_type_gpu_shapes:
-						case tfx_struct_type_package:
-						case tfx_struct_type_effect_template:
-							memory_to_free.push_back(allocation);
-							freed_counts[struct_type >> 16]++;
-							break;
-						default:
-							break;
-					}
+					visitor((tfx_struct_type)TFX_STRUCT_TYPE(allocation), allocation);
 				}
 			}
 			current_block = tfx__next_physical_block(current_block);
 		}
 	}
-    for(void *allocation : memory_to_free) {
-        tfx__free_handle(allocator, allocation);
-    }
-    memory_to_free.free();
+}
+
+struct tfx_collect_resources_visitor_t {
+	tfx_vector_t<void *> *memory_to_free;
+	tfxU32 *freed_counts;
+	void operator()(tfx_struct_type struct_type, void *allocation) {
+		switch (struct_type) {
+			case tfx_struct_type_effect_library:
+			case tfx_struct_type_stage:
+			case tfx_struct_type_stream:
+			case tfx_struct_type_animation_manager:
+			case tfx_struct_type_gpu_shapes:
+			case tfx_struct_type_package:
+			case tfx_struct_type_effect_template:
+				memory_to_free->push_back(allocation);
+				freed_counts[struct_type >> 16]++;
+				break;
+			default:
+				break;
+		}
+	}
+};
+
+struct tfx_reset_callbacks_visitor_t {
+	void operator()(tfx_struct_type struct_type, void *allocation) {
+		if (struct_type != tfx_struct_type_effect_template) {
+			return;
+		}
+		tfx_effect_template effect_template = (tfx_effect_template)allocation;
+		if (effect_template->effect) {
+			effect_template->effect->update_callback = nullptr;
+		}
+		//Otherwise a refresh that rebuilds the template replays a callback from the old module
+		for (tfx_template_override_t &template_override : effect_template->overrides.data) {
+			if (template_override.type == tfx_template_override_update_callback) {
+				template_override.update_callback = nullptr;
+			}
+		}
+	}
+};
+
+//freed_counts is indexed by struct type >> 16
+void tfx__scan_memory_and_free_resources(tfxU32 *freed_counts) {
+	tfx_allocator *allocator = tfxMemoryAllocator;
+	tfx_pool_stats_t stats = tfx_CreateMemorySnapshot(tfx_GetPool(allocator));
+	if (stats.used_blocks == 0) {
+		return;
+	}
+	tfx_vector_t<void *> memory_to_free;
+	memory_to_free.reserve((tfxU32)stats.used_blocks);
+	tfx_collect_resources_visitor_t visitor = { &memory_to_free, freed_counts };
+	tfx__for_each_tracked_allocation(visitor);
+	for (void *allocation : memory_to_free) {
+		tfx__free_handle(allocator, allocation);
+	}
+	memory_to_free.free();
 }
 
 tfxINTERNAL void tfx__reset_object_callbacks() {
-	tfx_pool **memory_pools = tfxStore->memory_pools;
-	tfxU32 memory_pool_count = tfxStore->memory_pool_count;
-	tfx_allocator *allocator = tfxMemoryAllocator;
-	tfx_header *current_block = 0;
-	for (tfxU32 i = 0; i != memory_pool_count; i++) {
-		if (i == 0) {
-			current_block = tfx__first_block_in_pool(tfx_GetPool(allocator));
-		} else {
-			current_block = tfx__first_block_in_pool((tfx_pool*)memory_pools[i]);
-		}
-		while (!tfx__is_last_block_in_pool(current_block)) {
-			if (!tfx__is_free_block(current_block)) {
-				void *allocation = (void *)((char *)current_block + tfx__BLOCK_POINTER_OFFSET);
-				if (TFX_VALID_IDENTIFIER(allocation)) {
-					tfx_struct_type struct_type = (tfx_struct_type)TFX_STRUCT_TYPE(allocation);
-					switch (struct_type) {
-						case tfx_struct_type_effect_template: {
-							tfx_effect_template effect_template = (tfx_effect_template)allocation;
-							if (effect_template->effect) {
-								effect_template->effect->update_callback = nullptr;
-							}
-							//Otherwise a refresh that rebuilds the template replays a callback from the old module
-							for (tfx_template_override_t &template_override : effect_template->overrides.data) {
-								if (template_override.type == tfx_template_override_update_callback) {
-									template_override.update_callback = nullptr;
-								}
-							}
-							break;
-						}
-						default:
-							break;
-					}
-				}
-			}
-			current_block = tfx__next_physical_block(current_block);
-		}
-	}
+	tfx_reset_callbacks_visitor_t visitor = {};
+	tfx__for_each_tracked_allocation(visitor);
 }
 
 tfx_allocator *tfxGetAllocator() {
@@ -875,18 +852,7 @@ float tfx__vec3_length_fast(tfx_vec3_t const *v) {
 
 
 void tfx__wide_transform_quaternion_vec3(const tfx_quaternion_t *q, tfxWideFloat *x, tfxWideFloat *y, tfxWideFloat *z) {
-	tfxWideFloat q_x = tfxWideSetSingle(q->x);
-	tfxWideFloat q_y = tfxWideSetSingle(q->y);
-	tfxWideFloat q_z = tfxWideSetSingle(q->z);
-	tfxWideFloat q_w = tfxWideSetSingle(q->w);
-
-	tfxWideFloat c_x = tfxWideAdd(tfxWideSub(tfxWideMul(*y, q_z), tfxWideMul(*z, q_y)), tfxWideMul(*x, q_w));
-	tfxWideFloat c_y = tfxWideAdd(tfxWideSub(tfxWideMul(*z, q_x), tfxWideMul(*x, q_z)), tfxWideMul(*y, q_w));
-	tfxWideFloat c_z = tfxWideAdd(tfxWideSub(tfxWideMul(*x, q_y), tfxWideMul(*y, q_x)), tfxWideMul(*z, q_w));
-
-	*x = tfxWideAdd(tfxWideMul(tfxWideSub(tfxWideMul(c_y, q_z), tfxWideMul(c_z, q_y)), tfxWIDETWO.m), *x);
-	*y = tfxWideAdd(tfxWideMul(tfxWideSub(tfxWideMul(c_z, q_x), tfxWideMul(c_x, q_z)), tfxWIDETWO.m), *y);
-	*z = tfxWideAdd(tfxWideMul(tfxWideSub(tfxWideMul(c_x, q_y), tfxWideMul(c_y, q_x)), tfxWIDETWO.m), *z);
+	tfx__wide_rotate_vec3(tfxWideSetSingle(q->x), tfxWideSetSingle(q->y), tfxWideSetSingle(q->z), tfxWideSetSingle(q->w), x, y, z);
 }
 
 
@@ -1297,28 +1263,7 @@ void tfx_stream_s::AddLine(const char *format, ...) {
 void tfx_stream_s::Appendf(const char *format, ...) {
 	va_list args;
 	va_start(args, format);
-
-	va_list args_copy;
-	va_copy(args_copy, args);
-
-	int len = tfx_FormatString(NULL, 0, format, args);         // FIXME-OPT: could do a first pass write attempt, likely successful on first pass.
-	if (len <= 0)
-	{
-		va_end(args_copy);
-		return;
-	}
-
-	const tfxU64 write_off = (size != 0) ? size : 1;
-	const tfxU64 needed_sz = write_off + len;
-	if (write_off + (tfxU32)len >= capacity) {
-		tfxU64 new_capacity = capacity + write_off + (tfxU32)len;
-		Reserve(needed_sz > new_capacity ? needed_sz : new_capacity);
-	}
-
-	Resize(needed_sz);
-	tfx_FormatString(&data[write_off - 1], (size_t)len + 1, format, args_copy);
-	va_end(args_copy);
-
+	Appendv(format, args);
 	va_end(args);
 }
 
@@ -1326,23 +1271,22 @@ void tfx_stream_s::Appendv(const char *format, va_list args) {
 	va_list args_copy;
 	va_copy(args_copy, args);
 
-	int len = tfx_FormatString(NULL, 0, format, args);         // FIXME-OPT: could do a first pass write attempt, likely successful on first pass.
-	if (len <= 0)
-	{
+	int len = tfx_FormatString(NULL, 0, format, args);
+	if (len <= 0) {
 		va_end(args_copy);
 		return;
 	}
 
-	const int write_off = ((int)size != 0) ? (int)size : 1;
-	const int needed_sz = write_off + len;
-	if(write_off + (tfxU32)len >= capacity) {
-		tfxU64 new_capacity = capacity + write_off + (tfxU32)len;
-		Reserve((tfxU64)needed_sz > new_capacity ? (tfxU64)needed_sz : new_capacity);
+	const tfxU64 write_offset = (size != 0) ? size : 1;
+	const tfxU64 needed_size = write_offset + (tfxU64)len;
+	if (needed_size >= capacity) {
+		tfxU64 new_capacity = capacity + needed_size;
+		Reserve(needed_size > new_capacity ? needed_size : new_capacity);
 	}
-	tfx_FormatString(&data[write_off - 1], (size_t)len + 1, format, args_copy);
 
+	Resize(needed_size);
+	tfx_FormatString(&data[write_offset - 1], (size_t)len + 1, format, args_copy);
 	va_end(args_copy);
-	size += len;
 }
 
 void tfx_stream_s::SetText(const char *text) {
@@ -1519,34 +1463,36 @@ void tfx__read_entire_file(const char *file_name, tfx_stream buffer, bool termin
 	return;
 }
 
-tfxErrorFlags tfx__load_package_file(const char *file_name, tfx_package package) {
-	TFX_ASSERT_HANDLE(package);		//package has not been initialised. Use tfx__create_package to properly create a new package handle.
-
-	tfx__read_entire_file(file_name, package->file_data, false);
-	if (package->file_data->Size() == 0)
-		return tfxErrorCode_unable_to_read_file;            //the file size is smaller then the expected header size
+tfxINTERNAL tfxErrorFlags tfx__parse_package_data(tfx_package package) {
+	if (package->file_data->Size() == 0) {
+		return tfxErrorCode_unable_to_read_file;
+	}
 
 	package->file_size = package->file_data->Size();
 
-	if (package->file_size < sizeof(tfx_package_header_t))
-		return tfxErrorCode_wrong_file_size;                //the file size is smaller then the expected header size
+	if (package->file_size < sizeof(tfx_package_header_t)) {
+		return tfxErrorCode_wrong_file_size;
+	}
 
 	package->file_data->Read((char *)&package->header, sizeof(tfx_package_header_t));
 
-	if (package->header.magic_number != tfxMAGIC_NUMBER)
-		return tfxErrorCode_invalid_format;                //The header doesn't not contain the expected magic number "TFX!", incorrect file format;
+	if (package->header.magic_number != tfxMAGIC_NUMBER) {
+		return tfxErrorCode_invalid_format;
+	}
 
-	if (package->header.offset_to_inventory > package->file_size)
-		return tfxErrorCode_no_inventory;                //The offset to the inventory is beyond the size of the file
+	if (package->header.offset_to_inventory > package->file_size) {
+		return tfxErrorCode_no_inventory;
+	}
 
 	package->file_data->Seek(package->header.offset_to_inventory);
 	package->file_data->Read((char *)&package->inventory.magic_number, sizeof(tfxU32));
 
-	if (package->inventory.magic_number != tfxMAGIC_NUMBER_INVENTORY)
-		return tfxErrorCode_invalid_inventory;            //The value at the inventory offset does not equal the expected magic number "INV!"
+	if (package->inventory.magic_number != tfxMAGIC_NUMBER_INVENTORY) {
+		return tfxErrorCode_invalid_inventory;
+	}
 
 	package->file_data->Read((char *)&package->inventory.entry_count, sizeof(tfxU32));
-	for (tfxU32 i = 0; i != package->inventory.entry_count; ++i) {
+	for (tfxU32 entry_index = 0; entry_index != package->inventory.entry_count; ++entry_index) {
 		tfx_package_entry_info_t entry;
 		tfxU32 file_name_size = 0;
 		package->file_data->Read((char *)&file_name_size, sizeof(tfxU32));
@@ -1555,6 +1501,18 @@ tfxErrorFlags tfx__load_package_file(const char *file_name, tfx_package package)
 		package->file_data->Read((char *)&entry.file_size, sizeof(tfxU64));
 		package->file_data->Read((char *)&entry.offset_from_start_of_file, sizeof(tfxU64));
 		package->inventory.entries.Insert(entry.file_name.c_str(), entry);
+	}
+
+	return 0;
+}
+
+tfxErrorFlags tfx__load_package_file(const char *file_name, tfx_package package) {
+	TFX_ASSERT_HANDLE(package);		//package has not been initialised. Use tfx__create_package to properly create a new package handle.
+
+	tfx__read_entire_file(file_name, package->file_data, false);
+	tfxErrorFlags error = tfx__parse_package_data(package);
+	if (error != 0) {
+		return error;
 	}
 
 	package->file_path.SetText(file_name);
@@ -1676,11 +1634,6 @@ tfxErrorFlags tfx__load_file_from_package(const char *package_file_name, const c
 
 //A folder library is materialised into a package rather than parsed directly, so that
 //tfx__load_effect_library_package stays the one and only reader of the effect format.
-
-#ifdef _WIN32
-#else
-#endif
-
 
 bool tfx__names_match_ignoring_case(const char *left, const char *right) {
 	while (*left && *right) {
@@ -1853,41 +1806,7 @@ tfxErrorFlags tfx__load_package_stream(tfx_stream stream, tfx_package package) {
 		tfx__copy_stream(package->file_data, stream);
 	}
 	package->file_data->Seek(0);
-	if (package->file_data->Size() == 0)
-		return tfxErrorCode_unable_to_read_file;            //the file size is smaller then the expected header size
-
-	package->file_size = package->file_data->Size();
-
-	if (package->file_size < sizeof(tfx_package_header_t))
-		return tfxErrorCode_wrong_file_size;                //the file size is smaller then the expected header size
-
-	package->file_data->Read((char *)&package->header, sizeof(tfx_package_header_t));
-
-	if (package->header.magic_number != tfxMAGIC_NUMBER)
-		return tfxErrorCode_invalid_format;                //The header doesn't not contain the expected magic number "TFX!", incorrect file format;
-
-	if (package->header.offset_to_inventory > package->file_size)
-		return tfxErrorCode_no_inventory;                //The offset to the inventory is beyond the size of the file
-
-	package->file_data->Seek(package->header.offset_to_inventory);
-	package->file_data->Read((char *)&package->inventory.magic_number, sizeof(tfxU32));
-
-	if (package->inventory.magic_number != tfxMAGIC_NUMBER_INVENTORY)
-		return tfxErrorCode_invalid_inventory;            //The value at the inventory offset does not equal the expected magic number "INV!"
-
-	package->file_data->Read((char *)&package->inventory.entry_count, sizeof(tfxU32));
-	for (tfxU32 i = 0; i != package->inventory.entry_count; ++i) {
-		tfx_package_entry_info_t entry;
-		tfxU32 file_name_size = 0;
-		package->file_data->Read((char *)&file_name_size, sizeof(tfxU32));
-		TFX_ASSERT(file_name_size <= 512);	//file name of package entry is greater than max of 512, maybe the file is corrupt?
-		package->file_data->Read(entry.file_name.data, file_name_size);
-		package->file_data->Read((char *)&entry.file_size, sizeof(tfxU64));
-		package->file_data->Read((char *)&entry.offset_from_start_of_file, sizeof(tfxU64));
-		package->inventory.entries.Insert(entry.file_name.c_str(), entry);
-	}
-
-	return 0;
+	return tfx__parse_package_data(package);
 }
 
 void tfx__update_emitter_max_life(tfx_effect_descriptor effect) {
@@ -2302,158 +2221,208 @@ tfxINTERNAL tfxU32 *tfx__get_location_spawn_ordinal(tfx_vector_t<tfx_location_sp
 	return &location_ordinal.ordinal;
 }
 
+typedef struct tfx_graph_default_s {
+	tfxU32 index;
+	tfx_graph_type type;
+	float reset_value;
+	tfx_graph_preset reset_preset;
+	float load_value;
+	tfx_graph_preset load_preset;
+} tfx_graph_default_t;
+
+#define TFX_GRAPH_DEFAULT(index, graph_type, value, preset) \
+	{ (tfxU32)(index), graph_type, value, preset, value, preset }
+#define TFX_GRAPH_DEFAULT_SPLIT(index, graph_type, reset_value, reset_preset, load_value, load_preset) \
+	{ (tfxU32)(index), graph_type, reset_value, reset_preset, load_value, load_preset }
+
+static const float tfx__full_circle_radians = 360.f * 0.01745329251994329576923690768489f;
+
+static const tfx_graph_default_t tfx__effect_graph_defaults[] = {
+	TFX_GRAPH_DEFAULT(tfxEffect_global_life_index, tfxGlobal_life, 1.f, tfxGlobalPercentPreset),
+	TFX_GRAPH_DEFAULT(tfxEffect_global_amount_index, tfxGlobal_amount, 1.f, tfxGlobalPercentPreset),
+	TFX_GRAPH_DEFAULT(tfxEffect_global_velocity_index, tfxGlobal_velocity, 1.f, tfxGlobalPercentPreset),
+	TFX_GRAPH_DEFAULT(tfxEffect_global_noise_index, tfxGlobal_noise, 1.f, tfxGlobalPercentPreset),
+	TFX_GRAPH_DEFAULT(tfxEffect_global_width_index, tfxGlobal_width, 1.f, tfxGlobalPercentPreset),
+	TFX_GRAPH_DEFAULT(tfxEffect_global_height_index, tfxGlobal_height, 1.f, tfxGlobalPercentPreset),
+	TFX_GRAPH_DEFAULT(tfxEffect_global_weight_index, tfxGlobal_weight, 1.f, tfxGlobalPercentPreset),
+	TFX_GRAPH_DEFAULT(tfxEffect_global_roll_spin_index, tfxGlobal_roll_spin, 1.f, tfxGlobalPercentPresetSigned),
+	TFX_GRAPH_DEFAULT(tfxEffect_global_pitch_spin_index, tfxGlobal_pitch_spin, 1.f, tfxGlobalPercentPresetSigned),
+	TFX_GRAPH_DEFAULT(tfxEffect_global_yaw_spin_index, tfxGlobal_yaw_spin, 1.f, tfxGlobalPercentPresetSigned),
+	TFX_GRAPH_DEFAULT(tfxEffect_global_stretch_index, tfxGlobal_stretch, 1.f, tfxGlobalPercentPreset),
+	TFX_GRAPH_DEFAULT(tfxEffect_global_overall_scale_index, tfxGlobal_overall_scale, 1.f, tfxGlobalPercentPreset),
+	TFX_GRAPH_DEFAULT(tfxEffect_global_intensity_index, tfxGlobal_intensity, 1.f, tfxGlobalPercentPreset),
+	TFX_GRAPH_DEFAULT(tfxEffect_global_splatter_index, tfxGlobal_splatter, 1.f, tfxGlobalPercentPreset),
+	TFX_GRAPH_DEFAULT(tfxEffect_global_emitter_width_index, tfxGlobal_emitter_width, 1.f, tfxGlobalPercentPreset),
+	TFX_GRAPH_DEFAULT(tfxEffect_global_emitter_height_index, tfxGlobal_emitter_height, 1.f, tfxGlobalPercentPreset),
+	TFX_GRAPH_DEFAULT(tfxEffect_global_emitter_depth_index, tfxGlobal_emitter_depth, 1.f, tfxGlobalPercentPreset),
+	TFX_GRAPH_DEFAULT(tfxEffect_global_hue_index, tfxGlobal_hue, 0.f, tfxGlobalHuePreset),
+};
+
+static const tfx_graph_default_t tfx__transform_graph_defaults[] = {
+	TFX_GRAPH_DEFAULT(tfxTransform_roll_index, tfxTransform_roll, 0.f, tfxAnglePreset),
+	TFX_GRAPH_DEFAULT(tfxTransform_pitch_index, tfxTransform_pitch, 0.f, tfxAnglePreset),
+	TFX_GRAPH_DEFAULT(tfxTransform_yaw_index, tfxTransform_yaw, 0.f, tfxAnglePreset),
+	TFX_GRAPH_DEFAULT(tfxTransform_translate_x_index, tfxTransform_translate_x, 0.f, tfxTranslationPreset),
+	TFX_GRAPH_DEFAULT(tfxTransform_translate_y_index, tfxTransform_translate_y, 0.f, tfxTranslationPreset),
+	TFX_GRAPH_DEFAULT(tfxTransform_translate_z_index, tfxTransform_translate_z, 0.f, tfxTranslationPreset),
+};
+
+static const tfx_graph_default_t tfx__emitter_graph_defaults[] = {
+	TFX_GRAPH_DEFAULT(tfxEmitter_base_life_index, tfxBase_life, 1000.f, tfxLifePreset),
+	TFX_GRAPH_DEFAULT(tfxEmitter_base_amount_index, tfxBase_amount, 1.f, tfxAmountPreset),
+	TFX_GRAPH_DEFAULT(tfxEmitter_base_velocity_index, tfxBase_velocity, 0.f, tfxVelocityPreset),
+	TFX_GRAPH_DEFAULT(tfxEmitter_base_width_index, tfxBase_width, 0.1f, tfxDimensionsPreset),
+	TFX_GRAPH_DEFAULT(tfxEmitter_base_height_index, tfxBase_height, 0.1f, tfxDimensionsPreset),
+	TFX_GRAPH_DEFAULT(tfxEmitter_base_weight_index, tfxBase_weight, 0.f, tfxWeightPreset),
+	TFX_GRAPH_DEFAULT(tfxEmitter_base_roll_spin_index, tfxBase_roll_spin, 0.f, tfxSpinPreset),
+	TFX_GRAPH_DEFAULT(tfxEmitter_base_pitch_spin_index, tfxBase_pitch_spin, 0.f, tfxSpinPreset),
+	TFX_GRAPH_DEFAULT(tfxEmitter_base_yaw_spin_index, tfxBase_yaw_spin, 0.f, tfxSpinPreset),
+	TFX_GRAPH_DEFAULT(tfxEmitter_property_emission_pitch_index, tfxProperty_emission_pitch, 0.f, tfxAnglePreset),
+	TFX_GRAPH_DEFAULT(tfxEmitter_property_emission_yaw_index, tfxProperty_emission_yaw, 0.f, tfxAnglePreset),
+	TFX_GRAPH_DEFAULT(tfxEmitter_property_emission_range_index, tfxProperty_emission_range, 0.f, tfxEmissionRangePreset),
+	TFX_GRAPH_DEFAULT(tfxEmitter_property_splatter_index, tfxProperty_splatter, 0.f, tfxDimensionsPreset),
+	TFX_GRAPH_DEFAULT(tfxEmitter_property_width_index, tfxProperty_emitter_width, 1.f, tfxDimensionsPreset),
+	TFX_GRAPH_DEFAULT(tfxEmitter_property_height_index, tfxProperty_emitter_height, 1.f, tfxDimensionsPreset),
+	TFX_GRAPH_DEFAULT(tfxEmitter_property_depth_index, tfxProperty_emitter_depth, 1.f, tfxDimensionsPreset),
+	TFX_GRAPH_DEFAULT(tfxEmitter_property_extrusion_index, tfxProperty_extrusion, 0.f, tfxDimensionsPreset),
+	TFX_GRAPH_DEFAULT(tfxEmitter_property_arc_size_index, tfxProperty_arc_size, tfx__full_circle_radians, tfxArcPreset),
+	TFX_GRAPH_DEFAULT(tfxEmitter_property_arc_offset_index, tfxProperty_arc_offset, 0.f, tfxArcPreset),
+	TFX_GRAPH_DEFAULT(tfxEmitter_variation_life_index, tfxVariation_life, 0.f, tfxLifePreset),
+	TFX_GRAPH_DEFAULT(tfxEmitter_variation_amount_index, tfxVariation_amount, 0.f, tfxAmountPreset),
+	TFX_GRAPH_DEFAULT(tfxEmitter_variation_velocity_index, tfxVariation_velocity, 0.f, tfxVelocityPreset),
+	TFX_GRAPH_DEFAULT(tfxEmitter_variation_width_index, tfxVariation_width, 0.f, tfxDimensionsPreset),
+	TFX_GRAPH_DEFAULT(tfxEmitter_variation_height_index, tfxVariation_height, 0.f, tfxDimensionsPreset),
+	TFX_GRAPH_DEFAULT(tfxEmitter_variation_path_trajectory_scale_index, tfxVariation_path_trajectory_scale, 0.f, tfxGlobalPercentPreset),
+	TFX_GRAPH_DEFAULT(tfxEmitter_variation_weight_index, tfxVariation_weight, 0.f, tfxWeightVariationPreset),
+	TFX_GRAPH_DEFAULT(tfxEmitter_variation_roll_spin_index, tfxVariation_roll_spin, 0.f, tfxSpinVariationPreset),
+	TFX_GRAPH_DEFAULT(tfxEmitter_variation_pitch_spin_index, tfxVariation_pitch_spin, 0.f, tfxSpinVariationPreset),
+	TFX_GRAPH_DEFAULT(tfxEmitter_variation_yaw_spin_index, tfxVariation_yaw_spin, 0.f, tfxSpinVariationPreset),
+	TFX_GRAPH_DEFAULT(tfxEmitter_variation_noise_resolution_index, tfxVariation_noise_resolution, 300.f, tfxNoiseResolutionPreset),
+	TFX_GRAPH_DEFAULT(tfxEmitter_variation_motion_randomness_index, tfxVariation_motion_randomness, 1.f, tfxNoiseResolutionPreset),
+	TFX_GRAPH_DEFAULT(tfxEmitter_overtime_velocity_index, tfxOvertime_velocity, 0.f, tfxAccelerationOvertimePreset),
+	TFX_GRAPH_DEFAULT(tfxEmitter_overtime_velocity_adjuster_index, tfxOvertime_velocity_adjuster, 1.f, tfxGlobalPercentPreset),
+	TFX_GRAPH_DEFAULT(tfxEmitter_overtime_width_index, tfxOvertime_width, 1.f, tfxPercentOvertime),
+	TFX_GRAPH_DEFAULT(tfxEmitter_overtime_height_index, tfxOvertime_height, 1.f, tfxPercentOvertime),
+	TFX_GRAPH_DEFAULT(tfxEmitter_overtime_weight_index, tfxOvertime_weight, 1.f, tfxWeightOvertimePreset),
+	TFX_GRAPH_DEFAULT_SPLIT(tfxEmitter_overtime_roll_spin_index, tfxOvertime_roll_spin, 0.f, tfxSpinOvertimePreset, 1.f, tfxSpinOvertimePreset),
+	TFX_GRAPH_DEFAULT_SPLIT(tfxEmitter_overtime_pitch_spin_index, tfxOvertime_pitch_spin, 0.f, tfxSpinOvertimePreset, 1.f, tfxSpinOvertimePreset),
+	TFX_GRAPH_DEFAULT_SPLIT(tfxEmitter_overtime_yaw_spin_index, tfxOvertime_yaw_spin, 0.f, tfxSpinOvertimePreset, 1.f, tfxSpinOvertimePreset),
+	TFX_GRAPH_DEFAULT(tfxEmitter_overtime_stretch_index, tfxOvertime_stretch, 0.f, tfxPercentOvertime),
+	TFX_GRAPH_DEFAULT(tfxEmitter_overtime_red_index, tfxOvertime_red, 1.f, tfxColorPreset),
+	TFX_GRAPH_DEFAULT(tfxEmitter_overtime_green_index, tfxOvertime_green, 1.f, tfxColorPreset),
+	TFX_GRAPH_DEFAULT(tfxEmitter_overtime_blue_index, tfxOvertime_blue, 1.f, tfxColorPreset),
+	TFX_GRAPH_DEFAULT(tfxEmitter_overtime_blendfactor_index, tfxOvertime_blendfactor, 0.f, tfxOpacityOvertimePreset),
+	TFX_GRAPH_DEFAULT(tfxEmitter_overtime_intensity_index, tfxOvertime_intensity, 1.f, tfxIntensityOvertimePreset),
+	TFX_GRAPH_DEFAULT(tfxEmitter_overtime_alpha_sharpness_index, tfxOvertime_alpha_sharpness, 0.f, tfxOpacityOvertimePreset),
+	TFX_GRAPH_DEFAULT(tfxEmitter_overtime_curved_alpha_index, tfxOvertime_curved_alpha, 1.f, tfxOpacityOvertimePreset),
+	TFX_GRAPH_DEFAULT(tfxEmitter_overtime_gradient_mapper_index, tfxOvertime_gradient_mapper, 0.f, tfxGradientMapperOvertimePreset),
+	TFX_GRAPH_DEFAULT(tfxEmitter_overtime_heat_response_index, tfxOvertime_heat_response, 1.f, tfxIntensityOvertimePreset),
+	TFX_GRAPH_DEFAULT_SPLIT(tfxEmitter_overtime_velocity_turbulance_index, tfxOvertime_velocity_turbulance, 30.f, tfxVelocityTurbulancePreset, 0.f, tfxFrameratePreset),
+	TFX_GRAPH_DEFAULT(tfxEmitter_overtime_noise_resolution_index, tfxOvertime_noise_resolution, 1.f, tfxPercentOvertime),
+	TFX_GRAPH_DEFAULT(tfxEmitter_overtime_motion_randomness_index, tfxOvertime_motion_randomness, 0.f, tfxPercentOvertime),
+	TFX_GRAPH_DEFAULT(tfxEmitter_factor_life_index, tfxFactor_life, 1.f, tfxPercentOvertime),
+	TFX_GRAPH_DEFAULT(tfxEmitter_factor_velocity_index, tfxFactor_velocity, 1.f, tfxPercentOvertime),
+	TFX_GRAPH_DEFAULT(tfxEmitter_factor_size_index, tfxFactor_size, 1.f, tfxPercentOvertime),
+	TFX_GRAPH_DEFAULT(tfxEmitter_factor_intensity_index, tfxFactor_intensity, 1.f, tfxPercentOvertime),
+	TFX_GRAPH_DEFAULT(tfxEmitter_overtime_hue_index, tfxOvertime_hue, 0.f, tfxHueOvertimePreset),
+};
+
+static const tfx_graph_default_t tfx__ribbon_graph_defaults[] = {
+	TFX_GRAPH_DEFAULT(tfxRibbon_base_life_index, tfxBase_life, 1000.f, tfxLifePreset),
+	TFX_GRAPH_DEFAULT(tfxRibbon_base_amount_index, tfxBase_amount, 1.f, tfxAmountPreset),
+	TFX_GRAPH_DEFAULT(tfxRibbon_base_width_index, tfxBase_width, 0.2f, tfxDimensionsPreset),
+	TFX_GRAPH_DEFAULT(tfxRibbon_property_splatter_index, tfxProperty_splatter, 0.f, tfxDimensionsPreset),
+	TFX_GRAPH_DEFAULT_SPLIT(tfxRibbon_property_width_index, tfxProperty_emitter_width, 0.f, tfxDimensionsPreset, 1.f, tfxDimensionsPreset),
+	TFX_GRAPH_DEFAULT_SPLIT(tfxRibbon_property_height_index, tfxProperty_emitter_height, 0.f, tfxDimensionsPreset, 1.f, tfxDimensionsPreset),
+	TFX_GRAPH_DEFAULT_SPLIT(tfxRibbon_property_depth_index, tfxProperty_emitter_depth, 0.f, tfxDimensionsPreset, 1.f, tfxDimensionsPreset),
+	TFX_GRAPH_DEFAULT(tfxRibbon_property_extrusion_index, tfxProperty_extrusion, 0.f, tfxDimensionsPreset),
+	TFX_GRAPH_DEFAULT(tfxRibbon_property_arc_size_index, tfxProperty_arc_size, tfx__full_circle_radians, tfxArcPreset),
+	TFX_GRAPH_DEFAULT(tfxRibbon_property_arc_offset_index, tfxProperty_arc_offset, 0.f, tfxArcPreset),
+	TFX_GRAPH_DEFAULT(tfxRibbon_variation_life_index, tfxVariation_life, 0.f, tfxLifePreset),
+	TFX_GRAPH_DEFAULT(tfxRibbon_variation_amount_index, tfxVariation_amount, 0.f, tfxAmountPreset),
+	TFX_GRAPH_DEFAULT(tfxRibbon_variation_width_index, tfxVariation_width, 0.f, tfxDimensionsPreset),
+	TFX_GRAPH_DEFAULT(tfxRibbon_overtime_width_index, tfxOvertime_width, 1.f, tfxPercentOvertime),
+	TFX_GRAPH_DEFAULT(tfxRibbon_overtime_overall_scale_index, tfxOvertime_overall_ribbon_scale, 1.f, tfxPercentOvertime),
+	TFX_GRAPH_DEFAULT(tfxRibbon_overtime_red_index, tfxOvertime_red, 1.f, tfxColorPreset),
+	TFX_GRAPH_DEFAULT(tfxRibbon_overtime_green_index, tfxOvertime_green, 1.f, tfxColorPreset),
+	TFX_GRAPH_DEFAULT(tfxRibbon_overtime_blue_index, tfxOvertime_blue, 1.f, tfxColorPreset),
+	TFX_GRAPH_DEFAULT(tfxRibbon_overtime_blendfactor_index, tfxOvertime_blendfactor, 0.f, tfxOpacityOvertimePreset),
+	TFX_GRAPH_DEFAULT(tfxRibbon_overtime_intensity_index, tfxOvertime_intensity, 1.f, tfxIntensityOvertimePreset),
+	TFX_GRAPH_DEFAULT_SPLIT(tfxRibbon_overtime_alpha_sharpness_index, tfxOvertime_alpha_sharpness, 1.f, tfxOpacityOvertimePreset, 0.f, tfxOpacityOvertimePreset),
+	TFX_GRAPH_DEFAULT(tfxRibbon_overtime_curved_alpha_index, tfxOvertime_curved_alpha, 1.f, tfxOpacityOvertimePreset),
+	TFX_GRAPH_DEFAULT(tfxRibbon_overtime_gradient_mapper_index, tfxOvertime_gradient_mapper, 0.f, tfxGradientMapperOvertimePreset),
+	TFX_GRAPH_DEFAULT(tfxRibbon_overtime_heat_response_index, tfxOvertime_heat_response, 1.f, tfxIntensityOvertimePreset),
+	TFX_GRAPH_DEFAULT_SPLIT(tfxRibbon_overtime_uv_offset_y_index, tfxOvertime_uv_offset_y, 0.f, tfxUVOvertimePreset, 0.f, tfxPercentOvertime),
+	TFX_GRAPH_DEFAULT_SPLIT(tfxRibbon_overtime_uv_scale_y_index, tfxOvertime_uv_scale_y, 1.f, tfxUVOvertimePreset, 1.f, tfxPercentOvertime),
+	TFX_GRAPH_DEFAULT(tfxRibbon_overtime_clip_offset_index, tfxOvertime_clip_offset, 0.f, tfxRibbonClipOffsetPreset),
+	TFX_GRAPH_DEFAULT(tfxRibbon_overtime_clip_size_index, tfxOvertime_clip_size, 1.f, tfxOpacityOvertimePreset),
+	TFX_GRAPH_DEFAULT(tfxRibbon_overtime_morph_amount_index, tfxOvertime_morph_amount, 0.f, tfxMorphPreset),
+	TFX_GRAPH_DEFAULT(tfxRibbon_overlength_width_index, tfxOverlength_width, 1.f, tfxPercentOvertime),
+	TFX_GRAPH_DEFAULT(tfxRibbon_overlength_fixed_angle_index, tfxOverlength_ribbon_fixed_angle, 0.f, tfxFixedRibbonAnglePreset),
+	TFX_GRAPH_DEFAULT(tfxRibbon_overlength_intensity_index, tfxOverlength_intensity, 1.f, tfxIntensityOvertimePreset),
+	TFX_GRAPH_DEFAULT(tfxRibbon_overlength_alpha_sharpness_index, tfxOverlength_alpha_sharpness, 1.f, tfxOpacityOvertimePreset),
+	TFX_GRAPH_DEFAULT(tfxRibbon_overlength_curved_alpha_index, tfxOverlength_curved_alpha, 1.f, tfxOpacityOvertimePreset),
+	TFX_GRAPH_DEFAULT(tfxRibbon_overlength_gradient_map_index, tfxOverlength_gradient_map, 0.f, tfxGradientMapperOvertimePreset),
+	TFX_GRAPH_DEFAULT(tfxRibbon_overlength_morph_bias_index, tfxOverlength_morph_bias, 0.f, tfxMorphPreset),
+	TFX_GRAPH_DEFAULT(tfxRibbon_overtime_noise_amount_index, tfxOvertime_noise_amount, 0.f, tfxRibbonNoiseAmountPreset),
+	TFX_GRAPH_DEFAULT(tfxRibbon_overlength_noise_envelope_index, tfxOverlength_noise_envelope, 0.f, tfxRibbonNoiseEnvelopePreset),
+	TFX_GRAPH_DEFAULT(tfxRibbon_overtime_noise_scroll_index, tfxOvertime_noise_scroll, 0.f, tfxRibbonNoiseScrollPreset),
+	TFX_GRAPH_DEFAULT(tfxRibbon_overtime_lag_amount_index, tfxOvertime_lag_amount, 0.f, tfxRibbonLagAmountPreset),
+	TFX_GRAPH_DEFAULT(tfxRibbon_overlength_lag_profile_index, tfxOverlength_lag_profile, 0.f, tfxRibbonLagProfilePreset),
+	TFX_GRAPH_DEFAULT(tfxRibbon_overtime_hue_index, tfxOvertime_hue, 0.f, tfxHueOvertimePreset),
+	TFX_GRAPH_DEFAULT(tfxRibbon_overlength_hue_index, tfxOverlength_hue, 0.f, tfxHueOvertimePreset),
+};
+
+#undef TFX_GRAPH_DEFAULT
+#undef TFX_GRAPH_DEFAULT_SPLIT
+
+static_assert(sizeof(tfx__effect_graph_defaults) / sizeof(tfx__effect_graph_defaults[0]) == tfxEffectGraphs_max_index, "Effect graph defaults out of sync");
+static_assert(sizeof(tfx__transform_graph_defaults) / sizeof(tfx__transform_graph_defaults[0]) == tfxTransformGraphs_max_index, "Transform graph defaults out of sync");
+static_assert(sizeof(tfx__emitter_graph_defaults) / sizeof(tfx__emitter_graph_defaults[0]) == tfxEmitterGraphs_max_index - 2, "Emitter graph defaults out of sync");
+static_assert(sizeof(tfx__ribbon_graph_defaults) / sizeof(tfx__ribbon_graph_defaults[0]) == tfxRibbonGraphs_max_index - 2, "Ribbon graph defaults out of sync");
+
+tfxINTERNAL void tfx__apply_graph_defaults(tfx_graph_list_t *list, const tfx_graph_default_t *defaults, tfxU32 count, bool add_node, bool only_if_empty) {
+	for (tfxU32 index = 0; index != count; ++index) {
+		const tfx_graph_default_t &entry = defaults[index];
+		tfx_graph_t *graph = &list->graphs[entry.index];
+		if (only_if_empty) {
+			if (graph->nodes.size() == 0) {
+				tfx__reset_graph(graph, entry.load_value, entry.load_preset, true);
+			}
+		} else {
+			tfx__reset_graph(graph, entry.reset_value, entry.reset_preset, add_node);
+			graph->type = entry.type;
+		}
+	}
+}
+
+tfxINTERNAL void tfx__reset_lod_pair(tfx_graph_list_t *list, tfxU32 amount_index, tfxU32 size_index, bool add_node) {
+	if (add_node) tfx__reset_lod_graph(&list->graphs[amount_index], tfxLOD_amount);
+	else tfx__reset_graph(&list->graphs[amount_index], 1.f, tfxLODAmountPreset, false);
+	list->graphs[amount_index].type = tfxLOD_amount;
+	if (add_node) tfx__reset_lod_graph(&list->graphs[size_index], tfxLOD_size);
+	else tfx__reset_graph(&list->graphs[size_index], 1.f, tfxLODSizePreset, false);
+	list->graphs[size_index].type = tfxLOD_size;
+}
+
 void tfx__reset_effect_graphs(tfx_effect_descriptor effect, bool add_node) {
-	tfx_library library = effect->library;
-	tfxU32 graph_list_index = effect->state_properties.graph_list_index;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEffect_global_life_index], 1.f, tfxGlobalPercentPreset, add_node); library->graphs[graph_list_index].graphs[tfxEffect_global_life_index].type = tfxGlobal_life;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEffect_global_amount_index], 1.f, tfxGlobalPercentPreset, add_node); library->graphs[graph_list_index].graphs[tfxEffect_global_amount_index].type = tfxGlobal_amount;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEffect_global_velocity_index], 1.f, tfxGlobalPercentPreset, add_node); library->graphs[graph_list_index].graphs[tfxEffect_global_velocity_index].type = tfxGlobal_velocity;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEffect_global_noise_index], 1.f, tfxGlobalPercentPreset, add_node); library->graphs[graph_list_index].graphs[tfxEffect_global_noise_index].type = tfxGlobal_noise;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEffect_global_width_index], 1.f, tfxGlobalPercentPreset, add_node); library->graphs[graph_list_index].graphs[tfxEffect_global_width_index].type = tfxGlobal_width;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEffect_global_height_index], 1.f, tfxGlobalPercentPreset, add_node); library->graphs[graph_list_index].graphs[tfxEffect_global_height_index].type = tfxGlobal_height;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEffect_global_weight_index], 1.f, tfxGlobalPercentPreset, add_node); library->graphs[graph_list_index].graphs[tfxEffect_global_weight_index].type = tfxGlobal_weight;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEffect_global_roll_spin_index], 1.f, tfxGlobalPercentPresetSigned, add_node); library->graphs[graph_list_index].graphs[tfxEffect_global_roll_spin_index].type = tfxGlobal_roll_spin;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEffect_global_pitch_spin_index], 1.f, tfxGlobalPercentPresetSigned, add_node); library->graphs[graph_list_index].graphs[tfxEffect_global_pitch_spin_index].type = tfxGlobal_pitch_spin;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEffect_global_yaw_spin_index], 1.f, tfxGlobalPercentPresetSigned, add_node); library->graphs[graph_list_index].graphs[tfxEffect_global_yaw_spin_index].type = tfxGlobal_yaw_spin;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEffect_global_stretch_index], 1.f, tfxGlobalPercentPreset, add_node); library->graphs[graph_list_index].graphs[tfxEffect_global_stretch_index].type = tfxGlobal_stretch;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEffect_global_overall_scale_index], 1.f, tfxGlobalPercentPreset, add_node); library->graphs[graph_list_index].graphs[tfxEffect_global_overall_scale_index].type = tfxGlobal_overall_scale;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEffect_global_intensity_index], 1.f, tfxGlobalPercentPreset, add_node); library->graphs[graph_list_index].graphs[tfxEffect_global_intensity_index].type = tfxGlobal_intensity;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEffect_global_splatter_index], 1.f, tfxGlobalPercentPreset, add_node); library->graphs[graph_list_index].graphs[tfxEffect_global_splatter_index].type = tfxGlobal_splatter;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEffect_global_emitter_width_index], 1.f, tfxGlobalPercentPreset, add_node); library->graphs[graph_list_index].graphs[tfxEffect_global_emitter_width_index].type = tfxGlobal_emitter_width;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEffect_global_emitter_height_index], 1.f, tfxGlobalPercentPreset, add_node); library->graphs[graph_list_index].graphs[tfxEffect_global_emitter_height_index].type = tfxGlobal_emitter_height;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEffect_global_emitter_depth_index], 1.f, tfxGlobalPercentPreset, add_node); library->graphs[graph_list_index].graphs[tfxEffect_global_emitter_depth_index].type = tfxGlobal_emitter_depth;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEffect_global_hue_index], 0.f, tfxGlobalHuePreset, add_node); library->graphs[graph_list_index].graphs[tfxEffect_global_hue_index].type = tfxGlobal_hue;
+	tfx__apply_graph_defaults(&effect->library->graphs[effect->state_properties.graph_list_index], tfx__effect_graph_defaults, (tfxU32)(sizeof(tfx__effect_graph_defaults) / sizeof(tfx__effect_graph_defaults[0])), add_node, false);
 }
 
 void tfx__reset_transform_graphs(tfx_effect_descriptor effect, bool add_node) {
-	tfx_library library = effect->library;
-	tfxU32 graph_list_index = effect->state_properties.transform_index;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxTransform_roll_index], 0.f, tfxAnglePreset, add_node); library->graphs[graph_list_index].graphs[tfxTransform_roll_index].type = tfxTransform_roll;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxTransform_pitch_index], 0.f, tfxAnglePreset, add_node); library->graphs[graph_list_index].graphs[tfxTransform_pitch_index].type = tfxTransform_pitch;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxTransform_yaw_index], 0.f, tfxAnglePreset, add_node); library->graphs[graph_list_index].graphs[tfxTransform_yaw_index].type = tfxTransform_yaw;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxTransform_translate_x_index], 0.f, tfxTranslationPreset, add_node); library->graphs[graph_list_index].graphs[tfxTransform_translate_x_index].type = tfxTransform_translate_x;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxTransform_translate_y_index], 0.f, tfxTranslationPreset, add_node); library->graphs[graph_list_index].graphs[tfxTransform_translate_y_index].type = tfxTransform_translate_y;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxTransform_translate_z_index], 0.f, tfxTranslationPreset, add_node); library->graphs[graph_list_index].graphs[tfxTransform_translate_z_index].type = tfxTransform_translate_z;
+	tfx__apply_graph_defaults(&effect->library->graphs[effect->state_properties.transform_index], tfx__transform_graph_defaults, (tfxU32)(sizeof(tfx__transform_graph_defaults) / sizeof(tfx__transform_graph_defaults[0])), add_node, false);
 }
 
 void tfx__reset_emitter_graphs(tfx_effect_descriptor effect, bool add_node) {
-	tfx_library library = effect->library;
-	tfxU32 graph_list_index = effect->state_properties.graph_list_index;
-	float default_dimensions = 0.1f;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_base_life_index], 1000.f, tfxLifePreset, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_base_life_index].type = tfxBase_life;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_base_amount_index], 1.f, tfxAmountPreset, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_base_amount_index].type = tfxBase_amount;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_base_velocity_index], 0.f, tfxVelocityPreset, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_base_velocity_index].type = tfxBase_velocity;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_base_width_index], default_dimensions, tfxDimensionsPreset, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_base_width_index].type = tfxBase_width;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_base_height_index], default_dimensions, tfxDimensionsPreset, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_base_height_index].type = tfxBase_height;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_base_weight_index], 0.f, tfxWeightPreset, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_base_weight_index].type = tfxBase_weight;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_base_roll_spin_index], 0.f, tfxSpinPreset, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_base_roll_spin_index].type = tfxBase_roll_spin;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_base_pitch_spin_index], 0.f, tfxSpinPreset, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_base_pitch_spin_index].type = tfxBase_pitch_spin;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_base_yaw_spin_index], 0.f, tfxSpinPreset, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_base_yaw_spin_index].type = tfxBase_yaw_spin;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_property_emission_pitch_index], 0.f, tfxAnglePreset, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_property_emission_pitch_index].type = tfxProperty_emission_pitch;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_property_emission_yaw_index], 0.f, tfxAnglePreset, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_property_emission_yaw_index].type = tfxProperty_emission_yaw;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_property_emission_range_index], 0.f, tfxEmissionRangePreset, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_property_emission_range_index].type = tfxProperty_emission_range;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_property_splatter_index], 0.f, tfxDimensionsPreset, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_property_splatter_index].type = tfxProperty_splatter;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_property_width_index], 1.f, tfxDimensionsPreset, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_property_width_index].type = tfxProperty_emitter_width;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_property_height_index], 1.f, tfxDimensionsPreset, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_property_height_index].type = tfxProperty_emitter_height;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_property_depth_index], 1.f, tfxDimensionsPreset, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_property_depth_index].type = tfxProperty_emitter_depth;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_property_extrusion_index], 0.f, tfxDimensionsPreset, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_property_extrusion_index].type = tfxProperty_extrusion;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_property_arc_size_index], tfx_DegreesToRadians(360.f), tfxArcPreset, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_property_arc_size_index].type = tfxProperty_arc_size;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_property_arc_offset_index], 0.f, tfxArcPreset, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_property_arc_offset_index].type = tfxProperty_arc_offset;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_variation_life_index], 0.f, tfxLifePreset, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_variation_life_index].type = tfxVariation_life;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_variation_amount_index], 0.f, tfxAmountPreset, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_variation_amount_index].type = tfxVariation_amount;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_variation_velocity_index], 0.f, tfxVelocityPreset, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_variation_velocity_index].type = tfxVariation_velocity;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_variation_width_index], 0.f, tfxDimensionsPreset, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_variation_width_index].type = tfxVariation_width;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_variation_height_index], 0.f, tfxDimensionsPreset, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_variation_height_index].type = tfxVariation_height;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_variation_path_trajectory_scale_index], 0.f, tfxGlobalPercentPreset, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_variation_path_trajectory_scale_index].type = tfxVariation_path_trajectory_scale;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_variation_weight_index], 0.f, tfxWeightVariationPreset, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_variation_weight_index].type = tfxVariation_weight;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_variation_roll_spin_index], 0.f, tfxSpinVariationPreset, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_variation_roll_spin_index].type = tfxVariation_roll_spin;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_variation_pitch_spin_index], 0.f, tfxSpinVariationPreset, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_variation_pitch_spin_index].type = tfxVariation_pitch_spin;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_variation_yaw_spin_index], 0.f, tfxSpinVariationPreset, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_variation_yaw_spin_index].type = tfxVariation_yaw_spin;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_variation_noise_resolution_index], 300.f, tfxNoiseResolutionPreset, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_variation_noise_resolution_index].type = tfxVariation_noise_resolution;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_variation_motion_randomness_index], 1.f, tfxNoiseResolutionPreset, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_variation_motion_randomness_index].type = tfxVariation_motion_randomness;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_overtime_velocity_index], 0.f, tfxAccelerationOvertimePreset, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_overtime_velocity_index].type = tfxOvertime_velocity;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_overtime_velocity_adjuster_index], 1.f, tfxGlobalPercentPreset, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_overtime_velocity_adjuster_index].type = tfxOvertime_velocity_adjuster;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_overtime_width_index], 1.f, tfxPercentOvertime, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_overtime_width_index].type = tfxOvertime_width;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_overtime_height_index], 1.f, tfxPercentOvertime, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_overtime_height_index].type = tfxOvertime_height;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_overtime_weight_index], 1.f, tfxWeightOvertimePreset, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_overtime_weight_index].type = tfxOvertime_weight;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_overtime_roll_spin_index], 0.f, tfxSpinOvertimePreset, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_overtime_roll_spin_index].type = tfxOvertime_roll_spin;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_overtime_pitch_spin_index], 0.f, tfxSpinOvertimePreset, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_overtime_pitch_spin_index].type = tfxOvertime_pitch_spin;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_overtime_yaw_spin_index], 0.f, tfxSpinOvertimePreset, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_overtime_yaw_spin_index].type = tfxOvertime_yaw_spin;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_overtime_stretch_index], 0.f, tfxPercentOvertime, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_overtime_stretch_index].type = tfxOvertime_stretch;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_overtime_red_index], 1.f, tfxColorPreset, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_overtime_red_index].type = tfxOvertime_red;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_overtime_green_index], 1.f, tfxColorPreset, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_overtime_green_index].type = tfxOvertime_green;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_overtime_blue_index], 1.f, tfxColorPreset, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_overtime_blue_index].type = tfxOvertime_blue;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_overtime_blendfactor_index], 0.f, tfxOpacityOvertimePreset, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_overtime_blendfactor_index].type = tfxOvertime_blendfactor;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_overtime_intensity_index], 1.f, tfxIntensityOvertimePreset, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_overtime_intensity_index].type = tfxOvertime_intensity;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_overtime_alpha_sharpness_index], 0.f, tfxOpacityOvertimePreset, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_overtime_alpha_sharpness_index].type = tfxOvertime_alpha_sharpness;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_overtime_curved_alpha_index], 1.f, tfxOpacityOvertimePreset, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_overtime_curved_alpha_index].type = tfxOvertime_curved_alpha;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_overtime_gradient_mapper_index], 0.f, tfxGradientMapperOvertimePreset, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_overtime_gradient_mapper_index].type = tfxOvertime_gradient_mapper;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_overtime_heat_response_index], 1.f, tfxIntensityOvertimePreset, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_overtime_heat_response_index].type = tfxOvertime_heat_response;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_overtime_velocity_turbulance_index], 30.f, tfxVelocityTurbulancePreset, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_overtime_velocity_turbulance_index].type = tfxOvertime_velocity_turbulance;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_overtime_noise_resolution_index], 1.f, tfxPercentOvertime, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_overtime_noise_resolution_index].type = tfxOvertime_noise_resolution;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_overtime_motion_randomness_index], 0.f, tfxPercentOvertime, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_overtime_motion_randomness_index].type = tfxOvertime_motion_randomness;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_factor_life_index], 1.f, tfxPercentOvertime, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_factor_life_index].type = tfxFactor_life;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_factor_velocity_index], 1.f, tfxPercentOvertime, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_factor_velocity_index].type = tfxFactor_velocity;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_factor_size_index], 1.f, tfxPercentOvertime, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_factor_size_index].type = tfxFactor_size;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_factor_intensity_index], 1.f, tfxPercentOvertime, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_factor_intensity_index].type = tfxFactor_intensity;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_overtime_hue_index], 0.f, tfxHueOvertimePreset, add_node); library->graphs[graph_list_index].graphs[tfxEmitter_overtime_hue_index].type = tfxOvertime_hue;
-	if (add_node) tfx__reset_lod_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_lod_amount_index], tfxLOD_amount); else tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_lod_amount_index], 1.f, tfxLODAmountPreset, false);
-	library->graphs[graph_list_index].graphs[tfxEmitter_lod_amount_index].type = tfxLOD_amount;
-	if (add_node) tfx__reset_lod_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_lod_size_index], tfxLOD_size); else tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_lod_size_index], 1.f, tfxLODSizePreset, false);
-	library->graphs[graph_list_index].graphs[tfxEmitter_lod_size_index].type = tfxLOD_size;
+	tfx_graph_list_t *list = &effect->library->graphs[effect->state_properties.graph_list_index];
+	tfx__apply_graph_defaults(list, tfx__emitter_graph_defaults, (tfxU32)(sizeof(tfx__emitter_graph_defaults) / sizeof(tfx__emitter_graph_defaults[0])), add_node, false);
+	tfx__reset_lod_pair(list, tfxEmitter_lod_amount_index, tfxEmitter_lod_size_index, add_node);
 }
 
 void tfx__reset_ribbon_graphs(tfx_effect_descriptor effect, bool add_node) {
-	tfx_library library = effect->library;
-	tfxU32 graph_list_index = effect->state_properties.graph_list_index;
-	float default_dimensions = 0.2f;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_base_life_index], 1000.f, tfxLifePreset, add_node); library->graphs[graph_list_index].graphs[tfxRibbon_base_life_index].type = tfxBase_life;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_base_amount_index], 1.f, tfxAmountPreset, add_node); library->graphs[graph_list_index].graphs[tfxRibbon_base_amount_index].type = tfxBase_amount;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_base_width_index], default_dimensions, tfxDimensionsPreset, add_node); library->graphs[graph_list_index].graphs[tfxRibbon_base_width_index].type = tfxBase_width;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_property_splatter_index], 0.f, tfxDimensionsPreset, add_node); library->graphs[graph_list_index].graphs[tfxRibbon_property_splatter_index].type = tfxProperty_splatter;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_property_width_index], 0.f, tfxDimensionsPreset, add_node); library->graphs[graph_list_index].graphs[tfxRibbon_property_width_index].type = tfxProperty_emitter_width;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_property_height_index], 0.f, tfxDimensionsPreset, add_node); library->graphs[graph_list_index].graphs[tfxRibbon_property_height_index].type = tfxProperty_emitter_height;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_property_depth_index], 0.f, tfxDimensionsPreset, add_node); library->graphs[graph_list_index].graphs[tfxRibbon_property_depth_index].type = tfxProperty_emitter_depth;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_property_extrusion_index], 0.f, tfxDimensionsPreset, add_node); library->graphs[graph_list_index].graphs[tfxRibbon_property_extrusion_index].type = tfxProperty_extrusion;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_property_arc_size_index], tfx_DegreesToRadians(360.f), tfxArcPreset, add_node); library->graphs[graph_list_index].graphs[tfxRibbon_property_arc_size_index].type = tfxProperty_arc_size;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_property_arc_offset_index], 0.f, tfxArcPreset, add_node); library->graphs[graph_list_index].graphs[tfxRibbon_property_arc_offset_index].type = tfxProperty_arc_offset;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_variation_life_index], 0.f, tfxLifePreset, add_node); library->graphs[graph_list_index].graphs[tfxRibbon_variation_life_index].type = tfxVariation_life;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_variation_amount_index], 0.f, tfxAmountPreset, add_node); library->graphs[graph_list_index].graphs[tfxRibbon_variation_amount_index].type = tfxVariation_amount;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_variation_width_index], 0.f, tfxDimensionsPreset, add_node); library->graphs[graph_list_index].graphs[tfxRibbon_variation_width_index].type = tfxVariation_width;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overtime_width_index], 1.f, tfxPercentOvertime, add_node); library->graphs[graph_list_index].graphs[tfxRibbon_overtime_width_index].type = tfxOvertime_width;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overtime_overall_scale_index], 1.f, tfxPercentOvertime, add_node); library->graphs[graph_list_index].graphs[tfxRibbon_overtime_overall_scale_index].type = tfxOvertime_overall_ribbon_scale;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overtime_red_index], 1.f, tfxColorPreset, add_node); library->graphs[graph_list_index].graphs[tfxRibbon_overtime_red_index].type = tfxOvertime_red;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overtime_green_index], 1.f, tfxColorPreset, add_node); library->graphs[graph_list_index].graphs[tfxRibbon_overtime_green_index].type = tfxOvertime_green;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overtime_blue_index], 1.f, tfxColorPreset, add_node); library->graphs[graph_list_index].graphs[tfxRibbon_overtime_blue_index].type = tfxOvertime_blue;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overtime_blendfactor_index], 0.f, tfxOpacityOvertimePreset, add_node); library->graphs[graph_list_index].graphs[tfxRibbon_overtime_blendfactor_index].type = tfxOvertime_blendfactor;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overtime_intensity_index], 1.f, tfxIntensityOvertimePreset, add_node); library->graphs[graph_list_index].graphs[tfxRibbon_overtime_intensity_index].type = tfxOvertime_intensity;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overtime_alpha_sharpness_index], 1.f, tfxOpacityOvertimePreset, add_node); library->graphs[graph_list_index].graphs[tfxRibbon_overtime_alpha_sharpness_index].type = tfxOvertime_alpha_sharpness;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overtime_curved_alpha_index], 1.f, tfxOpacityOvertimePreset, add_node); library->graphs[graph_list_index].graphs[tfxRibbon_overtime_curved_alpha_index].type = tfxOvertime_curved_alpha;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overtime_gradient_mapper_index], 0.f, tfxGradientMapperOvertimePreset, add_node); library->graphs[graph_list_index].graphs[tfxRibbon_overtime_gradient_mapper_index].type = tfxOvertime_gradient_mapper;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overtime_heat_response_index], 1.f, tfxIntensityOvertimePreset, add_node); library->graphs[graph_list_index].graphs[tfxRibbon_overtime_heat_response_index].type = tfxOvertime_heat_response;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overtime_uv_offset_y_index], 0.f, tfxUVOvertimePreset, add_node); library->graphs[graph_list_index].graphs[tfxRibbon_overtime_uv_offset_y_index].type = tfxOvertime_uv_offset_y;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overtime_uv_scale_y_index], 1.f, tfxUVOvertimePreset, add_node); library->graphs[graph_list_index].graphs[tfxRibbon_overtime_uv_scale_y_index].type = tfxOvertime_uv_scale_y;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overtime_clip_offset_index], 0.f, tfxRibbonClipOffsetPreset, add_node); library->graphs[graph_list_index].graphs[tfxRibbon_overtime_clip_offset_index].type = tfxOvertime_clip_offset;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overtime_clip_size_index], 1.f, tfxOpacityOvertimePreset, add_node); library->graphs[graph_list_index].graphs[tfxRibbon_overtime_clip_size_index].type = tfxOvertime_clip_size;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overtime_morph_amount_index], 0.f, tfxMorphPreset, add_node); library->graphs[graph_list_index].graphs[tfxRibbon_overtime_morph_amount_index].type = tfxOvertime_morph_amount;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overlength_width_index], 1.f, tfxPercentOvertime, add_node); library->graphs[graph_list_index].graphs[tfxRibbon_overlength_width_index].type = tfxOverlength_width;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overlength_fixed_angle_index], 0.f, tfxFixedRibbonAnglePreset, add_node); library->graphs[graph_list_index].graphs[tfxRibbon_overlength_fixed_angle_index].type = tfxOverlength_ribbon_fixed_angle;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overlength_intensity_index], 1.f, tfxIntensityOvertimePreset, add_node); library->graphs[graph_list_index].graphs[tfxRibbon_overlength_intensity_index].type = tfxOverlength_intensity;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overlength_alpha_sharpness_index], 1.f, tfxOpacityOvertimePreset, add_node); library->graphs[graph_list_index].graphs[tfxRibbon_overlength_alpha_sharpness_index].type = tfxOverlength_alpha_sharpness;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overlength_curved_alpha_index], 1.f, tfxOpacityOvertimePreset, add_node); library->graphs[graph_list_index].graphs[tfxRibbon_overlength_curved_alpha_index].type = tfxOverlength_curved_alpha;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overlength_gradient_map_index], 0.f, tfxGradientMapperOvertimePreset, add_node); library->graphs[graph_list_index].graphs[tfxRibbon_overlength_gradient_map_index].type = tfxOverlength_gradient_map;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overlength_morph_bias_index], 0.f, tfxMorphPreset, add_node); library->graphs[graph_list_index].graphs[tfxRibbon_overlength_morph_bias_index].type = tfxOverlength_morph_bias;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overtime_noise_amount_index], 0.f, tfxRibbonNoiseAmountPreset, add_node); library->graphs[graph_list_index].graphs[tfxRibbon_overtime_noise_amount_index].type = tfxOvertime_noise_amount;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overlength_noise_envelope_index], 0.f, tfxRibbonNoiseEnvelopePreset, add_node); library->graphs[graph_list_index].graphs[tfxRibbon_overlength_noise_envelope_index].type = tfxOverlength_noise_envelope;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overtime_noise_scroll_index], 0.f, tfxRibbonNoiseScrollPreset, add_node); library->graphs[graph_list_index].graphs[tfxRibbon_overtime_noise_scroll_index].type = tfxOvertime_noise_scroll;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overtime_lag_amount_index], 0.f, tfxRibbonLagAmountPreset, add_node); library->graphs[graph_list_index].graphs[tfxRibbon_overtime_lag_amount_index].type = tfxOvertime_lag_amount;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overlength_lag_profile_index], 0.f, tfxRibbonLagProfilePreset, add_node); library->graphs[graph_list_index].graphs[tfxRibbon_overlength_lag_profile_index].type = tfxOverlength_lag_profile;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overtime_hue_index], 0.f, tfxHueOvertimePreset, add_node); library->graphs[graph_list_index].graphs[tfxRibbon_overtime_hue_index].type = tfxOvertime_hue;
-	tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overlength_hue_index], 0.f, tfxHueOvertimePreset, add_node); library->graphs[graph_list_index].graphs[tfxRibbon_overlength_hue_index].type = tfxOverlength_hue;
-	if (add_node) tfx__reset_lod_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_lod_amount_index], tfxLOD_amount); else tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_lod_amount_index], 1.f, tfxLODAmountPreset, false);
-	library->graphs[graph_list_index].graphs[tfxRibbon_lod_amount_index].type = tfxLOD_amount;
-	if (add_node) tfx__reset_lod_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_lod_size_index], tfxLOD_size); else tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_lod_size_index], 1.f, tfxLODSizePreset, false);
-	library->graphs[graph_list_index].graphs[tfxRibbon_lod_size_index].type = tfxLOD_size;
+	tfx_graph_list_t *list = &effect->library->graphs[effect->state_properties.graph_list_index];
+	tfx__apply_graph_defaults(list, tfx__ribbon_graph_defaults, (tfxU32)(sizeof(tfx__ribbon_graph_defaults) / sizeof(tfx__ribbon_graph_defaults[0])), add_node, false);
+	tfx__reset_lod_pair(list, tfxRibbon_lod_amount_index, tfxRibbon_lod_size_index, add_node);
 }
 
 //Reset to a simple constant value
@@ -2477,15 +2446,10 @@ void tfx__reset_force_graphs(tfx_library library, tfxU32 graph_list_index, bool 
 
 void tfx__initialise_unitialised_graphs(tfx_effect_descriptor effect) {
 	TFX_ASSERT(effect->state_properties.graph_list_index != tfxINVALID);
-	tfxU32 graph_list_index = effect->state_properties.graph_list_index;
 	tfx_library library = effect->library;
+	tfx_graph_list_t *list = &library->graphs[effect->state_properties.graph_list_index];
 
-	if (library->graphs[effect->state_properties.transform_index].graphs[tfxTransform_roll_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[effect->state_properties.transform_index].graphs[tfxTransform_roll_index], 0.f, tfxAnglePreset);
-	if (library->graphs[effect->state_properties.transform_index].graphs[tfxTransform_pitch_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[effect->state_properties.transform_index].graphs[tfxTransform_pitch_index], 0.f, tfxAnglePreset);
-	if (library->graphs[effect->state_properties.transform_index].graphs[tfxTransform_yaw_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[effect->state_properties.transform_index].graphs[tfxTransform_yaw_index], 0.f, tfxAnglePreset);
-	if (library->graphs[effect->state_properties.transform_index].graphs[tfxTransform_translate_x_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[effect->state_properties.transform_index].graphs[tfxTransform_translate_x_index], 0.f, tfxTranslationPreset);
-	if (library->graphs[effect->state_properties.transform_index].graphs[tfxTransform_translate_y_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[effect->state_properties.transform_index].graphs[tfxTransform_translate_y_index], 0.f, tfxTranslationPreset);
-	if (library->graphs[effect->state_properties.transform_index].graphs[tfxTransform_translate_z_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[effect->state_properties.transform_index].graphs[tfxTransform_translate_z_index], 0.f, tfxTranslationPreset);
+	tfx__apply_graph_defaults(&library->graphs[effect->state_properties.transform_index], tfx__transform_graph_defaults, (tfxU32)(sizeof(tfx__transform_graph_defaults) / sizeof(tfx__transform_graph_defaults[0])), true, true);
 
 	//A force's wave lives in the force's own graph list, so it is not covered by anything below. An empty one
 	//would leave the wide sampler reading uncompiled coefficients.
@@ -2503,145 +2467,15 @@ void tfx__initialise_unitialised_graphs(tfx_effect_descriptor effect) {
 	}
 
 	if (effect->type == tfxEffectType) {
-		if (library->graphs[graph_list_index].graphs[tfxEffect_global_life_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEffect_global_life_index], 1.f, tfxGlobalPercentPreset);
-		if (library->graphs[graph_list_index].graphs[tfxEffect_global_amount_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEffect_global_amount_index], 1.f, tfxGlobalPercentPreset);
-		if (library->graphs[graph_list_index].graphs[tfxEffect_global_velocity_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEffect_global_velocity_index], 1.f, tfxGlobalPercentPreset);
-		if (library->graphs[graph_list_index].graphs[tfxEffect_global_noise_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEffect_global_noise_index], 1.f, tfxGlobalPercentPreset);
-		if (library->graphs[graph_list_index].graphs[tfxEffect_global_width_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEffect_global_width_index], 1.f, tfxGlobalPercentPreset);
-		if (library->graphs[graph_list_index].graphs[tfxEffect_global_height_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEffect_global_height_index], 1.f, tfxGlobalPercentPreset);
-		if (library->graphs[graph_list_index].graphs[tfxEffect_global_weight_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEffect_global_weight_index], 1.f, tfxGlobalPercentPreset);
-		if (library->graphs[graph_list_index].graphs[tfxEffect_global_roll_spin_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEffect_global_roll_spin_index], 1.f, tfxGlobalPercentPresetSigned);
-		if (library->graphs[graph_list_index].graphs[tfxEffect_global_pitch_spin_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEffect_global_pitch_spin_index], 1.f, tfxGlobalPercentPresetSigned);
-		if (library->graphs[graph_list_index].graphs[tfxEffect_global_yaw_spin_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEffect_global_yaw_spin_index], 1.f, tfxGlobalPercentPresetSigned);
-		if (library->graphs[graph_list_index].graphs[tfxEffect_global_stretch_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEffect_global_stretch_index], 1.f, tfxGlobalPercentPreset);
-		if (library->graphs[graph_list_index].graphs[tfxEffect_global_overall_scale_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEffect_global_overall_scale_index], 1.f, tfxGlobalPercentPreset);
-		if (library->graphs[graph_list_index].graphs[tfxEffect_global_intensity_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEffect_global_intensity_index], 1.f, tfxGlobalPercentPreset);
-		if (library->graphs[graph_list_index].graphs[tfxEffect_global_splatter_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEffect_global_splatter_index], 1.f, tfxGlobalPercentPreset);
-		if (library->graphs[graph_list_index].graphs[tfxEffect_global_emitter_width_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEffect_global_emitter_width_index], 1.f, tfxGlobalPercentPreset);
-		if (library->graphs[graph_list_index].graphs[tfxEffect_global_emitter_height_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEffect_global_emitter_height_index], 1.f, tfxGlobalPercentPreset);
-		if (library->graphs[graph_list_index].graphs[tfxEffect_global_emitter_depth_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEffect_global_emitter_depth_index], 1.f, tfxGlobalPercentPreset);
-		if (library->graphs[graph_list_index].graphs[tfxEffect_global_hue_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEffect_global_hue_index], 0.f, tfxGlobalHuePreset);
-	}
-
-	if (effect->type == tfxEmitterType) {
-		float default_dimensions = 0.1f;
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_base_life_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_base_life_index], 1000.f, tfxLifePreset);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_base_amount_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_base_amount_index], 1.f, tfxAmountPreset);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_base_velocity_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_base_velocity_index], 0.f, tfxVelocityPreset);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_base_width_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_base_width_index], default_dimensions, tfxDimensionsPreset);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_base_height_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_base_height_index], default_dimensions, tfxDimensionsPreset);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_base_weight_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_base_weight_index], 0.f, tfxWeightPreset);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_base_roll_spin_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_base_roll_spin_index], 0.f, tfxSpinPreset);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_base_pitch_spin_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_base_pitch_spin_index], 0.f, tfxSpinPreset);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_base_yaw_spin_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_base_yaw_spin_index], 0.f, tfxSpinPreset);
-
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_property_emission_pitch_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_property_emission_pitch_index], 0.f, tfxAnglePreset);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_property_emission_yaw_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_property_emission_yaw_index], 0.f, tfxAnglePreset);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_property_emission_range_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_property_emission_range_index], 0.f, tfxEmissionRangePreset);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_property_splatter_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_property_splatter_index], 0.f, tfxDimensionsPreset);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_property_width_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_property_width_index], 1.f, tfxDimensionsPreset);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_property_height_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_property_height_index], 1.f, tfxDimensionsPreset);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_property_depth_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_property_depth_index], 1.f, tfxDimensionsPreset);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_property_extrusion_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_property_extrusion_index], 0.f, tfxDimensionsPreset);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_property_arc_size_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_property_arc_size_index], tfx_DegreesToRadians(360.f), tfxArcPreset);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_property_arc_offset_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_property_arc_offset_index], 0.f, tfxArcPreset);
-
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_variation_life_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_variation_life_index], 0.f, tfxLifePreset);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_variation_amount_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_variation_amount_index], 0.f, tfxAmountPreset);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_variation_velocity_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_variation_velocity_index], 0.f, tfxVelocityPreset);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_variation_width_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_variation_width_index], 0.f, tfxDimensionsPreset);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_variation_height_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_variation_height_index], 0.f, tfxDimensionsPreset);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_variation_path_trajectory_scale_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_variation_path_trajectory_scale_index], 0.f, tfxGlobalPercentPreset);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_variation_weight_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_variation_weight_index], 0.f, tfxWeightVariationPreset);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_variation_roll_spin_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_variation_roll_spin_index], 0.f, tfxSpinVariationPreset);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_variation_pitch_spin_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_variation_pitch_spin_index], 0.f, tfxSpinVariationPreset);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_variation_yaw_spin_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_variation_yaw_spin_index], 0.f, tfxSpinVariationPreset);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_variation_noise_resolution_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_variation_noise_resolution_index], 300.f, tfxNoiseResolutionPreset);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_variation_motion_randomness_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_variation_motion_randomness_index], 1.f, tfxNoiseResolutionPreset);
-
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_overtime_velocity_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_overtime_velocity_index], 0.f, tfxAccelerationOvertimePreset);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_overtime_width_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_overtime_width_index], 1.f, tfxPercentOvertime);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_overtime_height_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_overtime_height_index], 1.f, tfxPercentOvertime);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_overtime_weight_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_overtime_weight_index], 1.f, tfxWeightOvertimePreset);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_overtime_roll_spin_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_overtime_roll_spin_index], 1.f, tfxSpinOvertimePreset);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_overtime_pitch_spin_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_overtime_pitch_spin_index], 1.f, tfxSpinOvertimePreset);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_overtime_yaw_spin_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_overtime_yaw_spin_index], 1.f, tfxSpinOvertimePreset);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_overtime_stretch_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_overtime_stretch_index], 0.f, tfxPercentOvertime);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_overtime_red_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_overtime_red_index], 1.f, tfxColorPreset);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_overtime_green_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_overtime_green_index], 1.f, tfxColorPreset);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_overtime_blue_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_overtime_blue_index], 1.f, tfxColorPreset);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_overtime_blendfactor_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_overtime_blendfactor_index], 0.f, tfxOpacityOvertimePreset);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_overtime_intensity_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_overtime_intensity_index], 1.f, tfxIntensityOvertimePreset);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_overtime_alpha_sharpness_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_overtime_alpha_sharpness_index], 0.f, tfxOpacityOvertimePreset);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_overtime_curved_alpha_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_overtime_curved_alpha_index], 1.f, tfxOpacityOvertimePreset);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_overtime_gradient_mapper_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_overtime_gradient_mapper_index], 0.f, tfxGradientMapperOvertimePreset);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_overtime_heat_response_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_overtime_heat_response_index], 1.f, tfxIntensityOvertimePreset);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_overtime_velocity_turbulance_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_overtime_velocity_turbulance_index], 0.f, tfxFrameratePreset);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_overtime_velocity_adjuster_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_overtime_velocity_adjuster_index], 1.f, tfxGlobalPercentPreset);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_overtime_noise_resolution_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_overtime_noise_resolution_index], 1.f, tfxPercentOvertime);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_overtime_motion_randomness_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_overtime_motion_randomness_index], 0.f, tfxPercentOvertime);
-
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_factor_life_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_factor_life_index], 1.f, tfxPercentOvertime);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_factor_velocity_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_factor_velocity_index], 1.f, tfxPercentOvertime);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_factor_size_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_factor_size_index], 1.f, tfxPercentOvertime);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_factor_intensity_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_factor_intensity_index], 1.f, tfxPercentOvertime);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_overtime_hue_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_overtime_hue_index], 0.f, tfxHueOvertimePreset);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_lod_amount_index].nodes.size() != tfxLOD_NODE_COUNT) tfx__reset_lod_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_lod_amount_index], tfxLOD_amount);
-		if (library->graphs[graph_list_index].graphs[tfxEmitter_lod_size_index].nodes.size() != tfxLOD_NODE_COUNT) tfx__reset_lod_graph(&library->graphs[graph_list_index].graphs[tfxEmitter_lod_size_index], tfxLOD_size);
-	}
-
-	if (effect->type == tfxRibbonType) {
-		float default_dimensions = 0.2f;
-		if (library->graphs[graph_list_index].graphs[tfxRibbon_base_life_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_base_life_index], 1000.f, tfxLifePreset);
-		if (library->graphs[graph_list_index].graphs[tfxRibbon_base_amount_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_base_amount_index], 1.f, tfxAmountPreset);
-		if (library->graphs[graph_list_index].graphs[tfxRibbon_base_width_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_base_width_index], default_dimensions, tfxDimensionsPreset);
-
-		if (library->graphs[graph_list_index].graphs[tfxRibbon_property_splatter_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_property_splatter_index], 0.f, tfxDimensionsPreset);
-		if (library->graphs[graph_list_index].graphs[tfxRibbon_property_width_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_property_width_index], 1.f, tfxDimensionsPreset);
-		if (library->graphs[graph_list_index].graphs[tfxRibbon_property_height_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_property_height_index], 1.f, tfxDimensionsPreset);
-		if (library->graphs[graph_list_index].graphs[tfxRibbon_property_depth_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_property_depth_index], 1.f, tfxDimensionsPreset);
-		if (library->graphs[graph_list_index].graphs[tfxRibbon_property_extrusion_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_property_extrusion_index], 0.f, tfxDimensionsPreset);
-		if (library->graphs[graph_list_index].graphs[tfxRibbon_property_arc_size_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_property_arc_size_index], tfx_DegreesToRadians(360.f), tfxArcPreset);
-		if (library->graphs[graph_list_index].graphs[tfxRibbon_property_arc_offset_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_property_arc_offset_index], 0.f, tfxArcPreset);
-
-		if (library->graphs[graph_list_index].graphs[tfxRibbon_variation_life_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_variation_life_index], 0.f, tfxLifePreset);
-		if (library->graphs[graph_list_index].graphs[tfxRibbon_variation_amount_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_variation_amount_index], 0.f, tfxAmountPreset);
-		if (library->graphs[graph_list_index].graphs[tfxRibbon_variation_width_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_variation_width_index], 0.f, tfxDimensionsPreset);
-
-		if (library->graphs[graph_list_index].graphs[tfxRibbon_overtime_width_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overtime_width_index], 1.f, tfxPercentOvertime);
-		if (library->graphs[graph_list_index].graphs[tfxRibbon_overtime_overall_scale_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overtime_overall_scale_index], 1.f, tfxPercentOvertime);
-		if (library->graphs[graph_list_index].graphs[tfxRibbon_overtime_red_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overtime_red_index], 1.f, tfxColorPreset);
-		if (library->graphs[graph_list_index].graphs[tfxRibbon_overtime_green_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overtime_green_index], 1.f, tfxColorPreset);
-		if (library->graphs[graph_list_index].graphs[tfxRibbon_overtime_blue_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overtime_blue_index], 1.f, tfxColorPreset);
-		if (library->graphs[graph_list_index].graphs[tfxRibbon_overtime_blendfactor_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overtime_blendfactor_index], 0.f, tfxOpacityOvertimePreset);
-		if (library->graphs[graph_list_index].graphs[tfxRibbon_overtime_intensity_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overtime_intensity_index], 1.f, tfxIntensityOvertimePreset);
-		if (library->graphs[graph_list_index].graphs[tfxRibbon_overtime_alpha_sharpness_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overtime_alpha_sharpness_index], 0.f, tfxOpacityOvertimePreset);
-		if (library->graphs[graph_list_index].graphs[tfxRibbon_overtime_curved_alpha_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overtime_curved_alpha_index], 1.f, tfxOpacityOvertimePreset);
-		if (library->graphs[graph_list_index].graphs[tfxRibbon_overtime_gradient_mapper_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overtime_gradient_mapper_index], 0.f, tfxGradientMapperOvertimePreset);
-		if (library->graphs[graph_list_index].graphs[tfxRibbon_overtime_heat_response_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overtime_heat_response_index], 1.f, tfxIntensityOvertimePreset);
-		if (library->graphs[graph_list_index].graphs[tfxRibbon_overtime_uv_offset_y_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overtime_uv_offset_y_index], 0.f, tfxPercentOvertime);
-		if (library->graphs[graph_list_index].graphs[tfxRibbon_overtime_uv_scale_y_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overtime_uv_scale_y_index], 1.f, tfxPercentOvertime);
-		if (library->graphs[graph_list_index].graphs[tfxRibbon_overtime_clip_offset_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overtime_clip_offset_index], 0.f, tfxRibbonClipOffsetPreset);
-		if (library->graphs[graph_list_index].graphs[tfxRibbon_overtime_clip_size_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overtime_clip_size_index], 1.f, tfxOpacityOvertimePreset);
-		if (library->graphs[graph_list_index].graphs[tfxRibbon_overtime_morph_amount_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overtime_morph_amount_index], 0.f, tfxMorphPreset);
-
-		if (library->graphs[graph_list_index].graphs[tfxRibbon_overlength_intensity_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overlength_intensity_index], 1.f, tfxIntensityOvertimePreset);
-		if (library->graphs[graph_list_index].graphs[tfxRibbon_overlength_alpha_sharpness_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overlength_alpha_sharpness_index], 1.f, tfxOpacityOvertimePreset);
-		if (library->graphs[graph_list_index].graphs[tfxRibbon_overlength_curved_alpha_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overlength_curved_alpha_index], 1.f, tfxOpacityOvertimePreset);
-		if (library->graphs[graph_list_index].graphs[tfxRibbon_overlength_gradient_map_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overlength_gradient_map_index], 0.f, tfxGradientMapperOvertimePreset);
-		if (library->graphs[graph_list_index].graphs[tfxRibbon_overlength_width_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overlength_width_index], 1.f, tfxPercentOvertime);
-		if (library->graphs[graph_list_index].graphs[tfxRibbon_overlength_fixed_angle_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overlength_fixed_angle_index], 0.f, tfxFixedRibbonAnglePreset);
-		if (library->graphs[graph_list_index].graphs[tfxRibbon_overlength_morph_bias_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overlength_morph_bias_index], 0.f, tfxMorphPreset);
-
-		if (library->graphs[graph_list_index].graphs[tfxRibbon_overtime_noise_amount_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overtime_noise_amount_index], 0.f, tfxRibbonNoiseAmountPreset);
-		if (library->graphs[graph_list_index].graphs[tfxRibbon_overlength_noise_envelope_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overlength_noise_envelope_index], 0.f, tfxRibbonNoiseEnvelopePreset);
-		if (library->graphs[graph_list_index].graphs[tfxRibbon_overtime_noise_scroll_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overtime_noise_scroll_index], 0.f, tfxRibbonNoiseScrollPreset);
-		if (library->graphs[graph_list_index].graphs[tfxRibbon_overtime_lag_amount_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overtime_lag_amount_index], 0.f, tfxRibbonLagAmountPreset);
-		if (library->graphs[graph_list_index].graphs[tfxRibbon_overlength_lag_profile_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overlength_lag_profile_index], 0.f, tfxRibbonLagProfilePreset);
-		if (library->graphs[graph_list_index].graphs[tfxRibbon_overtime_hue_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overtime_hue_index], 0.f, tfxHueOvertimePreset);
-		if (library->graphs[graph_list_index].graphs[tfxRibbon_overlength_hue_index].nodes.size() == 0) tfx__reset_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_overlength_hue_index], 0.f, tfxHueOvertimePreset);
-		if (library->graphs[graph_list_index].graphs[tfxRibbon_lod_amount_index].nodes.size() != tfxLOD_NODE_COUNT) tfx__reset_lod_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_lod_amount_index], tfxLOD_amount);
-		if (library->graphs[graph_list_index].graphs[tfxRibbon_lod_size_index].nodes.size() != tfxLOD_NODE_COUNT) tfx__reset_lod_graph(&library->graphs[graph_list_index].graphs[tfxRibbon_lod_size_index], tfxLOD_size);
+		tfx__apply_graph_defaults(list, tfx__effect_graph_defaults, (tfxU32)(sizeof(tfx__effect_graph_defaults) / sizeof(tfx__effect_graph_defaults[0])), true, true);
+	} else if (effect->type == tfxEmitterType) {
+		tfx__apply_graph_defaults(list, tfx__emitter_graph_defaults, (tfxU32)(sizeof(tfx__emitter_graph_defaults) / sizeof(tfx__emitter_graph_defaults[0])), true, true);
+		if (list->graphs[tfxEmitter_lod_amount_index].nodes.size() != tfxLOD_NODE_COUNT) tfx__reset_lod_graph(&list->graphs[tfxEmitter_lod_amount_index], tfxLOD_amount);
+		if (list->graphs[tfxEmitter_lod_size_index].nodes.size() != tfxLOD_NODE_COUNT) tfx__reset_lod_graph(&list->graphs[tfxEmitter_lod_size_index], tfxLOD_size);
+	} else if (effect->type == tfxRibbonType) {
+		tfx__apply_graph_defaults(list, tfx__ribbon_graph_defaults, (tfxU32)(sizeof(tfx__ribbon_graph_defaults) / sizeof(tfx__ribbon_graph_defaults[0])), true, true);
+		if (list->graphs[tfxRibbon_lod_amount_index].nodes.size() != tfxLOD_NODE_COUNT) tfx__reset_lod_graph(&list->graphs[tfxRibbon_lod_amount_index], tfxLOD_amount);
+		if (list->graphs[tfxRibbon_lod_size_index].nodes.size() != tfxLOD_NODE_COUNT) tfx__reset_lod_graph(&list->graphs[tfxRibbon_lod_size_index], tfxLOD_size);
 	}
 }
 
@@ -3109,10 +2943,11 @@ tfxU32 tfx__add_emitter_path_attributes(tfx_library library) {
 	tfx_emitter_path_t &path = library->paths[index];
 	path.settings.flags = 0;
 	path.settings.name.Clear();
-	const float *nodes = tfx__path_preset_vline;
-	int node_count = tfx__array_size(tfx__path_preset_vline) / 3;
-	path.buffers.nodes.resize(node_count); 
-	memcpy((void *)path.buffers.nodes.data, (const void *)nodes, path.buffers.nodes.size_in_bytes());
+	const tfxU32 node_count = 32;
+	path.buffers.nodes.resize(node_count);
+	for (tfxU32 node = 0; node != node_count; ++node) {
+		path.buffers.nodes.data[node] = { 0.f, (float)node * 0.25f, 0.f };
+	}
 	path.settings.node_count = node_count;
 	path.settings.nodes_to_commit = 32;
 	path.settings.extrusion_type = tfxExtrusionArc;
@@ -3573,11 +3408,6 @@ bool tfx_IsValidDescriptorPath(tfx_library library, const char *path) {
 	return true;
 }
 
-bool tfx__is_valid_effect_key(tfx_library library, tfxKey key) {
-	TFX_ASSERT_HANDLE(library);	//Not a valid library handle
-	return library->effect_paths.ValidKey(key);
-}
-
 tfx_effect_descriptor tfx__get_library_effect_by_key(tfx_library library, tfxKey key) {
 	TFX_ASSERT_HANDLE(library);	//Not a valid library handle
 	if (!library->effect_paths.ValidKey(key)) {
@@ -3737,7 +3567,7 @@ tfx_gpu_shapes tfx_GetLibraryGPUShapes(tfx_library library) {
 
 tfx_gpu_graph_data_t *tfx_GetGPUGraphLookupsBuffer() {
 	TFX_ASSERT(tfxStore->gpu_graph_data.current_size > 0);	//No data in buffer, did you load a library with this library handle?
-	return tfxCastBufferRef(tfx_gpu_graph_data_t, tfxStore->gpu_graph_data);
+	return tfxStore->gpu_graph_data.data;
 }
 
 tfxU32 tfx_GetGPUGraphLookupsBufferSizeInBytes() {
@@ -4827,7 +4657,7 @@ void tfx__update_library_compute_nodes() {
 					current->gpu_lookup_offset = index;
 
 					tfxStore->gpu_graph_data.add_space(tfxGPU_lookup_end - tfxGPU_lookup_start);
-					tfx_gpu_graph_data_t *gpu_graph_data = tfxCastBufferRef(tfx_gpu_graph_data_t, tfxStore->gpu_graph_data);
+					tfx_gpu_graph_data_t *gpu_graph_data = tfxStore->gpu_graph_data.data;
 
 					for (tfx_graph_t &graph : library->graphs[current->state_properties.graph_list_index].graphs) {
 
@@ -4865,7 +4695,7 @@ void tfx__update_library_emitter_compute_nodes(tfx_effect_descriptor_t *emitter)
 	tfxStore->gpu_graph_lookups_version++;
 
 	tfxU32 index = 0;
-	tfx_gpu_graph_data_t *gpu_graph_data = tfxCastBufferRef(tfx_gpu_graph_data_t, tfxStore->gpu_graph_data);
+	tfx_gpu_graph_data_t *gpu_graph_data = tfxStore->gpu_graph_data.data;
 
 	for (tfx_graph_t &graph : emitter->library->graphs[emitter->state_properties.graph_list_index].graphs) {
 
@@ -4953,624 +4783,651 @@ bool tfx__update_library_color_graphs(tfx_library library, tfxU32 index) {
 	return tfx__edit_color_ramp_bitmap(library, &library->graphs[index]);
 }
 
+typedef enum {
+	tfxGraphName_plain                = 1 << 0,	//Insert name -> index into tfxStore->graph_indexes
+	tfxGraphName_emitter              = 1 << 1,	//Insert "emitter_" + name -> index into tfxStore->graph_indexes
+	tfxGraphName_ribbon               = 1 << 2,	//Insert "ribbon_" + name -> ribbon_index into tfxStore->graph_indexes
+	tfxGraphName_dictionary_attribute = 1 << 3,	//Insert name -> tfxAttributeGraph into dictionary
+	tfxGraphName_dictionary_transform = 1 << 4,	//Insert name -> tfxTransformGraph into dictionary
+} tfx_graph_name_flag_bits;
+
+typedef struct tfx_graph_name_entry_s {
+	const char *name;
+	tfxU32 index;
+	tfxU32 ribbon_index;
+	tfxU32 flags;
+} tfx_graph_name_entry_t;
+
+#define TFX_GRAPH_NAME_GLOBAL(name, index) \
+	{ name, (tfxU32)(index), 0, tfxGraphName_plain | tfxGraphName_dictionary_attribute }
+#define TFX_GRAPH_NAME_EMITTER(name, emitter_index) \
+	{ name, (tfxU32)(emitter_index), 0, tfxGraphName_emitter | tfxGraphName_plain | tfxGraphName_dictionary_attribute }
+#define TFX_GRAPH_NAME_EMITTER_PREFIXED(name, emitter_index) \
+	{ name, (tfxU32)(emitter_index), 0, tfxGraphName_emitter | tfxGraphName_dictionary_attribute }
+#define TFX_GRAPH_NAME_EMITTER_AND_RIBBON(name, emitter_index, ribbon_index) \
+	{ name, (tfxU32)(emitter_index), (tfxU32)(ribbon_index), tfxGraphName_emitter | tfxGraphName_plain | tfxGraphName_ribbon | tfxGraphName_dictionary_attribute }
+#define TFX_GRAPH_NAME_EMITTER_AND_RIBBON_PREFIXED(name, emitter_index, ribbon_index) \
+	{ name, (tfxU32)(emitter_index), (tfxU32)(ribbon_index), tfxGraphName_emitter | tfxGraphName_ribbon | tfxGraphName_dictionary_attribute }
+#define TFX_GRAPH_NAME_RIBBON(name, ribbon_index) \
+	{ name, 0, (tfxU32)(ribbon_index), tfxGraphName_ribbon | tfxGraphName_dictionary_attribute }
+#define TFX_GRAPH_NAME_TRANSFORM(name, index) \
+	{ name, (tfxU32)(index), 0, tfxGraphName_plain | tfxGraphName_dictionary_transform }
+#define TFX_GRAPH_NAME_RAW(name, index, flags) \
+	{ name, (tfxU32)(index), 0, (flags) }
+
+//Maps saved graph names to graph-list indices and data-type dictionary entries, including legacy unprefixed and misspelled aliases.
+static const tfx_graph_name_entry_t tfx__graph_name_entries[] = {
+	//Effect global graphs
+	TFX_GRAPH_NAME_GLOBAL("global_life", tfxEffect_global_life_index),
+	TFX_GRAPH_NAME_GLOBAL("global_amount", tfxEffect_global_amount_index),
+	TFX_GRAPH_NAME_GLOBAL("global_velocity", tfxEffect_global_velocity_index),
+	TFX_GRAPH_NAME_GLOBAL("global_noise", tfxEffect_global_noise_index),
+	TFX_GRAPH_NAME_GLOBAL("global_width", tfxEffect_global_width_index),
+	TFX_GRAPH_NAME_GLOBAL("global_height", tfxEffect_global_height_index),
+	TFX_GRAPH_NAME_GLOBAL("global_weight", tfxEffect_global_weight_index),
+	TFX_GRAPH_NAME_GLOBAL("global_spin", tfxEffect_global_roll_spin_index),
+	TFX_GRAPH_NAME_GLOBAL("global_roll_spin", tfxEffect_global_roll_spin_index),
+	TFX_GRAPH_NAME_GLOBAL("global_pitch_spin", tfxEffect_global_pitch_spin_index),
+	TFX_GRAPH_NAME_GLOBAL("global_yaw_spin", tfxEffect_global_yaw_spin_index),
+	TFX_GRAPH_NAME_GLOBAL("global_stretch", tfxEffect_global_stretch_index),
+	TFX_GRAPH_NAME_GLOBAL("global_overall_scale", tfxEffect_global_overall_scale_index),
+	TFX_GRAPH_NAME_GLOBAL("global_overal_scale", tfxEffect_global_overall_scale_index),
+	TFX_GRAPH_NAME_GLOBAL("global_intensity", tfxEffect_global_intensity_index),
+	TFX_GRAPH_NAME_GLOBAL("global_splatter", tfxEffect_global_splatter_index),
+	TFX_GRAPH_NAME_GLOBAL("global_emitter_width", tfxEffect_global_emitter_width_index),
+	TFX_GRAPH_NAME_GLOBAL("global_emitter_height", tfxEffect_global_emitter_height_index),
+	TFX_GRAPH_NAME_GLOBAL("global_emitter_depth", tfxEffect_global_emitter_depth_index),
+	TFX_GRAPH_NAME_GLOBAL("global_hue", tfxEffect_global_hue_index),
+
+	//Emitter graphs (with legacy unprefixed aliases) and shared ribbon counterparts
+	TFX_GRAPH_NAME_EMITTER_AND_RIBBON("base_life", tfxEmitter_base_life_index, tfxRibbon_base_life_index),
+	TFX_GRAPH_NAME_EMITTER_AND_RIBBON("base_amount", tfxEmitter_base_amount_index, tfxRibbon_base_amount_index),
+	TFX_GRAPH_NAME_EMITTER("base_velocity", tfxEmitter_base_velocity_index),
+	TFX_GRAPH_NAME_EMITTER_AND_RIBBON("base_width", tfxEmitter_base_width_index, tfxRibbon_base_width_index),
+	TFX_GRAPH_NAME_EMITTER("base_height", tfxEmitter_base_height_index),
+	TFX_GRAPH_NAME_EMITTER("base_weight", tfxEmitter_base_weight_index),
+	TFX_GRAPH_NAME_EMITTER("base_spin", tfxEmitter_base_roll_spin_index),
+	TFX_GRAPH_NAME_EMITTER("base_roll_spin", tfxEmitter_base_roll_spin_index),
+	TFX_GRAPH_NAME_EMITTER("base_pitch_spin", tfxEmitter_base_pitch_spin_index),
+	TFX_GRAPH_NAME_EMITTER("base_yaw_spin", tfxEmitter_base_yaw_spin_index),
+	TFX_GRAPH_NAME_EMITTER_AND_RIBBON("variation_life", tfxEmitter_variation_life_index, tfxRibbon_variation_life_index),
+	TFX_GRAPH_NAME_EMITTER_AND_RIBBON("variation_amount", tfxEmitter_variation_amount_index, tfxRibbon_variation_amount_index),
+	TFX_GRAPH_NAME_EMITTER("variation_velocity", tfxEmitter_variation_velocity_index),
+	TFX_GRAPH_NAME_EMITTER_AND_RIBBON("variation_width", tfxEmitter_variation_width_index, tfxRibbon_variation_width_index),
+	TFX_GRAPH_NAME_EMITTER("variation_height", tfxEmitter_variation_height_index),
+	TFX_GRAPH_NAME_EMITTER("variation_path_trajectory_scale", tfxEmitter_variation_path_trajectory_scale_index),
+	TFX_GRAPH_NAME_EMITTER("variation_weight", tfxEmitter_variation_weight_index),
+	TFX_GRAPH_NAME_EMITTER("variation_spin", tfxEmitter_variation_roll_spin_index),
+	TFX_GRAPH_NAME_EMITTER("variation_roll_spin", tfxEmitter_variation_roll_spin_index),
+	TFX_GRAPH_NAME_EMITTER("variation_pitch_spin", tfxEmitter_variation_pitch_spin_index),
+	TFX_GRAPH_NAME_EMITTER("variation_yaw_spin", tfxEmitter_variation_yaw_spin_index),
+	TFX_GRAPH_NAME_EMITTER("variation_noise_resolution", tfxEmitter_variation_noise_resolution_index),
+	TFX_GRAPH_NAME_EMITTER("variation_motion_randomness", tfxEmitter_variation_motion_randomness_index),
+	TFX_GRAPH_NAME_EMITTER("overtime_velocity", tfxEmitter_overtime_velocity_index),
+	TFX_GRAPH_NAME_EMITTER_AND_RIBBON("overtime_width", tfxEmitter_overtime_width_index, tfxRibbon_overtime_width_index),
+	TFX_GRAPH_NAME_EMITTER("overtime_height", tfxEmitter_overtime_height_index),
+	TFX_GRAPH_NAME_RAW("overtime_scale", tfxEmitter_overtime_width_index, tfxGraphName_plain | tfxGraphName_emitter),
+	TFX_GRAPH_NAME_EMITTER("overtime_weight", tfxEmitter_overtime_weight_index),
+	TFX_GRAPH_NAME_EMITTER("overtime_spin", tfxEmitter_overtime_roll_spin_index),
+	TFX_GRAPH_NAME_EMITTER("overtime_roll_spin", tfxEmitter_overtime_roll_spin_index),
+	TFX_GRAPH_NAME_EMITTER("overtime_pitch_spin", tfxEmitter_overtime_pitch_spin_index),
+	TFX_GRAPH_NAME_EMITTER("overtime_yaw_spin", tfxEmitter_overtime_yaw_spin_index),
+	TFX_GRAPH_NAME_EMITTER("overtime_stretch", tfxEmitter_overtime_stretch_index),
+	TFX_GRAPH_NAME_EMITTER_AND_RIBBON("overtime_red", tfxEmitter_overtime_red_index, tfxRibbon_overtime_red_index),
+	TFX_GRAPH_NAME_EMITTER_AND_RIBBON("overtime_green", tfxEmitter_overtime_green_index, tfxRibbon_overtime_green_index),
+	TFX_GRAPH_NAME_EMITTER_AND_RIBBON("overtime_blue", tfxEmitter_overtime_blue_index, tfxRibbon_overtime_blue_index),
+	TFX_GRAPH_NAME_EMITTER_AND_RIBBON("overtime_opacity", tfxEmitter_overtime_blendfactor_index, tfxRibbon_overtime_blendfactor_index),
+	TFX_GRAPH_NAME_EMITTER_AND_RIBBON("overtime_blendfactor", tfxEmitter_overtime_blendfactor_index, tfxRibbon_overtime_blendfactor_index),
+	TFX_GRAPH_NAME_EMITTER_AND_RIBBON("overtime_intensity", tfxEmitter_overtime_intensity_index, tfxRibbon_overtime_intensity_index),
+	TFX_GRAPH_NAME_EMITTER_AND_RIBBON("overtime_alpha_sharpness", tfxEmitter_overtime_alpha_sharpness_index, tfxRibbon_overtime_alpha_sharpness_index),
+	TFX_GRAPH_NAME_EMITTER_AND_RIBBON("overtime_curved_alpha", tfxEmitter_overtime_curved_alpha_index, tfxRibbon_overtime_curved_alpha_index),
+	TFX_GRAPH_NAME_EMITTER_AND_RIBBON("overtime_gradient_mapper", tfxEmitter_overtime_gradient_mapper_index, tfxRibbon_overtime_gradient_mapper_index),
+	TFX_GRAPH_NAME_EMITTER_AND_RIBBON("overtime_heat_response", tfxEmitter_overtime_heat_response_index, tfxRibbon_overtime_heat_response_index),
+	TFX_GRAPH_NAME_EMITTER("overtime_velocity_turbulance", tfxEmitter_overtime_velocity_turbulance_index),
+	TFX_GRAPH_NAME_EMITTER("overtime_velocity_adjuster", tfxEmitter_overtime_velocity_adjuster_index),
+	TFX_GRAPH_NAME_EMITTER("overtime_noise_resolution", tfxEmitter_overtime_noise_resolution_index),
+	TFX_GRAPH_NAME_EMITTER("overtime_motion_randomness", tfxEmitter_overtime_motion_randomness_index),
+	TFX_GRAPH_NAME_EMITTER("factor_life", tfxEmitter_factor_life_index),
+	TFX_GRAPH_NAME_EMITTER("factor_velocity", tfxEmitter_factor_velocity_index),
+	TFX_GRAPH_NAME_EMITTER("factor_size", tfxEmitter_factor_size_index),
+	TFX_GRAPH_NAME_EMITTER("factor_intensity", tfxEmitter_factor_intensity_index),
+
+	//Prefixed-only emitter graphs (no unprefixed legacy entry)
+	TFX_GRAPH_NAME_EMITTER_PREFIXED("property_emission_pitch", tfxEmitter_property_emission_pitch_index),
+	TFX_GRAPH_NAME_EMITTER_PREFIXED("property_emission_yaw", tfxEmitter_property_emission_yaw_index),
+	TFX_GRAPH_NAME_EMITTER_PREFIXED("property_emission_range", tfxEmitter_property_emission_range_index),
+	TFX_GRAPH_NAME_EMITTER_AND_RIBBON_PREFIXED("property_splatter", tfxEmitter_property_splatter_index, tfxRibbon_property_splatter_index),
+	TFX_GRAPH_NAME_EMITTER_AND_RIBBON_PREFIXED("property_emitter_width", tfxEmitter_property_width_index, tfxRibbon_property_width_index),
+	TFX_GRAPH_NAME_EMITTER_AND_RIBBON_PREFIXED("property_emitter_height", tfxEmitter_property_height_index, tfxRibbon_property_height_index),
+	TFX_GRAPH_NAME_EMITTER_AND_RIBBON_PREFIXED("property_emitter_depth", tfxEmitter_property_depth_index, tfxRibbon_property_depth_index),
+	TFX_GRAPH_NAME_EMITTER_AND_RIBBON_PREFIXED("property_extrusion", tfxEmitter_property_extrusion_index, tfxRibbon_property_extrusion_index),
+	TFX_GRAPH_NAME_EMITTER_AND_RIBBON_PREFIXED("property_arc_size", tfxEmitter_property_arc_size_index, tfxRibbon_property_arc_size_index),
+	TFX_GRAPH_NAME_EMITTER_AND_RIBBON_PREFIXED("property_arc_offset", tfxEmitter_property_arc_offset_index, tfxRibbon_property_arc_offset_index),
+	TFX_GRAPH_NAME_EMITTER_AND_RIBBON_PREFIXED("overtime_hue", tfxEmitter_overtime_hue_index, tfxRibbon_overtime_hue_index),
+	TFX_GRAPH_NAME_EMITTER_AND_RIBBON_PREFIXED("lod_amount", tfxEmitter_lod_amount_index, tfxRibbon_lod_amount_index),
+	TFX_GRAPH_NAME_EMITTER_AND_RIBBON_PREFIXED("lod_size", tfxEmitter_lod_size_index, tfxRibbon_lod_size_index),
+
+	//Ribbon-only graphs (clip_start/clip_end are pre version 4 names converted by tfx__migrate_ribbon_clip_graphs)
+	TFX_GRAPH_NAME_RIBBON("overtime_overall_scale", tfxRibbon_overtime_overall_scale_index),
+	TFX_GRAPH_NAME_RIBBON("overtime_overal_scale", tfxRibbon_overtime_overall_scale_index),
+	TFX_GRAPH_NAME_RIBBON("overtime_uv_offset_y", tfxRibbon_overtime_uv_offset_y_index),
+	TFX_GRAPH_NAME_RIBBON("overtime_uv_scale_y", tfxRibbon_overtime_uv_scale_y_index),
+	TFX_GRAPH_NAME_RIBBON("overlength_intensity", tfxRibbon_overlength_intensity_index),
+	TFX_GRAPH_NAME_RIBBON("overlength_alpha_sharpness", tfxRibbon_overlength_alpha_sharpness_index),
+	TFX_GRAPH_NAME_RIBBON("overlength_curved_alpha", tfxRibbon_overlength_curved_alpha_index),
+	TFX_GRAPH_NAME_RIBBON("overlength_gradient_map", tfxRibbon_overlength_gradient_map_index),
+	TFX_GRAPH_NAME_RIBBON("overlength_width", tfxRibbon_overlength_width_index),
+	TFX_GRAPH_NAME_RIBBON("overlength_fixed_angle", tfxRibbon_overlength_fixed_angle_index),
+	TFX_GRAPH_NAME_RIBBON("overlength_morph_bias", tfxRibbon_overlength_morph_bias_index),
+	TFX_GRAPH_NAME_RIBBON("overtime_clip_offset", tfxRibbon_overtime_clip_offset_index),
+	TFX_GRAPH_NAME_RIBBON("overtime_clip_size", tfxRibbon_overtime_clip_size_index),
+	TFX_GRAPH_NAME_RIBBON("overtime_morph_amount", tfxRibbon_overtime_morph_amount_index),
+	TFX_GRAPH_NAME_RIBBON("overtime_noise_amount", tfxRibbon_overtime_noise_amount_index),
+	TFX_GRAPH_NAME_RIBBON("overtime_noise_scroll", tfxRibbon_overtime_noise_scroll_index),
+	TFX_GRAPH_NAME_RIBBON("overlength_noise_envelope", tfxRibbon_overlength_noise_envelope_index),
+	TFX_GRAPH_NAME_RIBBON("overtime_lag_amount", tfxRibbon_overtime_lag_amount_index),
+	TFX_GRAPH_NAME_RIBBON("overlength_lag_profile", tfxRibbon_overlength_lag_profile_index),
+	TFX_GRAPH_NAME_RIBBON("overlength_hue", tfxRibbon_overlength_hue_index),
+	TFX_GRAPH_NAME_RIBBON("overtime_clip_start", tfxRibbon_overtime_clip_offset_index),
+	TFX_GRAPH_NAME_RIBBON("overtime_clip_end", tfxRibbon_overtime_clip_size_index),
+
+	//Transform graphs
+	TFX_GRAPH_NAME_TRANSFORM("transform_roll", tfxTransform_roll_index),
+	TFX_GRAPH_NAME_TRANSFORM("transform_pitch", tfxTransform_pitch_index),
+	TFX_GRAPH_NAME_TRANSFORM("transform_yaw", tfxTransform_yaw_index),
+	TFX_GRAPH_NAME_RAW("property_emitter_roll", tfxTransform_roll_index, tfxGraphName_plain),
+	TFX_GRAPH_NAME_RAW("property_emitter_pitch", tfxTransform_pitch_index, tfxGraphName_plain),
+	TFX_GRAPH_NAME_RAW("property_emitter_yaw", tfxTransform_yaw_index, tfxGraphName_plain),
+	TFX_GRAPH_NAME_TRANSFORM("transform_translate_x", tfxTransform_translate_x_index),
+	TFX_GRAPH_NAME_TRANSFORM("transform_translate_y", tfxTransform_translate_y_index),
+	TFX_GRAPH_NAME_TRANSFORM("transform_translate_z", tfxTransform_translate_z_index),
+	TFX_GRAPH_NAME_TRANSFORM("keyframe_translate_x", tfxTransform_translate_x_index),
+	TFX_GRAPH_NAME_TRANSFORM("keyframe_translate_y", tfxTransform_translate_y_index),
+	TFX_GRAPH_NAME_TRANSFORM("keyframe_translate_z", tfxTransform_translate_z_index),
+
+	//Indexes into a force's own graph list; tfx__force_graph_name_to_slot strips the _N slot suffix before lookup
+	TFX_GRAPH_NAME_RAW("force_wave", tfxForce_profile_index, tfxGraphName_plain),
+
+	//Dictionary-only legacy keys
+	TFX_GRAPH_NAME_RAW("overtime_red_hint", 0, tfxGraphName_dictionary_attribute),
+	TFX_GRAPH_NAME_RAW("overtime_green_hint", 0, tfxGraphName_dictionary_attribute),
+	TFX_GRAPH_NAME_RAW("overtime_blue_hint", 0, tfxGraphName_dictionary_attribute),
+	TFX_GRAPH_NAME_RAW("overtime_blendfactor_hint", 0, tfxGraphName_dictionary_attribute),
+	TFX_GRAPH_NAME_RAW("propery_emitter_roll", 0, tfxGraphName_dictionary_transform),
+	TFX_GRAPH_NAME_RAW("propery_emitter_pitch", 0, tfxGraphName_dictionary_transform),
+	TFX_GRAPH_NAME_RAW("propery_emitter_yaw", 0, tfxGraphName_dictionary_transform),
+};
+
+#undef TFX_GRAPH_NAME_GLOBAL
+#undef TFX_GRAPH_NAME_EMITTER
+#undef TFX_GRAPH_NAME_EMITTER_PREFIXED
+#undef TFX_GRAPH_NAME_EMITTER_AND_RIBBON
+#undef TFX_GRAPH_NAME_EMITTER_AND_RIBBON_PREFIXED
+#undef TFX_GRAPH_NAME_RIBBON
+#undef TFX_GRAPH_NAME_TRANSFORM
+#undef TFX_GRAPH_NAME_RAW
+
+static const tfxU32 tfx__graph_name_entry_count = (tfxU32)(sizeof(tfx__graph_name_entries) / sizeof(tfx__graph_name_entries[0]));
+
 void tfx__initialise_graph_indexes() {
 	TFX_ASSERT(tfxStore);	//Don't call this function directly, just call InitialseTimelineFX
-	//These are for converting properties in a save file to an index to find the right graph in a lookup table
-	tfxStore->graph_indexes.Insert("global_life", tfxEffect_global_life_index);
-	tfxStore->graph_indexes.Insert("global_amount", tfxEffect_global_amount_index);
-	tfxStore->graph_indexes.Insert("global_velocity", tfxEffect_global_velocity_index);
-	tfxStore->graph_indexes.Insert("global_noise", tfxEffect_global_noise_index);
-	tfxStore->graph_indexes.Insert("global_width", tfxEffect_global_width_index);
-	tfxStore->graph_indexes.Insert("global_height", tfxEffect_global_height_index);
-	tfxStore->graph_indexes.Insert("global_weight", tfxEffect_global_weight_index);
-	tfxStore->graph_indexes.Insert("global_spin", tfxEffect_global_roll_spin_index);
-	tfxStore->graph_indexes.Insert("global_roll_spin", tfxEffect_global_roll_spin_index);
-	tfxStore->graph_indexes.Insert("global_pitch_spin", tfxEffect_global_pitch_spin_index);
-	tfxStore->graph_indexes.Insert("global_yaw_spin", tfxEffect_global_yaw_spin_index);
-	tfxStore->graph_indexes.Insert("global_stretch", tfxEffect_global_stretch_index);
-	tfxStore->graph_indexes.Insert("global_overall_scale", tfxEffect_global_overall_scale_index);
-	//files spelled this "overal/global_overall_scale", tfxAttributeGraph);
-	tfxStore->graph_indexes.Insert("global_overal_scale", tfxEffect_global_overall_scale_index);
-	tfxStore->graph_indexes.Insert("global_intensity", tfxEffect_global_intensity_index);
-	tfxStore->graph_indexes.Insert("global_splatter", tfxEffect_global_splatter_index);
-	tfxStore->graph_indexes.Insert("global_emitter_width", tfxEffect_global_emitter_width_index);
-	tfxStore->graph_indexes.Insert("global_emitter_height", tfxEffect_global_emitter_height_index);
-	tfxStore->graph_indexes.Insert("global_emitter_depth", tfxEffect_global_emitter_depth_index);
-	tfxStore->graph_indexes.Insert("global_hue", tfxEffect_global_hue_index);
-
-	//Legacy entries before ribbons were introduced. Can be removed at some point.
-	tfxStore->graph_indexes.Insert("base_life", tfxEmitter_base_life_index);
-	tfxStore->graph_indexes.Insert("base_amount", tfxEmitter_base_amount_index);
-	tfxStore->graph_indexes.Insert("base_velocity", tfxEmitter_base_velocity_index);
-	tfxStore->graph_indexes.Insert("base_width", tfxEmitter_base_width_index);
-	tfxStore->graph_indexes.Insert("base_height", tfxEmitter_base_height_index);
-	tfxStore->graph_indexes.Insert("base_weight", tfxEmitter_base_weight_index);
-	tfxStore->graph_indexes.Insert("base_spin", tfxEmitter_base_roll_spin_index);
-	tfxStore->graph_indexes.Insert("base_roll_spin", tfxEmitter_base_roll_spin_index);
-	tfxStore->graph_indexes.Insert("base_pitch_spin", tfxEmitter_base_pitch_spin_index);
-	tfxStore->graph_indexes.Insert("base_yaw_spin", tfxEmitter_base_yaw_spin_index);
-
-	tfxStore->graph_indexes.Insert("variation_life", tfxEmitter_variation_life_index);
-	tfxStore->graph_indexes.Insert("variation_amount", tfxEmitter_variation_amount_index);
-	tfxStore->graph_indexes.Insert("variation_velocity", tfxEmitter_variation_velocity_index);
-	tfxStore->graph_indexes.Insert("variation_width", tfxEmitter_variation_width_index);
-	tfxStore->graph_indexes.Insert("variation_height", tfxEmitter_variation_height_index);
-	tfxStore->graph_indexes.Insert("variation_path_trajectory_scale", tfxEmitter_variation_path_trajectory_scale_index);
-	tfxStore->graph_indexes.Insert("variation_weight", tfxEmitter_variation_weight_index);
-	tfxStore->graph_indexes.Insert("variation_spin", tfxEmitter_variation_roll_spin_index);
-	tfxStore->graph_indexes.Insert("variation_roll_spin", tfxEmitter_variation_roll_spin_index);
-	tfxStore->graph_indexes.Insert("variation_pitch_spin", tfxEmitter_variation_pitch_spin_index);
-	tfxStore->graph_indexes.Insert("variation_yaw_spin", tfxEmitter_variation_yaw_spin_index);
-	tfxStore->graph_indexes.Insert("variation_noise_resolution", tfxEmitter_variation_noise_resolution_index);
-	tfxStore->graph_indexes.Insert("variation_motion_randomness", tfxEmitter_variation_motion_randomness_index);
-
-	tfxStore->graph_indexes.Insert("overtime_velocity", tfxEmitter_overtime_velocity_index);
-	tfxStore->graph_indexes.Insert("overtime_width", tfxEmitter_overtime_width_index);
-	tfxStore->graph_indexes.Insert("overtime_height", tfxEmitter_overtime_height_index);
-	tfxStore->graph_indexes.Insert("overtime_scale", tfxEmitter_overtime_width_index);
-	tfxStore->graph_indexes.Insert("overtime_weight", tfxEmitter_overtime_weight_index);
-	tfxStore->graph_indexes.Insert("overtime_spin", tfxEmitter_overtime_roll_spin_index);
-	tfxStore->graph_indexes.Insert("overtime_roll_spin", tfxEmitter_overtime_roll_spin_index);
-	tfxStore->graph_indexes.Insert("overtime_pitch_spin", tfxEmitter_overtime_pitch_spin_index);
-	tfxStore->graph_indexes.Insert("overtime_yaw_spin", tfxEmitter_overtime_yaw_spin_index);
-	tfxStore->graph_indexes.Insert("overtime_stretch", tfxEmitter_overtime_stretch_index);
-	tfxStore->graph_indexes.Insert("overtime_red", tfxEmitter_overtime_red_index);
-	tfxStore->graph_indexes.Insert("overtime_green", tfxEmitter_overtime_green_index);
-	tfxStore->graph_indexes.Insert("overtime_blue", tfxEmitter_overtime_blue_index);
-	tfxStore->graph_indexes.Insert("overtime_opacity", tfxEmitter_overtime_blendfactor_index);    //Legacy
-	tfxStore->graph_indexes.Insert("overtime_blendfactor", tfxEmitter_overtime_blendfactor_index);
-	tfxStore->graph_indexes.Insert("overtime_intensity", tfxEmitter_overtime_intensity_index);
-	tfxStore->graph_indexes.Insert("overtime_alpha_sharpness", tfxEmitter_overtime_alpha_sharpness_index);
-	tfxStore->graph_indexes.Insert("overtime_curved_alpha", tfxEmitter_overtime_curved_alpha_index);
-	tfxStore->graph_indexes.Insert("overtime_gradient_mapper", tfxEmitter_overtime_gradient_mapper_index);
-	tfxStore->graph_indexes.Insert("overtime_heat_response", tfxEmitter_overtime_heat_response_index);
-	tfxStore->graph_indexes.Insert("overtime_velocity_turbulance", tfxEmitter_overtime_velocity_turbulance_index);
-	tfxStore->graph_indexes.Insert("overtime_velocity_adjuster", tfxEmitter_overtime_velocity_adjuster_index);
-	tfxStore->graph_indexes.Insert("overtime_noise_resolution", tfxEmitter_overtime_noise_resolution_index);
-	tfxStore->graph_indexes.Insert("overtime_motion_randomness", tfxEmitter_overtime_motion_randomness_index);
-
-	tfxStore->graph_indexes.Insert("factor_life", tfxEmitter_factor_life_index);
-	tfxStore->graph_indexes.Insert("factor_velocity", tfxEmitter_factor_velocity_index);
-	tfxStore->graph_indexes.Insert("factor_size", tfxEmitter_factor_size_index);
-	tfxStore->graph_indexes.Insert("factor_intensity", tfxEmitter_factor_intensity_index);
-	//End of legacy entries
-
-	tfxStore->graph_indexes.Insert("emitter_property_emission_pitch", tfxEmitter_property_emission_pitch_index);
-	tfxStore->graph_indexes.Insert("emitter_property_emission_yaw", tfxEmitter_property_emission_yaw_index);
-	tfxStore->graph_indexes.Insert("emitter_property_emission_range", tfxEmitter_property_emission_range_index);
-	tfxStore->graph_indexes.Insert("emitter_property_splatter", tfxEmitter_property_splatter_index);
-	tfxStore->graph_indexes.Insert("emitter_property_emitter_width", tfxEmitter_property_width_index);
-	tfxStore->graph_indexes.Insert("emitter_property_emitter_height", tfxEmitter_property_height_index);
-	tfxStore->graph_indexes.Insert("emitter_property_emitter_depth", tfxEmitter_property_depth_index);
-	tfxStore->graph_indexes.Insert("emitter_property_extrusion", tfxEmitter_property_extrusion_index);
-	tfxStore->graph_indexes.Insert("emitter_property_arc_size", tfxEmitter_property_arc_size_index);
-	tfxStore->graph_indexes.Insert("emitter_property_arc_offset", tfxEmitter_property_arc_offset_index);
-
-	tfxStore->graph_indexes.Insert("emitter_base_life", tfxEmitter_base_life_index);
-	tfxStore->graph_indexes.Insert("emitter_base_amount", tfxEmitter_base_amount_index);
-	tfxStore->graph_indexes.Insert("emitter_base_velocity", tfxEmitter_base_velocity_index);
-	tfxStore->graph_indexes.Insert("emitter_base_width", tfxEmitter_base_width_index);
-	tfxStore->graph_indexes.Insert("emitter_base_height", tfxEmitter_base_height_index);
-	tfxStore->graph_indexes.Insert("emitter_base_weight", tfxEmitter_base_weight_index);
-	tfxStore->graph_indexes.Insert("emitter_base_spin", tfxEmitter_base_roll_spin_index);
-	tfxStore->graph_indexes.Insert("emitter_base_roll_spin", tfxEmitter_base_roll_spin_index);
-	tfxStore->graph_indexes.Insert("emitter_base_pitch_spin", tfxEmitter_base_pitch_spin_index);
-	tfxStore->graph_indexes.Insert("emitter_base_yaw_spin", tfxEmitter_base_yaw_spin_index);
-
-	tfxStore->graph_indexes.Insert("emitter_variation_life", tfxEmitter_variation_life_index);
-	tfxStore->graph_indexes.Insert("emitter_variation_amount", tfxEmitter_variation_amount_index);
-	tfxStore->graph_indexes.Insert("emitter_variation_velocity", tfxEmitter_variation_velocity_index);
-	tfxStore->graph_indexes.Insert("emitter_variation_width", tfxEmitter_variation_width_index);
-	tfxStore->graph_indexes.Insert("emitter_variation_height", tfxEmitter_variation_height_index);
-	tfxStore->graph_indexes.Insert("emitter_variation_path_trajectory_scale", tfxEmitter_variation_path_trajectory_scale_index);
-	tfxStore->graph_indexes.Insert("emitter_variation_weight", tfxEmitter_variation_weight_index);
-	tfxStore->graph_indexes.Insert("emitter_variation_spin", tfxEmitter_variation_roll_spin_index);
-	tfxStore->graph_indexes.Insert("emitter_variation_roll_spin", tfxEmitter_variation_roll_spin_index);
-	tfxStore->graph_indexes.Insert("emitter_variation_pitch_spin", tfxEmitter_variation_pitch_spin_index);
-	tfxStore->graph_indexes.Insert("emitter_variation_yaw_spin", tfxEmitter_variation_yaw_spin_index);
-	tfxStore->graph_indexes.Insert("emitter_variation_noise_resolution", tfxEmitter_variation_noise_resolution_index);
-	tfxStore->graph_indexes.Insert("emitter_variation_motion_randomness", tfxEmitter_variation_motion_randomness_index);
-
-	tfxStore->graph_indexes.Insert("emitter_overtime_velocity", tfxEmitter_overtime_velocity_index);
-	tfxStore->graph_indexes.Insert("emitter_overtime_width", tfxEmitter_overtime_width_index);
-	tfxStore->graph_indexes.Insert("emitter_overtime_height", tfxEmitter_overtime_height_index);
-	tfxStore->graph_indexes.Insert("emitter_overtime_scale", tfxEmitter_overtime_width_index);
-	tfxStore->graph_indexes.Insert("emitter_overtime_weight", tfxEmitter_overtime_weight_index);
-	tfxStore->graph_indexes.Insert("emitter_overtime_spin", tfxEmitter_overtime_roll_spin_index);
-	tfxStore->graph_indexes.Insert("emitter_overtime_roll_spin", tfxEmitter_overtime_roll_spin_index);
-	tfxStore->graph_indexes.Insert("emitter_overtime_pitch_spin", tfxEmitter_overtime_pitch_spin_index);
-	tfxStore->graph_indexes.Insert("emitter_overtime_yaw_spin", tfxEmitter_overtime_yaw_spin_index);
-	tfxStore->graph_indexes.Insert("emitter_overtime_stretch", tfxEmitter_overtime_stretch_index);
-	tfxStore->graph_indexes.Insert("emitter_overtime_red", tfxEmitter_overtime_red_index);
-	tfxStore->graph_indexes.Insert("emitter_overtime_green", tfxEmitter_overtime_green_index);
-	tfxStore->graph_indexes.Insert("emitter_overtime_blue", tfxEmitter_overtime_blue_index);
-	tfxStore->graph_indexes.Insert("emitter_overtime_opacity", tfxEmitter_overtime_blendfactor_index);    //Legacy
-	tfxStore->graph_indexes.Insert("emitter_overtime_blendfactor", tfxEmitter_overtime_blendfactor_index);
-	tfxStore->graph_indexes.Insert("emitter_overtime_heat_response", tfxEmitter_overtime_heat_response_index);
-	tfxStore->graph_indexes.Insert("emitter_overtime_intensity", tfxEmitter_overtime_intensity_index);
-	tfxStore->graph_indexes.Insert("emitter_overtime_alpha_sharpness", tfxEmitter_overtime_alpha_sharpness_index);
-	tfxStore->graph_indexes.Insert("emitter_overtime_curved_alpha", tfxEmitter_overtime_curved_alpha_index);
-	tfxStore->graph_indexes.Insert("emitter_overtime_gradient_mapper", tfxEmitter_overtime_gradient_mapper_index);
-	tfxStore->graph_indexes.Insert("emitter_overtime_velocity_turbulance", tfxEmitter_overtime_velocity_turbulance_index);
-	tfxStore->graph_indexes.Insert("emitter_overtime_velocity_adjuster", tfxEmitter_overtime_velocity_adjuster_index);
-	tfxStore->graph_indexes.Insert("emitter_overtime_noise_resolution", tfxEmitter_overtime_noise_resolution_index);
-	tfxStore->graph_indexes.Insert("emitter_overtime_motion_randomness", tfxEmitter_overtime_motion_randomness_index);
-	tfxStore->graph_indexes.Insert("emitter_overtime_hue", tfxEmitter_overtime_hue_index);
-	tfxStore->graph_indexes.Insert("emitter_lod_amount", tfxEmitter_lod_amount_index);
-	tfxStore->graph_indexes.Insert("emitter_lod_size", tfxEmitter_lod_size_index);
-
-	tfxStore->graph_indexes.Insert("emitter_factor_life", tfxEmitter_factor_life_index);
-	tfxStore->graph_indexes.Insert("emitter_factor_velocity", tfxEmitter_factor_velocity_index);
-	tfxStore->graph_indexes.Insert("emitter_factor_size", tfxEmitter_factor_size_index);
-	tfxStore->graph_indexes.Insert("emitter_factor_intensity", tfxEmitter_factor_intensity_index);
-
-	tfxStore->graph_indexes.Insert("ribbon_property_splatter", tfxRibbon_property_splatter_index);
-	tfxStore->graph_indexes.Insert("ribbon_property_emitter_width", tfxRibbon_property_width_index);
-	tfxStore->graph_indexes.Insert("ribbon_property_emitter_height", tfxRibbon_property_height_index);
-	tfxStore->graph_indexes.Insert("ribbon_property_emitter_depth", tfxRibbon_property_depth_index);
-	tfxStore->graph_indexes.Insert("ribbon_property_extrusion", tfxRibbon_property_extrusion_index);
-	tfxStore->graph_indexes.Insert("ribbon_property_arc_size", tfxRibbon_property_arc_size_index);
-	tfxStore->graph_indexes.Insert("ribbon_property_arc_offset", tfxRibbon_property_arc_offset_index);
-
-	tfxStore->graph_indexes.Insert("ribbon_base_life", tfxRibbon_base_life_index);
-	tfxStore->graph_indexes.Insert("ribbon_base_amount", tfxRibbon_base_amount_index);
-	tfxStore->graph_indexes.Insert("ribbon_base_width", tfxRibbon_base_width_index);
-
-	tfxStore->graph_indexes.Insert("ribbon_variation_life", tfxRibbon_variation_life_index);
-	tfxStore->graph_indexes.Insert("ribbon_variation_amount", tfxRibbon_variation_amount_index);
-	tfxStore->graph_indexes.Insert("ribbon_variation_width", tfxRibbon_variation_width_index);
-
-	tfxStore->graph_indexes.Insert("ribbon_overtime_width", tfxRibbon_overtime_width_index);
-	tfxStore->graph_indexes.Insert("ribbon_overtime_overall_scale", tfxRibbon_overtime_overall_scale_index);
-	//files spelled this "overal/global_overall_scale", tfxAttributeGraph);
-	tfxStore->graph_indexes.Insert("ribbon_overtime_overal_scale", tfxRibbon_overtime_overall_scale_index);
-	tfxStore->graph_indexes.Insert("ribbon_overtime_red", tfxRibbon_overtime_red_index);
-	tfxStore->graph_indexes.Insert("ribbon_overtime_green", tfxRibbon_overtime_green_index);
-	tfxStore->graph_indexes.Insert("ribbon_overtime_blue", tfxRibbon_overtime_blue_index);
-	tfxStore->graph_indexes.Insert("ribbon_overtime_opacity", tfxRibbon_overtime_blendfactor_index);    //Legacy
-	tfxStore->graph_indexes.Insert("ribbon_overtime_blendfactor", tfxRibbon_overtime_blendfactor_index);
-	tfxStore->graph_indexes.Insert("ribbon_overtime_heat_response", tfxRibbon_overtime_heat_response_index);
-	tfxStore->graph_indexes.Insert("ribbon_overtime_intensity", tfxRibbon_overtime_intensity_index);
-	tfxStore->graph_indexes.Insert("ribbon_overtime_alpha_sharpness", tfxRibbon_overtime_alpha_sharpness_index);
-	tfxStore->graph_indexes.Insert("ribbon_overtime_curved_alpha", tfxRibbon_overtime_curved_alpha_index);
-	tfxStore->graph_indexes.Insert("ribbon_overtime_gradient_mapper", tfxRibbon_overtime_gradient_mapper_index);
-
-	tfxStore->graph_indexes.Insert("ribbon_overtime_uv_offset_y", tfxRibbon_overtime_uv_offset_y_index);
-	tfxStore->graph_indexes.Insert("ribbon_overtime_uv_scale_y", tfxRibbon_overtime_uv_scale_y_index);
-
-	tfxStore->graph_indexes.Insert("ribbon_overlength_intensity", tfxRibbon_overlength_intensity_index);
-	tfxStore->graph_indexes.Insert("ribbon_overlength_alpha_sharpness", tfxRibbon_overlength_alpha_sharpness_index);
-	tfxStore->graph_indexes.Insert("ribbon_overlength_curved_alpha", tfxRibbon_overlength_curved_alpha_index);
-	tfxStore->graph_indexes.Insert("ribbon_overlength_gradient_map", tfxRibbon_overlength_gradient_map_index);
-	tfxStore->graph_indexes.Insert("ribbon_overlength_width", tfxRibbon_overlength_width_index);
-	tfxStore->graph_indexes.Insert("ribbon_overlength_fixed_angle", tfxRibbon_overlength_fixed_angle_index);
-	tfxStore->graph_indexes.Insert("ribbon_overlength_morph_bias", tfxRibbon_overlength_morph_bias_index);
-	tfxStore->graph_indexes.Insert("ribbon_overtime_clip_offset", tfxRibbon_overtime_clip_offset_index);
-	tfxStore->graph_indexes.Insert("ribbon_overtime_clip_size", tfxRibbon_overtime_clip_size_index);
-	tfxStore->graph_indexes.Insert("ribbon_overtime_morph_amount", tfxRibbon_overtime_morph_amount_index);
-	tfxStore->graph_indexes.Insert("ribbon_overtime_noise_amount", tfxRibbon_overtime_noise_amount_index);
-	tfxStore->graph_indexes.Insert("ribbon_overtime_noise_scroll", tfxRibbon_overtime_noise_scroll_index);
-	tfxStore->graph_indexes.Insert("ribbon_overlength_noise_envelope", tfxRibbon_overlength_noise_envelope_index);
-	tfxStore->graph_indexes.Insert("ribbon_overtime_lag_amount", tfxRibbon_overtime_lag_amount_index);
-	tfxStore->graph_indexes.Insert("ribbon_overlength_lag_profile", tfxRibbon_overlength_lag_profile_index);
-	tfxStore->graph_indexes.Insert("ribbon_overtime_hue", tfxRibbon_overtime_hue_index);
-	tfxStore->graph_indexes.Insert("ribbon_overlength_hue", tfxRibbon_overlength_hue_index);
-	tfxStore->graph_indexes.Insert("ribbon_lod_amount", tfxRibbon_lod_amount_index);
-	tfxStore->graph_indexes.Insert("ribbon_lod_size", tfxRibbon_lod_size_index);
-	//Pre version 4 names. The values they carry are converted by tfx__migrate_ribbon_clip_graphs
-	tfxStore->graph_indexes.Insert("ribbon_overtime_clip_start", tfxRibbon_overtime_clip_offset_index);
-	tfxStore->graph_indexes.Insert("ribbon_overtime_clip_end", tfxRibbon_overtime_clip_size_index);
-
-	tfxStore->graph_indexes.Insert("transform_roll", tfxTransform_roll_index);
-	tfxStore->graph_indexes.Insert("transform_pitch", tfxTransform_pitch_index);
-	tfxStore->graph_indexes.Insert("transform_yaw", tfxTransform_yaw_index);
-	tfxStore->graph_indexes.Insert("property_emitter_roll", tfxTransform_roll_index);
-	tfxStore->graph_indexes.Insert("property_emitter_pitch", tfxTransform_pitch_index);
-	tfxStore->graph_indexes.Insert("property_emitter_yaw", tfxTransform_yaw_index);
-	tfxStore->graph_indexes.Insert("transform_translate_x", tfxTransform_translate_x_index);
-	tfxStore->graph_indexes.Insert("transform_translate_y", tfxTransform_translate_y_index);
-	tfxStore->graph_indexes.Insert("transform_translate_z", tfxTransform_translate_z_index);
-	tfxStore->graph_indexes.Insert("keyframe_translate_x", tfxTransform_translate_x_index);
-	tfxStore->graph_indexes.Insert("keyframe_translate_y", tfxTransform_translate_y_index);
-	tfxStore->graph_indexes.Insert("keyframe_translate_z", tfxTransform_translate_z_index);
-	//Indexes into a force's own graph list, not the emitter's. The saved name carries the force slot as a
-	//suffix (force_wave_3), which tfx__force_graph_name_to_slot strips before this lookup, so adding a second
-	//force graph later means one more entry here and no change to the reader or the writer.
-	tfxStore->graph_indexes.Insert("force_wave", tfxForce_profile_index);
+	for (tfxU32 index = 0; index != tfx__graph_name_entry_count; ++index) {
+		const tfx_graph_name_entry_t &entry = tfx__graph_name_entries[index];
+		if (entry.flags & tfxGraphName_plain) {
+			tfxStore->graph_indexes.Insert(entry.name, entry.index);
+		}
+		if (entry.flags & tfxGraphName_emitter) {
+			tfx_str64_t prefixed;
+			prefixed.Setf("emitter_%s", entry.name);
+			tfxStore->graph_indexes.Insert(prefixed.c_str(), entry.index);
+		}
+		if (entry.flags & tfxGraphName_ribbon) {
+			tfx_str64_t prefixed;
+			prefixed.Setf("ribbon_%s", entry.name);
+			tfxStore->graph_indexes.Insert(prefixed.c_str(), entry.ribbon_index);
+		}
+	}
 }
+
+typedef enum {
+	tfxTemplatePropertyTarget_effect            = 1 << tfxEffectType,
+	tfxTemplatePropertyTarget_emitter           = 1 << tfxEmitterType,
+	tfxTemplatePropertyTarget_ribbon            = 1 << tfxRibbonType,
+	tfxTemplatePropertyTarget_emitter_or_ribbon = tfxTemplatePropertyTarget_emitter | tfxTemplatePropertyTarget_ribbon,
+	tfxTemplatePropertyTarget_all               = tfxTemplatePropertyTarget_effect | tfxTemplatePropertyTarget_emitter | tfxTemplatePropertyTarget_ribbon,
+	tfxTemplatePropertyTarget_path              = 1 << 8,	//Requires state_properties.path_attributes != tfxINVALID
+} tfx_template_property_target_bits;
+
+typedef enum {
+	tfxPropertyOwner_descriptor,        //tfx_effect_descriptor_t (includes state_properties)
+	tfxPropertyOwner_shared,            //tfx_shared_properties_t
+	tfxPropertyOwner_emitter,           //tfx_particle_emitter_properties_t
+	tfxPropertyOwner_gpu,               //tfx_gpu_particle_properties_t
+	tfxPropertyOwner_ribbon,            //tfx_ribbon_emitter_properties_t
+	tfxPropertyOwner_path,              //tfx_emitter_path_t (lazy-created on file load; must exist on template/read)
+	tfxPropertyOwner_sprite_data,       //tfx_sprite_data_settings_t
+	tfxPropertyOwner_preview_camera,    //tfx_preview_camera_settings_t
+	tfxPropertyOwner_color_ramps,       //tfx_graph_list_t::color_ramps
+} tfx_property_owner;
+
+typedef enum {
+	tfxPropertyType_direct,             //Plain field at offset (float/u32/int/u64/bool/enum)
+	tfxPropertyType_flag_bit,           //Single bit in tfxU32 flags at offset (bit_or_max = bit)
+	tfxPropertyType_lighting_unorm8,    //Packed unorm8 in tfxU32 lighting at offset (bit_or_max = bit shift)
+	tfxPropertyType_custom,             //Irregular read/write/clamp/migration cases
+} tfx_property_kind;
+
+typedef enum {
+	tfxPropertyFlag_none                      = 0,
+	tfxPropertyFlag_template                  = 1 << 0,	//Allowed in tfx_SetTemplateProperty
+	tfxPropertyFlag_load_only                 = 1 << 1,	//Not returned by tfx_GetDescriptorProperty / Print
+	tfxPropertyFlag_gpu_unshare               = 1 << 2,	//Template write unshares gpu_properties + bumps particle_properties_version
+	tfxPropertyFlag_rebuild_path              = 1 << 3,	//Template write calls tfx__build_path_nodes + bumps path->generation
+	tfxPropertyFlag_gpu_unsupported           = 1 << 4,	//Rejected on Run on GPU emitters when set true via template
+	tfxPropertyFlag_clamp_min_zero            = 1 << 5,	//Clamp float >= 0 on load and template
+	tfxPropertyFlag_clamp_min_zero_template   = 1 << 6,	//Clamp float >= 0 on template only
+	tfxPropertyFlag_clamp_min_one             = 1 << 7,	//Clamp u32 >= 1 on load and template
+	tfxPropertyFlag_clamp_min_one_template    = 1 << 8,	//Clamp float >= 1 on template only
+	tfxPropertyFlag_clamp_zero_to_one         = 1 << 9,	//Clamp float to [0, 1]
+	tfxPropertyFlag_clamp_negative_one_to_one = 1 << 10,	//Clamp float to [-1, 1]
+	tfxPropertyFlag_require_emitter           = 1 << 11,	//Descriptor field gated on effect->type == tfxEmitterType
+	tfxPropertyFlag_require_shared_load       = 1 << 12,	//Descriptor field gated on shared_properties during file load
+	tfxPropertyFlag_reset_on_bad_enum         = 1 << 13,	//File load resets out-of-range enum to 0
+	tfxPropertyFlag_inclusive_tip             = 1 << 14,	//Template uint range tip formats as 0..max-1 instead of less than max
+} tfx_property_flag_bits;
+typedef tfxU32 tfx_property_flags;
+
+typedef struct tfx_property_descriptor_s {
+	const char *name;
+	tfx_data_type type;
+	tfx_property_owner owner;
+	tfx_property_kind kind;
+	tfxU32 offset;                  //offsetof(OwnerStruct, field)
+	tfxU32 bit_or_max;              //Flag bit, lighting shift, or exclusive upper bound
+	tfxU32 target_mask;             //tfxTemplatePropertyTarget_* bitmask
+	tfx_property_flags flags;
+	const char *exclusive_sibling;  //Cleared when set true (or always evicted for emission_layout/ring)
+} tfx_property_descriptor_t;
+
+#define TFX_PROPERTY_FIELD(name, type, owner, owner_struct, field, max_value, target, flags) \
+	{ name, type, owner, tfxPropertyType_direct, (tfxU32)offsetof(owner_struct, field), (tfxU32)(max_value), (tfxU32)(target), (flags), nullptr }
+#define TFX_PROPERTY_FLAG(name, owner, owner_struct, field, bit, target, flags, sibling) \
+	{ name, tfxBool, owner, tfxPropertyType_flag_bit, (tfxU32)offsetof(owner_struct, field), (tfxU32)(bit), (tfxU32)(target), (flags), sibling }
+#define TFX_PROPERTY_LIGHTING(name, owner, owner_struct, field, shift, target, flags) \
+	{ name, tfxFloat, owner, tfxPropertyType_lighting_unorm8, (tfxU32)offsetof(owner_struct, field), (tfxU32)(shift), (tfxU32)(target), (flags), nullptr }
+#define TFX_PROPERTY_CUSTOM(name, type, owner, offset_value, bit_or_max, target, flags, sibling) \
+	{ name, type, owner, tfxPropertyType_custom, (tfxU32)(offset_value), (tfxU32)(bit_or_max), (tfxU32)(target), (flags), sibling }
+
+//Single table of every serialized descriptor property. Order defines tfx_PrintDescriptorProperties output.
+static const tfx_property_descriptor_t tfx__property_descriptors[] = {
+	TFX_PROPERTY_CUSTOM("name", tfxString, tfxPropertyOwner_descriptor, offsetof(tfx_effect_descriptor_t, name), 0, 0, tfxPropertyFlag_none, nullptr),
+
+	//Descriptor fields
+	TFX_PROPERTY_CUSTOM("sort_passes", tfxUInt, tfxPropertyOwner_descriptor, offsetof(tfx_effect_descriptor_t, sort_passes), 0, tfxTemplatePropertyTarget_effect, tfxPropertyFlag_template, nullptr),
+	TFX_PROPERTY_FIELD("warmup_time", tfxFloat, tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, warmup_time, 0, tfxTemplatePropertyTarget_effect, tfxPropertyFlag_template | tfxPropertyFlag_clamp_min_zero_template),
+	TFX_PROPERTY_CUSTOM("lod_distance_1", tfxFloat, tfxPropertyOwner_descriptor, offsetof(tfx_effect_descriptor_t, lod_distances), 0, tfxTemplatePropertyTarget_effect, tfxPropertyFlag_template, nullptr),
+	TFX_PROPERTY_CUSTOM("lod_distance_2", tfxFloat, tfxPropertyOwner_descriptor, offsetof(tfx_effect_descriptor_t, lod_distances) + sizeof(float), 0, tfxTemplatePropertyTarget_effect, tfxPropertyFlag_template, nullptr),
+	TFX_PROPERTY_CUSTOM("lod_distance_3", tfxFloat, tfxPropertyOwner_descriptor, offsetof(tfx_effect_descriptor_t, lod_distances) + sizeof(float) * 2, 0, tfxTemplatePropertyTarget_effect, tfxPropertyFlag_template, nullptr),
+	TFX_PROPERTY_FIELD("noise_base_offset_range", tfxFloat, tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, noise_base_offset_range, 0, tfxTemplatePropertyTarget_effect, tfxPropertyFlag_template | tfxPropertyFlag_clamp_min_zero),
+	TFX_PROPERTY_FIELD("emitter_handle_x", tfxFloat, tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, emitter_handle.x, 0, tfxTemplatePropertyTarget_emitter_or_ribbon, tfxPropertyFlag_template),
+	TFX_PROPERTY_FIELD("emitter_handle_y", tfxFloat, tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, emitter_handle.y, 0, tfxTemplatePropertyTarget_emitter_or_ribbon, tfxPropertyFlag_template),
+	TFX_PROPERTY_FIELD("emitter_handle_z", tfxFloat, tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, emitter_handle.z, 0, tfxTemplatePropertyTarget_emitter_or_ribbon, tfxPropertyFlag_template),
+	TFX_PROPERTY_FIELD("delay_spawning", tfxFloat, tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, state_properties.delay_spawning, 0, tfxTemplatePropertyTarget_emitter_or_ribbon, tfxPropertyFlag_template | tfxPropertyFlag_clamp_min_zero_template | tfxPropertyFlag_require_shared_load),
+	TFX_PROPERTY_FIELD("loop_length", tfxFloat, tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, state_properties.loop_length, 0, tfxTemplatePropertyTarget_all, tfxPropertyFlag_template | tfxPropertyFlag_clamp_min_zero),
+	TFX_PROPERTY_FIELD("image_end_frame", tfxFloat, tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, state_properties.end_frame, 0, 0, tfxPropertyFlag_require_shared_load),
+	TFX_PROPERTY_CUSTOM("color_interpolation_mode", tfxSInt, tfxPropertyOwner_color_ramps, offsetof(tfx_color_ramp_t, interpolation_mode), tfxColorInterpolation_max, tfxTemplatePropertyTarget_emitter_or_ribbon, tfxPropertyFlag_template, nullptr),
+
+	//Effect flags
+	TFX_PROPERTY_FLAG("global_uniform_size", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, effect_flags, tfxEffectPropertyFlags_global_uniform_size, tfxTemplatePropertyTarget_effect, tfxPropertyFlag_template, nullptr),
+	TFX_PROPERTY_FLAG("draw_order_by_age", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, effect_flags, tfxEffectPropertyFlags_age_order, tfxTemplatePropertyTarget_effect, tfxPropertyFlag_template, "draw_order_by_depth"),
+	TFX_PROPERTY_FLAG("draw_order_by_depth", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, effect_flags, tfxEffectPropertyFlags_depth_draw_order, tfxTemplatePropertyTarget_effect, tfxPropertyFlag_template, "draw_order_by_age"),
+	TFX_PROPERTY_FLAG("guaranteed_draw_order", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, effect_flags, tfxEffectPropertyFlags_guaranteed_order, tfxTemplatePropertyTarget_effect, tfxPropertyFlag_template, nullptr),
+	TFX_PROPERTY_FLAG("include_in_sprite_data_export", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, effect_flags, tfxEffectPropertyFlags_include_in_sprite_data_export, 0, tfxPropertyFlag_none, nullptr),
+	TFX_PROPERTY_FLAG("user_spawn_locations", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, effect_flags, tfxEffectPropertyFlags_user_spawn_locations, tfxTemplatePropertyTarget_effect, tfxPropertyFlag_template, nullptr),
+	TFX_PROPERTY_FLAG("lod", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, effect_flags, tfxEffectPropertyFlags_lod, tfxTemplatePropertyTarget_effect, tfxPropertyFlag_template, nullptr),
+
+	//Shared flags
+	TFX_PROPERTY_FLAG("random_color", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, state_properties.shared_flags, tfxSharedEmitterPropertyFlags_random_color, tfxTemplatePropertyTarget_emitter_or_ribbon, tfxPropertyFlag_template, nullptr),
+	TFX_PROPERTY_FLAG("exclude_from_global_hue", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, state_properties.shared_flags, tfxSharedEmitterPropertyFlags_exclude_from_hue_adjustments, tfxTemplatePropertyTarget_emitter_or_ribbon, tfxPropertyFlag_template, nullptr),
+	TFX_PROPERTY_FLAG("relative_position", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, state_properties.shared_flags, tfxSharedEmitterPropertyFlags_relative_position, tfxTemplatePropertyTarget_emitter_or_ribbon, tfxPropertyFlag_template, nullptr),
+	TFX_PROPERTY_FLAG("hidden", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, state_properties.shared_flags, tfxSharedEmitterPropertyFlags_hidden, 0, tfxPropertyFlag_none, nullptr),
+	TFX_PROPERTY_FLAG("single", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, state_properties.shared_flags, tfxSharedEmitterPropertyFlags_single, tfxTemplatePropertyTarget_emitter_or_ribbon, tfxPropertyFlag_template, nullptr),
+	TFX_PROPERTY_FLAG("spawn_on_grid", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, state_properties.shared_flags, tfxSharedEmitterPropertyFlags_spawn_on_grid, tfxTemplatePropertyTarget_emitter_or_ribbon, tfxPropertyFlag_template, nullptr),
+	TFX_PROPERTY_FLAG("grid_spawn_clockwise", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, state_properties.shared_flags, tfxSharedEmitterPropertyFlags_grid_spawn_clockwise, tfxTemplatePropertyTarget_emitter_or_ribbon, tfxPropertyFlag_template, nullptr),
+	TFX_PROPERTY_FLAG("fill_area", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, state_properties.shared_flags, tfxSharedEmitterPropertyFlags_fill_area, tfxTemplatePropertyTarget_emitter_or_ribbon, tfxPropertyFlag_template, nullptr),
+	TFX_PROPERTY_FLAG("grid_spawn_random", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, state_properties.shared_flags, tfxSharedEmitterPropertyFlags_grid_spawn_random, tfxTemplatePropertyTarget_emitter_or_ribbon, tfxPropertyFlag_template, nullptr),
+	TFX_PROPERTY_FLAG("uniform_distribution", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, state_properties.shared_flags, tfxSharedEmitterPropertyFlags_uniform_distribution, tfxTemplatePropertyTarget_emitter_or_ribbon, tfxPropertyFlag_template, nullptr),
+	TFX_PROPERTY_FLAG("emitter_handle_auto_center", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, state_properties.shared_flags, tfxSharedEmitterPropertyFlags_emitter_handle_auto_center, tfxTemplatePropertyTarget_emitter_or_ribbon, tfxPropertyFlag_template, nullptr),
+	TFX_PROPERTY_FLAG("image_reverse_animation", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, state_properties.shared_flags, tfxSharedEmitterPropertyFlags_reverse_animation, tfxTemplatePropertyTarget_emitter_or_ribbon, tfxPropertyFlag_template, nullptr),
+	TFX_PROPERTY_FLAG("image_play_once", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, state_properties.shared_flags, tfxSharedEmitterPropertyFlags_play_once, tfxTemplatePropertyTarget_emitter_or_ribbon, tfxPropertyFlag_template, nullptr),
+	TFX_PROPERTY_FLAG("image_animate", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, state_properties.shared_flags, tfxSharedEmitterPropertyFlags_animate, tfxTemplatePropertyTarget_emitter_or_ribbon, tfxPropertyFlag_template, nullptr),
+	TFX_PROPERTY_FLAG("image_random_start_frame", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, state_properties.shared_flags, tfxSharedEmitterPropertyFlags_random_start_frame, tfxTemplatePropertyTarget_emitter_or_ribbon, tfxPropertyFlag_template, nullptr),
+	TFX_PROPERTY_FLAG("spawn_location_source", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, state_properties.shared_flags, tfxSharedEmitterPropertyFlags_spawn_location_source, tfxTemplatePropertyTarget_emitter_or_ribbon, tfxPropertyFlag_template, nullptr),
+	TFX_PROPERTY_FLAG("use_color_hint", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, state_properties.shared_flags, tfxSharedEmitterPropertyFlags_use_color_hint, tfxTemplatePropertyTarget_emitter_or_ribbon, tfxPropertyFlag_template, nullptr),
+
+	//Emitter property flags
+	TFX_PROPERTY_FLAG("run_on_gpu", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, state_properties.property_flags, tfxEmitterPropertyFlags_run_on_gpu, 0, tfxPropertyFlag_none, nullptr),
+	TFX_PROPERTY_FLAG("relative_angle", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, state_properties.property_flags, tfxEmitterPropertyFlags_relative_angle, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template, nullptr),
+	TFX_PROPERTY_FLAG("match_amount_to_grid_points", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, state_properties.property_flags, tfxEmitterPropertyFlags_match_amount_to_grid_points, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template, nullptr),
+	TFX_PROPERTY_FLAG("wrap_single_sprite", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, state_properties.property_flags, tfxEmitterPropertyFlags_wrap_single_sprite, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template, nullptr),
+	TFX_PROPERTY_FLAG("area_open_ends", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, state_properties.property_flags, tfxEmitterPropertyFlags_area_open_ends, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template, nullptr),
+	TFX_PROPERTY_FLAG("edge_traversal", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, state_properties.property_flags, tfxEmitterPropertyFlags_edge_traversal, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template | tfxPropertyFlag_gpu_unsupported, nullptr),
+	TFX_PROPERTY_FLAG("base_uniform_size", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, state_properties.property_flags, tfxEmitterPropertyFlags_base_uniform_size, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template, nullptr),
+	TFX_PROPERTY_FLAG("lifetime_uniform_size", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, state_properties.property_flags, tfxEmitterPropertyFlags_lifetime_uniform_size, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template, nullptr),
+	TFX_PROPERTY_FLAG("use_spawn_ratio", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, state_properties.property_flags, tfxEmitterPropertyFlags_use_spawn_ratio, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template, nullptr),
+	TFX_PROPERTY_FLAG("alt_velocity_lifetime_sampling", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, state_properties.property_flags, tfxEmitterPropertyFlags_alt_velocity_lifetime_sampling, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template | tfxPropertyFlag_gpu_unsupported, nullptr),
+	TFX_PROPERTY_FLAG("alt_color_lifetime_sampling", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, state_properties.property_flags, tfxEmitterPropertyFlags_alt_color_lifetime_sampling, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template | tfxPropertyFlag_gpu_unsupported, nullptr),
+	TFX_PROPERTY_FLAG("alt_size_lifetime_sampling", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, state_properties.property_flags, tfxEmitterPropertyFlags_alt_size_lifetime_sampling, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template | tfxPropertyFlag_gpu_unsupported, nullptr),
+	TFX_PROPERTY_FLAG("use_path_as_trajectory", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, state_properties.property_flags, tfxEmitterPropertyFlags_use_path_as_trajectory, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template | tfxPropertyFlag_gpu_unsupported, nullptr),
+	TFX_PROPERTY_FLAG("orient_to_camera", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, state_properties.property_flags, tfxEmitterPropertyFlags_orient_to_camera, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template, nullptr),
+	TFX_PROPERTY_FLAG("enable_global_forces", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, state_properties.property_flags, tfxEmitterPropertyFlags_enable_global_forces, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template, nullptr),
+
+	//Ribbon flags
+	TFX_PROPERTY_CUSTOM("static_ribbon", tfxBool, tfxPropertyOwner_descriptor, offsetof(tfx_effect_descriptor_t, ribbon_flags), tfxRibbonPropertyFlags_static, 0, tfxPropertyFlag_none, nullptr),
+	TFX_PROPERTY_FLAG("ribbon_path_morph", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, ribbon_flags, tfxRibbonPropertyFlags_enable_morph, tfxTemplatePropertyTarget_ribbon, tfxPropertyFlag_template, nullptr),
+	TFX_PROPERTY_FLAG("ribbon_noise", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, ribbon_flags, tfxRibbonPropertyFlags_enable_noise, tfxTemplatePropertyTarget_ribbon, tfxPropertyFlag_template, nullptr),
+	TFX_PROPERTY_FLAG("ribbon_lag", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, ribbon_flags, tfxRibbonPropertyFlags_enable_lag, tfxTemplatePropertyTarget_ribbon, tfxPropertyFlag_template, nullptr),
+	TFX_PROPERTY_FLAG("ribbon_orient_to_surface_normal", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, ribbon_flags, tfxRibbonPropertyFlags_orient_to_surface_normal, tfxTemplatePropertyTarget_ribbon, tfxPropertyFlag_template, nullptr),
+
+	//Shared emitter properties
+	TFX_PROPERTY_FIELD("spawn_amount", tfxUInt, tfxPropertyOwner_shared, tfx_shared_properties_t, spawn_amount, 0, tfxTemplatePropertyTarget_emitter_or_ribbon, tfxPropertyFlag_template),
+	TFX_PROPERTY_FIELD("spawn_amount_variation", tfxUInt, tfxPropertyOwner_shared, tfx_shared_properties_t, spawn_amount_variation, 0, tfxTemplatePropertyTarget_emitter_or_ribbon, tfxPropertyFlag_template),
+	TFX_PROPERTY_CUSTOM("layer", tfxUInt, tfxPropertyOwner_shared, offsetof(tfx_shared_properties_t, layer), tfxLAYERS, tfxTemplatePropertyTarget_emitter_or_ribbon, tfxPropertyFlag_template, nullptr),
+	TFX_PROPERTY_FIELD("single_shot_limit", tfxUInt, tfxPropertyOwner_shared, tfx_shared_properties_t, single_shot_limit, 0, tfxTemplatePropertyTarget_emitter_or_ribbon, tfxPropertyFlag_template),
+	TFX_PROPERTY_FIELD("single_decay_amount", tfxUInt, tfxPropertyOwner_shared, tfx_shared_properties_t, single_decay_amount, 0, tfxTemplatePropertyTarget_emitter_or_ribbon, tfxPropertyFlag_template),
+	TFX_PROPERTY_FIELD("single_decay_time", tfxFloat, tfxPropertyOwner_shared, tfx_shared_properties_t, single_decay_time, 0, tfxTemplatePropertyTarget_emitter_or_ribbon, tfxPropertyFlag_template | tfxPropertyFlag_clamp_min_zero),
+	TFX_PROPERTY_FIELD("single_decay_shape", tfxFloat, tfxPropertyOwner_shared, tfx_shared_properties_t, single_decay_shape, 0, tfxTemplatePropertyTarget_emitter_or_ribbon, tfxPropertyFlag_template | tfxPropertyFlag_clamp_min_zero),
+	TFX_PROPERTY_FIELD("emission_type", tfxSInt, tfxPropertyOwner_shared, tfx_shared_properties_t, emission_type, 0, 0, tfxPropertyFlag_none),
+	TFX_PROPERTY_CUSTOM("grid_rows", tfxFloat, tfxPropertyOwner_shared, offsetof(tfx_shared_properties_t, grid_points.x), 0, tfxTemplatePropertyTarget_emitter_or_ribbon, tfxPropertyFlag_template, nullptr),
+	TFX_PROPERTY_FIELD("grid_columns", tfxFloat, tfxPropertyOwner_shared, tfx_shared_properties_t, grid_points.y, 0, tfxTemplatePropertyTarget_emitter_or_ribbon, tfxPropertyFlag_template | tfxPropertyFlag_clamp_min_one_template),
+	TFX_PROPERTY_FIELD("grid_depth", tfxFloat, tfxPropertyOwner_shared, tfx_shared_properties_t, grid_points.z, 0, tfxTemplatePropertyTarget_emitter_or_ribbon, tfxPropertyFlag_template | tfxPropertyFlag_clamp_min_one_template),
+	TFX_PROPERTY_FIELD("base_noise_step_x", tfxFloat, tfxPropertyOwner_shared, tfx_shared_properties_t, base_noise_step.x, 0, tfxTemplatePropertyTarget_emitter_or_ribbon, tfxPropertyFlag_template),
+	TFX_PROPERTY_FIELD("base_noise_step_y", tfxFloat, tfxPropertyOwner_shared, tfx_shared_properties_t, base_noise_step.y, 0, tfxTemplatePropertyTarget_emitter_or_ribbon, tfxPropertyFlag_template),
+	TFX_PROPERTY_FIELD("base_noise_step_z", tfxFloat, tfxPropertyOwner_shared, tfx_shared_properties_t, base_noise_step.z, 0, tfxTemplatePropertyTarget_emitter_or_ribbon, tfxPropertyFlag_template),
+	TFX_PROPERTY_FIELD("noise_offset_variation", tfxFloat, tfxPropertyOwner_shared, tfx_shared_properties_t, noise_offset_variation, 0, tfxTemplatePropertyTarget_emitter_or_ribbon, tfxPropertyFlag_template | tfxPropertyFlag_clamp_min_zero),
+	TFX_PROPERTY_CUSTOM("image_start_frame", tfxFloat, tfxPropertyOwner_shared, offsetof(tfx_shared_properties_t, start_frame), 0, tfxTemplatePropertyTarget_emitter_or_ribbon, tfxPropertyFlag_template, nullptr),
+	TFX_PROPERTY_FIELD("image_frame_rate", tfxFloat, tfxPropertyOwner_shared, tfx_shared_properties_t, frame_rate, 0, tfxTemplatePropertyTarget_emitter_or_ribbon, tfxPropertyFlag_template),
+	TFX_PROPERTY_FIELD("image_hash", tfxUInt64, tfxPropertyOwner_shared, tfx_shared_properties_t, image_hash, 0, 0, tfxPropertyFlag_none),
+	TFX_PROPERTY_FIELD("spawn_map_hash", tfxUInt64, tfxPropertyOwner_shared, tfx_shared_properties_t, spawn_map_hash, 0, 0, tfxPropertyFlag_none),
+	TFX_PROPERTY_FIELD("spawn_map_source_hash", tfxUInt64, tfxPropertyOwner_shared, tfx_shared_properties_t, spawn_map_source_hash, 0, 0, tfxPropertyFlag_none),
+	TFX_PROPERTY_FIELD("spawn_map_source_frame", tfxUInt, tfxPropertyOwner_shared, tfx_shared_properties_t, spawn_map_source_frame, 0, 0, tfxPropertyFlag_none),
+	TFX_PROPERTY_CUSTOM("spawn_map_resolution", tfxUInt, tfxPropertyOwner_shared, offsetof(tfx_shared_properties_t, spawn_map_resolution), 0, 0, tfxPropertyFlag_none, nullptr),
+	TFX_PROPERTY_CUSTOM("spawn_map_threshold", tfxUInt, tfxPropertyOwner_shared, offsetof(tfx_shared_properties_t, spawn_map_threshold), 0, 0, tfxPropertyFlag_none, nullptr),
+	TFX_PROPERTY_FIELD("spawn_map_channel", tfxUInt, tfxPropertyOwner_shared, tfx_shared_properties_t, spawn_map_channel, 0, 0, tfxPropertyFlag_none),
+	TFX_PROPERTY_FIELD("paired_emitter_hash", tfxUInt64, tfxPropertyOwner_shared, tfx_shared_properties_t, paired_emitter_hash, 0, 0, tfxPropertyFlag_none),
+
+	//Particle emitter properties
+	TFX_PROPERTY_FIELD("emission_divisions", tfxUInt, tfxPropertyOwner_emitter, tfx_particle_emitter_properties_t, emission_steps.divisions, 0, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template | tfxPropertyFlag_clamp_min_one),
+	TFX_PROPERTY_FIELD("roll_divisions", tfxUInt, tfxPropertyOwner_emitter, tfx_particle_emitter_properties_t, roll_steps.divisions, 0, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template | tfxPropertyFlag_clamp_min_one),
+	TFX_PROPERTY_FIELD("vector_align_type", tfxUInt, tfxPropertyOwner_emitter, tfx_particle_emitter_properties_t, vector_align_type, tfxVectorAlignType_max, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template | tfxPropertyFlag_reset_on_bad_enum),
+	TFX_PROPERTY_CUSTOM("angle_setting", tfxUInt, tfxPropertyOwner_emitter, offsetof(tfx_particle_emitter_properties_t, angle_settings), 0, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template, nullptr),
+	TFX_PROPERTY_CUSTOM("emission_direction", tfxSInt, tfxPropertyOwner_emitter, offsetof(tfx_particle_emitter_properties_t, emission_direction), tfxMaxEmissionDirection, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template, nullptr),
+	TFX_PROPERTY_FIELD("noise_algorithm", tfxSInt, tfxPropertyOwner_emitter, tfx_particle_emitter_properties_t, noise_algorithm, tfxValueNoise + 1, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template),
+	TFX_PROPERTY_FIELD("end_behaviour", tfxSInt, tfxPropertyOwner_emitter, tfx_particle_emitter_properties_t, end_behaviour, tfxLetFree + 1, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template),
+	TFX_PROPERTY_FIELD("emission_distribution", tfxSInt, tfxPropertyOwner_emitter, tfx_particle_emitter_properties_t, emission_steps.distribution, tfxAngleStepDistribution_max, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template | tfxPropertyFlag_reset_on_bad_enum),
+	TFX_PROPERTY_CUSTOM("emission_layout", tfxSInt, tfxPropertyOwner_emitter, offsetof(tfx_particle_emitter_properties_t, emission_steps.flags), tfxEmissionStepLayout_max, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template, "emission_ring"),
+	TFX_PROPERTY_FIELD("roll_distribution", tfxSInt, tfxPropertyOwner_emitter, tfx_particle_emitter_properties_t, roll_steps.distribution, tfxAngleStepDistribution_max, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template | tfxPropertyFlag_reset_on_bad_enum),
+	TFX_PROPERTY_FIELD("drag_half_life", tfxFloat, tfxPropertyOwner_emitter, tfx_particle_emitter_properties_t, drag_half_life, 0, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template | tfxPropertyFlag_clamp_min_zero_template),
+	TFX_PROPERTY_FIELD("noise_speed_bias", tfxFloat, tfxPropertyOwner_emitter, tfx_particle_emitter_properties_t, noise_speed_bias, 0, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template | tfxPropertyFlag_clamp_negative_one_to_one),
+	TFX_PROPERTY_FIELD("spawn_impulse", tfxFloat, tfxPropertyOwner_emitter, tfx_particle_emitter_properties_t, spawn_impulse, 0, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template),
+	TFX_PROPERTY_FIELD("spawn_impulse_variation", tfxFloat, tfxPropertyOwner_emitter, tfx_particle_emitter_properties_t, spawn_impulse_variation, 0, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template),
+	TFX_PROPERTY_FIELD("spawn_distance_spacing", tfxFloat, tfxPropertyOwner_emitter, tfx_particle_emitter_properties_t, spawn_distance_spacing, 0, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template | tfxPropertyFlag_clamp_min_zero),
+	TFX_PROPERTY_FIELD("spawn_distance_max_rate", tfxFloat, tfxPropertyOwner_emitter, tfx_particle_emitter_properties_t, spawn_distance_max_rate, 0, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template | tfxPropertyFlag_clamp_min_zero),
+	TFX_PROPERTY_FIELD("drag_variation", tfxFloat, tfxPropertyOwner_emitter, tfx_particle_emitter_properties_t, drag_variation, 0, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template | tfxPropertyFlag_clamp_min_zero_template),
+	TFX_PROPERTY_FIELD("emission_jitter", tfxFloat, tfxPropertyOwner_emitter, tfx_particle_emitter_properties_t, emission_steps.jitter, 0, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template | tfxPropertyFlag_clamp_zero_to_one),
+	TFX_PROPERTY_FIELD("roll_jitter", tfxFloat, tfxPropertyOwner_emitter, tfx_particle_emitter_properties_t, roll_steps.jitter, 0, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template | tfxPropertyFlag_clamp_zero_to_one),
+	TFX_PROPERTY_FLAG("emission_steps_restart", tfxPropertyOwner_emitter, tfx_particle_emitter_properties_t, emission_steps.flags, tfxAngleStepFlags_restart_each_spawn, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template, nullptr),
+	TFX_PROPERTY_CUSTOM("emission_ring", tfxBool, tfxPropertyOwner_emitter, offsetof(tfx_particle_emitter_properties_t, emission_steps.flags), tfxAngleStepFlags_ring, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template, "emission_layout"),
+	TFX_PROPERTY_FLAG("roll_steps_restart", tfxPropertyOwner_emitter, tfx_particle_emitter_properties_t, roll_steps.flags, tfxAngleStepFlags_restart_each_spawn, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template, nullptr),
+	TFX_PROPERTY_FIELD("angle_offset", tfxFloat, tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, state_properties.angle_offsets.roll, 0, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template | tfxPropertyFlag_require_emitter),
+	TFX_PROPERTY_FIELD("angle_offset_pitch", tfxFloat, tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, state_properties.angle_offsets.pitch, 0, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template | tfxPropertyFlag_require_emitter),
+	TFX_PROPERTY_FIELD("angle_offset_yaw", tfxFloat, tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, state_properties.angle_offsets.yaw, 0, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template | tfxPropertyFlag_require_emitter),
+
+	//GPU particle properties
+	TFX_PROPERTY_CUSTOM("billboard_option", tfxUInt, tfxPropertyOwner_gpu, offsetof(tfx_gpu_particle_properties_t, flags), tfxBillboarding_max, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template | tfxPropertyFlag_gpu_unshare, nullptr),
+	TFX_PROPERTY_FIELD("alpha_threshold", tfxFloat, tfxPropertyOwner_gpu, tfx_gpu_particle_properties_t, alpha_threshold, 0, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template | tfxPropertyFlag_gpu_unshare | tfxPropertyFlag_clamp_zero_to_one),
+	TFX_PROPERTY_LIGHTING("lighting_roundness", tfxPropertyOwner_gpu, tfx_gpu_particle_properties_t, lighting, tfxLIGHTING_ROUNDNESS_SHIFT, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template | tfxPropertyFlag_gpu_unshare),
+	TFX_PROPERTY_LIGHTING("lighting_wrap", tfxPropertyOwner_gpu, tfx_gpu_particle_properties_t, lighting, tfxLIGHTING_WRAP_SHIFT, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template | tfxPropertyFlag_gpu_unshare),
+	TFX_PROPERTY_FIELD("image_handle_x", tfxFloat, tfxPropertyOwner_gpu, tfx_gpu_particle_properties_t, image_handle.x, 0, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template | tfxPropertyFlag_gpu_unshare),
+	TFX_PROPERTY_FIELD("image_handle_y", tfxFloat, tfxPropertyOwner_gpu, tfx_gpu_particle_properties_t, image_handle.y, 0, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template | tfxPropertyFlag_gpu_unshare),
+
+	//Ribbon emitter properties
+	TFX_PROPERTY_CUSTOM("ribbon_segment_count", tfxUInt, tfxPropertyOwner_ribbon, offsetof(tfx_ribbon_emitter_properties_t, bucket_info.segment_count), 0, tfxTemplatePropertyTarget_ribbon, tfxPropertyFlag_template, nullptr),
+	TFX_PROPERTY_CUSTOM("ribbon_tessellation", tfxUInt, tfxPropertyOwner_ribbon, offsetof(tfx_ribbon_emitter_properties_t, bucket_info.tessellation), 0, tfxTemplatePropertyTarget_ribbon, tfxPropertyFlag_template, nullptr),
+	TFX_PROPERTY_FIELD("ribbon_shader_type", tfxUInt, tfxPropertyOwner_ribbon, tfx_ribbon_emitter_properties_t, angle_type, tfxRibbonShader_half_pipe + 1, tfxTemplatePropertyTarget_ribbon, tfxPropertyFlag_template | tfxPropertyFlag_inclusive_tip),
+	TFX_PROPERTY_FIELD("ribbon_noise_algorithm", tfxUInt, tfxPropertyOwner_ribbon, tfx_ribbon_emitter_properties_t, noise_algorithm, tfxValueNoise + 1, tfxTemplatePropertyTarget_ribbon, tfxPropertyFlag_template | tfxPropertyFlag_inclusive_tip),
+	TFX_PROPERTY_CUSTOM("ribbon_noise_octaves", tfxUInt, tfxPropertyOwner_ribbon, offsetof(tfx_ribbon_emitter_properties_t, noise_octaves), 0, tfxTemplatePropertyTarget_ribbon, tfxPropertyFlag_template, nullptr),
+	TFX_PROPERTY_FIELD("ribbon_noise_frequency", tfxFloat, tfxPropertyOwner_ribbon, tfx_ribbon_emitter_properties_t, noise_frequency, 0, tfxTemplatePropertyTarget_ribbon, tfxPropertyFlag_template),
+	TFX_PROPERTY_FIELD("ribbon_noise_speed", tfxFloat, tfxPropertyOwner_ribbon, tfx_ribbon_emitter_properties_t, noise_speed, 0, tfxTemplatePropertyTarget_ribbon, tfxPropertyFlag_template),
+	TFX_PROPERTY_FIELD("ribbon_noise_phase_range", tfxFloat, tfxPropertyOwner_ribbon, tfx_ribbon_emitter_properties_t, noise_phase_range, 0, tfxTemplatePropertyTarget_ribbon, tfxPropertyFlag_template),
+	TFX_PROPERTY_FIELD("ribbon_noise_lock_rate", tfxFloat, tfxPropertyOwner_ribbon, tfx_ribbon_emitter_properties_t, noise_lock_rate, 0, tfxTemplatePropertyTarget_ribbon, tfxPropertyFlag_template),
+	TFX_PROPERTY_FIELD("ribbon_lag_time", tfxFloat, tfxPropertyOwner_ribbon, tfx_ribbon_emitter_properties_t, lag_time, 0, tfxTemplatePropertyTarget_ribbon, tfxPropertyFlag_template | tfxPropertyFlag_clamp_min_zero_template),
+	TFX_PROPERTY_FIELD("ribbon_alpha_threshold", tfxFloat, tfxPropertyOwner_ribbon, tfx_ribbon_emitter_properties_t, alpha_threshold, 0, tfxTemplatePropertyTarget_ribbon, tfxPropertyFlag_template | tfxPropertyFlag_clamp_zero_to_one),
+	TFX_PROPERTY_LIGHTING("ribbon_lighting_roundness", tfxPropertyOwner_ribbon, tfx_ribbon_emitter_properties_t, lighting, tfxLIGHTING_ROUNDNESS_SHIFT, tfxTemplatePropertyTarget_ribbon, tfxPropertyFlag_template),
+	TFX_PROPERTY_LIGHTING("ribbon_lighting_wrap", tfxPropertyOwner_ribbon, tfx_ribbon_emitter_properties_t, lighting, tfxLIGHTING_WRAP_SHIFT, tfxTemplatePropertyTarget_ribbon, tfxPropertyFlag_template),
+	TFX_PROPERTY_CUSTOM("ribbon_normal", tfxUInt, tfxPropertyOwner_ribbon, offsetof(tfx_ribbon_emitter_properties_t, lighting), tfxRibbonNormal_max, tfxTemplatePropertyTarget_ribbon, tfxPropertyFlag_template | tfxPropertyFlag_inclusive_tip, nullptr),
+	TFX_PROPERTY_FIELD("ribbon_fixed_angle_normal_x", tfxFloat, tfxPropertyOwner_ribbon, tfx_ribbon_emitter_properties_t, fixed_angle_normal.x, 0, tfxTemplatePropertyTarget_ribbon, tfxPropertyFlag_template),
+	TFX_PROPERTY_FIELD("ribbon_fixed_angle_normal_y", tfxFloat, tfxPropertyOwner_ribbon, tfx_ribbon_emitter_properties_t, fixed_angle_normal.y, 0, tfxTemplatePropertyTarget_ribbon, tfxPropertyFlag_template),
+	TFX_PROPERTY_FIELD("ribbon_fixed_angle_normal_z", tfxFloat, tfxPropertyOwner_ribbon, tfx_ribbon_emitter_properties_t, fixed_angle_normal.z, 0, tfxTemplatePropertyTarget_ribbon, tfxPropertyFlag_template),
+
+	//Path settings
+	TFX_PROPERTY_FIELD("maximum_active_paths", tfxUInt, tfxPropertyOwner_path, tfx_emitter_path_t, settings.maximum_active_paths, 0, tfxTemplatePropertyTarget_emitter_or_ribbon | tfxTemplatePropertyTarget_path, tfxPropertyFlag_template),
+	TFX_PROPERTY_FIELD("maximum_path_cycles", tfxUInt, tfxPropertyOwner_path, tfx_emitter_path_t, settings.maximum_paths, 0, tfxTemplatePropertyTarget_emitter_or_ribbon | tfxTemplatePropertyTarget_path, tfxPropertyFlag_template),
+	TFX_PROPERTY_FIELD("path_node_count", tfxUInt, tfxPropertyOwner_path, tfx_emitter_path_t, settings.node_count, 0, 0, tfxPropertyFlag_none),
+	TFX_PROPERTY_FIELD("path_rotation_divisions", tfxUInt, tfxPropertyOwner_path, tfx_emitter_path_t, settings.rotation_steps.divisions, 0, tfxTemplatePropertyTarget_emitter_or_ribbon | tfxTemplatePropertyTarget_path, tfxPropertyFlag_template | tfxPropertyFlag_clamp_min_one),
+	TFX_PROPERTY_FIELD("path_extrusion_type", tfxSInt, tfxPropertyOwner_path, tfx_emitter_path_t, settings.extrusion_type, tfxExtrusionLinear + 1, tfxTemplatePropertyTarget_emitter_or_ribbon | tfxTemplatePropertyTarget_path, tfxPropertyFlag_template),
+	TFX_PROPERTY_FIELD("path_rotation_distribution", tfxSInt, tfxPropertyOwner_path, tfx_emitter_path_t, settings.rotation_steps.distribution, tfxAngleStepDistribution_max, tfxTemplatePropertyTarget_emitter_or_ribbon | tfxTemplatePropertyTarget_path, tfxPropertyFlag_template | tfxPropertyFlag_reset_on_bad_enum),
+	TFX_PROPERTY_FIELD("path_rotation_range", tfxFloat, tfxPropertyOwner_path, tfx_emitter_path_t, settings.rotation_range, 0, tfxTemplatePropertyTarget_emitter_or_ribbon | tfxTemplatePropertyTarget_path, tfxPropertyFlag_template),
+	TFX_PROPERTY_FIELD("path_rotation_pitch", tfxFloat, tfxPropertyOwner_path, tfx_emitter_path_t, settings.rotation_pitch, 0, tfxTemplatePropertyTarget_emitter_or_ribbon | tfxTemplatePropertyTarget_path, tfxPropertyFlag_template),
+	TFX_PROPERTY_FIELD("path_rotation_yaw", tfxFloat, tfxPropertyOwner_path, tfx_emitter_path_t, settings.rotation_yaw, 0, tfxTemplatePropertyTarget_emitter_or_ribbon | tfxTemplatePropertyTarget_path, tfxPropertyFlag_template),
+	TFX_PROPERTY_FIELD("path_rotation_lifetime", tfxFloat, tfxPropertyOwner_path, tfx_emitter_path_t, settings.rotation_cycle_length, 0, tfxTemplatePropertyTarget_emitter_or_ribbon | tfxTemplatePropertyTarget_path, tfxPropertyFlag_template),
+	TFX_PROPERTY_FIELD("path_rotation_stagger", tfxFloat, tfxPropertyOwner_path, tfx_emitter_path_t, settings.rotation_stagger, 0, tfxTemplatePropertyTarget_emitter_or_ribbon | tfxTemplatePropertyTarget_path, tfxPropertyFlag_template),
+	TFX_PROPERTY_FIELD("path_rotation_jitter", tfxFloat, tfxPropertyOwner_path, tfx_emitter_path_t, settings.rotation_steps.jitter, 0, tfxTemplatePropertyTarget_emitter_or_ribbon | tfxTemplatePropertyTarget_path, tfxPropertyFlag_template | tfxPropertyFlag_clamp_zero_to_one),
+	TFX_PROPERTY_FIELD("path_handle_x", tfxFloat, tfxPropertyOwner_path, tfx_emitter_path_t, settings.offset.x, 0, tfxTemplatePropertyTarget_emitter_or_ribbon | tfxTemplatePropertyTarget_path, tfxPropertyFlag_template | tfxPropertyFlag_rebuild_path),
+	TFX_PROPERTY_FIELD("path_handle_y", tfxFloat, tfxPropertyOwner_path, tfx_emitter_path_t, settings.offset.y, 0, tfxTemplatePropertyTarget_emitter_or_ribbon | tfxTemplatePropertyTarget_path, tfxPropertyFlag_template | tfxPropertyFlag_rebuild_path),
+	TFX_PROPERTY_FIELD("path_handle_z", tfxFloat, tfxPropertyOwner_path, tfx_emitter_path_t, settings.offset.z, 0, tfxTemplatePropertyTarget_emitter_or_ribbon | tfxTemplatePropertyTarget_path, tfxPropertyFlag_template | tfxPropertyFlag_rebuild_path),
+	TFX_PROPERTY_FLAG("path_mode_origin", tfxPropertyOwner_path, tfx_emitter_path_t, settings.flags, tfxPathFlags_mode_origin, tfxTemplatePropertyTarget_emitter_or_ribbon | tfxTemplatePropertyTarget_path, tfxPropertyFlag_template, "path_mode_node"),
+	TFX_PROPERTY_FLAG("path_mode_node", tfxPropertyOwner_path, tfx_emitter_path_t, settings.flags, tfxPathFlags_mode_node, tfxTemplatePropertyTarget_emitter_or_ribbon | tfxTemplatePropertyTarget_path, tfxPropertyFlag_template, "path_mode_origin"),
+	TFX_PROPERTY_FLAG("path_rotation_range_yaw_only", tfxPropertyOwner_path, tfx_emitter_path_t, settings.flags, tfxPathFlags_rotation_range_yaw_only, tfxTemplatePropertyTarget_emitter_or_ribbon | tfxTemplatePropertyTarget_path, tfxPropertyFlag_template, nullptr),
+	TFX_PROPERTY_FLAG("path_rotation_steps_restart", tfxPropertyOwner_path, tfx_emitter_path_t, settings.rotation_steps.flags, tfxAngleStepFlags_restart_each_spawn, tfxTemplatePropertyTarget_emitter_or_ribbon | tfxTemplatePropertyTarget_path, tfxPropertyFlag_template, nullptr),
+	TFX_PROPERTY_FLAG("path_reverse_direction", tfxPropertyOwner_path, tfx_emitter_path_t, settings.flags, tfxPathFlags_reverse_direction, tfxTemplatePropertyTarget_emitter_or_ribbon | tfxTemplatePropertyTarget_path, tfxPropertyFlag_template | tfxPropertyFlag_rebuild_path, nullptr),
+
+	//Sprite data settings (effects only)
+	TFX_PROPERTY_CUSTOM("sprite_data_flags", tfxUInt, tfxPropertyOwner_sprite_data, offsetof(tfx_sprite_data_settings_t, animation_flags), 0, 0, tfxPropertyFlag_none, nullptr),
+	TFX_PROPERTY_FIELD("sprite_data_seed", tfxUInt, tfxPropertyOwner_sprite_data, tfx_sprite_data_settings_t, seed, 0, 0, tfxPropertyFlag_none),
+	TFX_PROPERTY_FIELD("sprite_data_frame_offset", tfxUInt, tfxPropertyOwner_sprite_data, tfx_sprite_data_settings_t, frame_offset, 0, 0, tfxPropertyFlag_none),
+	TFX_PROPERTY_FIELD("sprite_data_frames", tfxUInt, tfxPropertyOwner_sprite_data, tfx_sprite_data_settings_t, real_frames, 0, 0, tfxPropertyFlag_none),
+	TFX_PROPERTY_FIELD("sprite_data_extra_frames_count", tfxUInt, tfxPropertyOwner_sprite_data, tfx_sprite_data_settings_t, extra_frames_count, 0, 0, tfxPropertyFlag_none),
+	TFX_PROPERTY_FIELD("sprite_data_playback_speed", tfxFloat, tfxPropertyOwner_sprite_data, tfx_sprite_data_settings_t, playback_speed, 0, 0, tfxPropertyFlag_none),
+	TFX_PROPERTY_FIELD("sprite_data_recording_frame_rate", tfxFloat, tfxPropertyOwner_sprite_data, tfx_sprite_data_settings_t, recording_frame_rate, 0, 0, tfxPropertyFlag_none),
+
+	//Preview camera settings (effects only)
+	TFX_PROPERTY_FIELD("preview_camera_position_x", tfxFloat, tfxPropertyOwner_preview_camera, tfx_preview_camera_settings_t, camera_settings.camera_position.x, 0, 0, tfxPropertyFlag_none),
+	TFX_PROPERTY_FIELD("preview_camera_position_y", tfxFloat, tfxPropertyOwner_preview_camera, tfx_preview_camera_settings_t, camera_settings.camera_position.y, 0, 0, tfxPropertyFlag_none),
+	TFX_PROPERTY_FIELD("preview_camera_position_z", tfxFloat, tfxPropertyOwner_preview_camera, tfx_preview_camera_settings_t, camera_settings.camera_position.z, 0, 0, tfxPropertyFlag_none),
+	TFX_PROPERTY_FIELD("preview_camera_pitch", tfxFloat, tfxPropertyOwner_preview_camera, tfx_preview_camera_settings_t, camera_settings.camera_pitch, 0, 0, tfxPropertyFlag_none),
+	TFX_PROPERTY_FIELD("preview_camera_yaw", tfxFloat, tfxPropertyOwner_preview_camera, tfx_preview_camera_settings_t, camera_settings.camera_yaw, 0, 0, tfxPropertyFlag_none),
+	TFX_PROPERTY_FIELD("preview_camera_fov", tfxFloat, tfxPropertyOwner_preview_camera, tfx_preview_camera_settings_t, camera_settings.camera_fov, 0, 0, tfxPropertyFlag_none),
+	TFX_PROPERTY_FIELD("preview_camera_floor_height", tfxFloat, tfxPropertyOwner_preview_camera, tfx_preview_camera_settings_t, camera_settings.camera_floor_height, 0, 0, tfxPropertyFlag_none),
+	TFX_PROPERTY_CUSTOM("preview_camera_isometric_scale", tfxFloat, tfxPropertyOwner_preview_camera, offsetof(tfx_preview_camera_settings_t, camera_settings.camera_isometric_scale), 0, 0, tfxPropertyFlag_none, nullptr),
+	TFX_PROPERTY_FIELD("preview_effect_z_offset", tfxFloat, tfxPropertyOwner_preview_camera, tfx_preview_camera_settings_t, effect_z_offset, 0, 0, tfxPropertyFlag_none),
+	TFX_PROPERTY_FIELD("preview_camera_speed", tfxFloat, tfxPropertyOwner_preview_camera, tfx_preview_camera_settings_t, camera_speed, 0, 0, tfxPropertyFlag_none),
+	TFX_PROPERTY_FIELD("preview_light_yaw", tfxFloat, tfxPropertyOwner_preview_camera, tfx_preview_camera_settings_t, light_yaw, 0, 0, tfxPropertyFlag_none),
+	TFX_PROPERTY_FIELD("preview_light_pitch", tfxFloat, tfxPropertyOwner_preview_camera, tfx_preview_camera_settings_t, light_pitch, 0, 0, tfxPropertyFlag_none),
+	TFX_PROPERTY_FIELD("preview_light_intensity", tfxFloat, tfxPropertyOwner_preview_camera, tfx_preview_camera_settings_t, light_intensity, 0, 0, tfxPropertyFlag_none),
+	TFX_PROPERTY_FIELD("preview_light_color_r", tfxFloat, tfxPropertyOwner_preview_camera, tfx_preview_camera_settings_t, light_color.x, 0, 0, tfxPropertyFlag_none),
+	TFX_PROPERTY_FIELD("preview_light_color_g", tfxFloat, tfxPropertyOwner_preview_camera, tfx_preview_camera_settings_t, light_color.y, 0, 0, tfxPropertyFlag_none),
+	TFX_PROPERTY_FIELD("preview_light_color_b", tfxFloat, tfxPropertyOwner_preview_camera, tfx_preview_camera_settings_t, light_color.z, 0, 0, tfxPropertyFlag_none),
+	TFX_PROPERTY_FIELD("preview_sky_color_r", tfxFloat, tfxPropertyOwner_preview_camera, tfx_preview_camera_settings_t, sky_color.x, 0, 0, tfxPropertyFlag_none),
+	TFX_PROPERTY_FIELD("preview_sky_color_g", tfxFloat, tfxPropertyOwner_preview_camera, tfx_preview_camera_settings_t, sky_color.y, 0, 0, tfxPropertyFlag_none),
+	TFX_PROPERTY_FIELD("preview_sky_color_b", tfxFloat, tfxPropertyOwner_preview_camera, tfx_preview_camera_settings_t, sky_color.z, 0, 0, tfxPropertyFlag_none),
+	TFX_PROPERTY_FIELD("preview_ground_color_r", tfxFloat, tfxPropertyOwner_preview_camera, tfx_preview_camera_settings_t, ground_color.x, 0, 0, tfxPropertyFlag_none),
+	TFX_PROPERTY_FIELD("preview_ground_color_g", tfxFloat, tfxPropertyOwner_preview_camera, tfx_preview_camera_settings_t, ground_color.y, 0, 0, tfxPropertyFlag_none),
+	TFX_PROPERTY_FIELD("preview_ground_color_b", tfxFloat, tfxPropertyOwner_preview_camera, tfx_preview_camera_settings_t, ground_color.z, 0, 0, tfxPropertyFlag_none),
+	TFX_PROPERTY_FIELD("preview_camera_view_mode", tfxSInt, tfxPropertyOwner_preview_camera, tfx_preview_camera_settings_t, view_mode, 0, 0, tfxPropertyFlag_none),
+	TFX_PROPERTY_FIELD("preview_attach_effect_to_camera", tfxBool, tfxPropertyOwner_preview_camera, tfx_preview_camera_settings_t, attach_effect_to_camera, 0, 0, tfxPropertyFlag_none),
+	TFX_PROPERTY_FIELD("preview_camera_hide_floor", tfxBool, tfxPropertyOwner_preview_camera, tfx_preview_camera_settings_t, camera_settings.camera_hide_floor, 0, 0, tfxPropertyFlag_none),
+	TFX_PROPERTY_FIELD("preview_camera_isometric", tfxBool, tfxPropertyOwner_preview_camera, tfx_preview_camera_settings_t, camera_settings.camera_isometric, 0, 0, tfxPropertyFlag_none),
+
+	//Load-only properties
+	TFX_PROPERTY_FIELD("version", tfxUInt, tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, version, 0, 0, tfxPropertyFlag_load_only),
+	TFX_PROPERTY_CUSTOM("spawn_rate_over_distance", tfxFloat, tfxPropertyOwner_emitter, 0, 0, 0, tfxPropertyFlag_load_only, nullptr),
+};
+
+#undef TFX_PROPERTY_FIELD
+#undef TFX_PROPERTY_FLAG
+#undef TFX_PROPERTY_LIGHTING
+#undef TFX_PROPERTY_CUSTOM
+
+static const tfxU32 tfx__property_descriptor_count = (tfxU32)(sizeof(tfx__property_descriptors) / sizeof(tfx__property_descriptors[0]));
+static_assert(tfx__property_descriptor_count == 186, "Expected 186 descriptor properties");
+static_assert(sizeof(int) == sizeof(tfxU32), "Property table reads 32-bit int and uint fields interchangeably");
+static_assert(sizeof(tfx_color_interpolation_mode) == sizeof(int), "Enum size must match int");
+static_assert(sizeof(tfx_emission_type) == sizeof(int), "Enum size must match int");
+static_assert(sizeof(tfx_vector_align_type) == sizeof(tfxU32), "Enum size must match tfxU32");
+static_assert(sizeof(tfx_emission_direction) == sizeof(int), "Enum size must match int");
+static_assert(sizeof(tfx_noise_type) == sizeof(int), "Enum size must match int");
+static_assert(sizeof(tfx_line_traversal_end_behaviour) == sizeof(int), "Enum size must match int");
+static_assert(sizeof(tfx_angle_step_distribution) == sizeof(int), "Enum size must match int");
+static_assert(sizeof(tfx_path_extrusion_type) == sizeof(int), "Enum size must match int");
+static_assert(sizeof(tfx_render_view_mode) == sizeof(int), "Enum size must match int");
+static_assert(tfxVectorAlignType_motion == 0, "tfxPropertyFlag_reset_on_bad_enum assumes default is 0");
+static_assert(tfxAngleStepDistribution_random == 0, "tfxPropertyFlag_reset_on_bad_enum assumes default is 0");
+static_assert(tfxEmissionStepLayout_fan == 0, "Expected fan layout to be 0");
+static_assert(tfxRibbonNormal_radial == 0, "Expected radial normal to be 0");
+
+tfxINTERNAL void tfx__initialise_property_lookup() {
+	TFX_ASSERT(tfxStore);
+	if (tfxStore->property_lookup.Size()) {
+		return;
+	}
+	tfxStore->property_lookup.init();
+#ifndef NDEBUG
+	static const tfxU32 owner_sizes[] = {
+		(tfxU32)sizeof(tfx_effect_descriptor_t),
+		(tfxU32)sizeof(tfx_shared_properties_t),
+		(tfxU32)sizeof(tfx_particle_emitter_properties_t),
+		(tfxU32)sizeof(tfx_gpu_particle_properties_t),
+		(tfxU32)sizeof(tfx_ribbon_emitter_properties_t),
+		(tfxU32)sizeof(tfx_emitter_path_t),
+		(tfxU32)sizeof(tfx_sprite_data_settings_t),
+		(tfxU32)sizeof(tfx_preview_camera_settings_t),
+		(tfxU32)sizeof(tfx_color_ramp_t),
+	};
+#endif
+	for (tfxU32 index = 0; index != tfx__property_descriptor_count; ++index) {
+		const tfx_property_descriptor_t &property_descriptor = tfx__property_descriptors[index];
+		TFX_ASSERT(!tfxStore->property_lookup.ValidName(property_descriptor.name));	//Duplicate property name
+#ifndef NDEBUG
+		if (property_descriptor.kind != tfxPropertyType_custom || strcmp(property_descriptor.name, "spawn_rate_over_distance") != 0) {
+			tfxU32 field_size = 0;
+			if (property_descriptor.kind == tfxPropertyType_flag_bit || property_descriptor.kind == tfxPropertyType_lighting_unorm8 || (property_descriptor.kind == tfxPropertyType_custom && property_descriptor.type == tfxBool)) {
+				field_size = (tfxU32)sizeof(tfxU32);
+			} else if (property_descriptor.type == tfxUInt || property_descriptor.type == tfxSInt || property_descriptor.type == tfxFloat) {
+				field_size = 4;
+			} else if (property_descriptor.type == tfxBool) {
+				field_size = (tfxU32)sizeof(bool);
+			} else if (property_descriptor.type == tfxUInt64) {
+				field_size = (tfxU32)sizeof(tfxU64);
+			} else if (property_descriptor.type == tfxString) {
+				field_size = (tfxU32)sizeof(tfx_str64_t);
+			}
+			TFX_ASSERT(field_size > 0);
+			TFX_ASSERT((tfxU32)property_descriptor.owner < (tfxU32)(sizeof(owner_sizes) / sizeof(owner_sizes[0])));
+			TFX_ASSERT(property_descriptor.offset + field_size <= owner_sizes[property_descriptor.owner]);
+		}
+#endif
+		tfxStore->property_lookup.Insert(property_descriptor.name, index);
+	}
+}
+
+typedef struct tfx_dictionary_key_s {
+	const char *name;
+	tfx_data_type type;
+} tfx_dictionary_key_t;
+
+//Non-descriptor file keys (legacy ignored keys, graph properties, sprite/ribbon baked data fields)
+static const tfx_dictionary_key_t tfx__dictionary_extra_keys[] = {
+	//Legacy descriptor keys still accepted on load
+	{ "image_index", tfxUInt },
+	{ "blend_mode", tfxSInt },
+	{ "disable_billboard", tfxBool },
+	{ "lighting", tfxUInt },
+	{ "multiply_blend_factor", tfxFloat },
+	{ "image_handle_auto_center", tfxBool },
+	{ "one_shot", tfxBool },
+	{ "use_path_for_direction", tfxBool },
+	{ "use_simple_motion_randomness", tfxBool },
+	{ "resimulate_on_edit", tfxBool },
+	{ "path_generator_type", tfxSInt },
+
+	//Graph properties
+	{ "sampling_type", tfxUInt },
+	{ "easing_type", tfxUInt },
+	{ "oscillator_type", tfxUInt },
+	{ "enable_oscillator", tfxBool },
+	{ "multi_node", tfxBool },
+	{ "use_bezier_sampling", tfxBool },
+	{ "oscillator_frequency", tfxFloat },
+	{ "oscillator_amplitude", tfxFloat },
+	{ "oscillator_offset_x", tfxFloat },
+	{ "oscillator_offset_y", tfxFloat },
+
+	//Sprite/Ribbon data settings
+	{ "start_offset", tfxUInt },
+	{ "frames_after_compression", tfxUInt },
+	{ "real_frames", tfxUInt },
+	{ "frame_count", tfxUInt },
+	{ "total_sprites", tfxUInt },
+	{ "total_memory_for_sprites", tfxUInt },
+	{ "flags", tfxUInt },
+	{ "animation_flags", tfxUInt },
+	{ "animation_time", tfxFloat },
+	{ "animation_length_in_time", tfxFloat },
+	{ "path_hash", tfxUInt64 },
+	{ "layer_mask", tfxUInt64 },
+	{ "total_ribbons", tfxUInt },
+	{ "total_memory_for_ribbons", tfxUInt },
+	{ "ribbon_start_offset", tfxUInt },
+	{ "ribbon_segment_start_offset", tfxUInt },
+	{ "ribbon_property_start", tfxUInt },
+	{ "ribbon_property_count", tfxUInt },
+
+	//Frame meta
+	{ "min_corner", tfxFloat3 },
+	{ "max_corner", tfxFloat3 },
+
+	//Ribbon frame meta
+	{ "index_offset", tfxUInt },
+	{ "ribbon_count", tfxUInt },
+	{ "captured_offset", tfxUInt },
+
+	//Sprite data emitter properties
+	{ "animation_frames", tfxFloat },
+	{ "handle", tfxFloat2 },
+	{ "start_frame_index", tfxUInt },
+	{ "color_ramp_index", tfxUInt },
+};
 
 void tfx__initialise_dictionary(tfx_data_types_dictionary_t *dictionary) {
 	dictionary->names_and_types.init();
 	tfx_storage_map_t<tfx_data_type> &names_and_types = dictionary->names_and_types;
-	names_and_types.Insert("name", tfxString);
-	names_and_types.Insert("image_index", tfxUInt);
-	names_and_types.Insert("image_hash", tfxUInt64);
-	names_and_types.Insert("spawn_map_hash", tfxUInt64);
-	names_and_types.Insert("spawn_map_source_hash", tfxUInt64);
-	names_and_types.Insert("spawn_map_source_frame", tfxUInt);
-	names_and_types.Insert("spawn_map_resolution", tfxUInt);
-	names_and_types.Insert("spawn_map_threshold", tfxUInt);
-	names_and_types.Insert("spawn_map_channel", tfxUInt);
-	names_and_types.Insert("image_handle_x", tfxFloat);
-	names_and_types.Insert("image_handle_y", tfxFloat);
-	names_and_types.Insert("spawn_amount", tfxUInt);
-	names_and_types.Insert("spawn_amount_variation", tfxUInt);
-	names_and_types.Insert("single_shot_limit", tfxUInt);
-	names_and_types.Insert("single_decay_amount", tfxUInt);
-	names_and_types.Insert("single_decay_time", tfxFloat);
-	names_and_types.Insert("single_decay_shape", tfxFloat);
-	names_and_types.Insert("blend_mode", tfxSInt);
-	names_and_types.Insert("image_start_frame", tfxFloat);
-	names_and_types.Insert("image_end_frame", tfxFloat);
-	names_and_types.Insert("image_frame_rate", tfxFloat);
+	for (tfxU32 index = 0; index != tfx__property_descriptor_count; ++index) {
+		names_and_types.Insert(tfx__property_descriptors[index].name, tfx__property_descriptors[index].type);
+	}
+	const tfxU32 extra_count = (tfxU32)(sizeof(tfx__dictionary_extra_keys) / sizeof(tfx__dictionary_extra_keys[0]));
+	for (tfxU32 index = 0; index != extra_count; ++index) {
+		names_and_types.Insert(tfx__dictionary_extra_keys[index].name, tfx__dictionary_extra_keys[index].type);
+	}
 
-	names_and_types.Insert("emission_type", tfxSInt);
-	names_and_types.Insert("emission_direction", tfxSInt);
-	names_and_types.Insert("noise_algorithm", tfxSInt);
-	names_and_types.Insert("color_interpolation_mode", tfxSInt);
-	names_and_types.Insert("delay_spawning", tfxFloat);
-	names_and_types.Insert("warmup_time", tfxFloat);
-	names_and_types.Insert("lod_distance_1", tfxFloat);
-	names_and_types.Insert("lod_distance_2", tfxFloat);
-	names_and_types.Insert("lod_distance_3", tfxFloat);
-	names_and_types.Insert("version", tfxUInt);
-	names_and_types.Insert("grid_rows", tfxFloat);
-	names_and_types.Insert("grid_columns", tfxFloat);
-	names_and_types.Insert("grid_depth", tfxFloat);
-	names_and_types.Insert("loop_length", tfxFloat);
-	names_and_types.Insert("noise_base_offset_range", tfxFloat);
-	names_and_types.Insert("emitter_handle_x", tfxFloat);
-	names_and_types.Insert("emitter_handle_y", tfxFloat);
-	names_and_types.Insert("emitter_handle_z", tfxFloat);
-	names_and_types.Insert("end_behaviour", tfxSInt);
-	names_and_types.Insert("angle_setting", tfxUInt);
-	names_and_types.Insert("angle_offset", tfxFloat);
-	names_and_types.Insert("angle_offset_pitch", tfxFloat);
-	names_and_types.Insert("angle_offset_yaw", tfxFloat);
-	names_and_types.Insert("disable_billboard", tfxBool);
-	names_and_types.Insert("billboard_option", tfxUInt);
-	names_and_types.Insert("alpha_threshold", tfxFloat);
-	names_and_types.Insert("lighting_roundness", tfxFloat);
-	names_and_types.Insert("lighting_wrap", tfxFloat);
-	names_and_types.Insert("lighting", tfxUInt);
-	names_and_types.Insert("vector_align_type", tfxUInt);
-	names_and_types.Insert("multiply_blend_factor", tfxFloat);
-	names_and_types.Insert("drag_half_life", tfxFloat);
-	names_and_types.Insert("noise_speed_bias", tfxFloat);
-	names_and_types.Insert("base_noise_step_x", tfxFloat);
-	names_and_types.Insert("base_noise_step_y", tfxFloat);
-	names_and_types.Insert("base_noise_step_z", tfxFloat);
-	names_and_types.Insert("noise_offset_variation", tfxFloat);
-	names_and_types.Insert("spawn_impulse", tfxFloat);
-	names_and_types.Insert("spawn_impulse_variation", tfxFloat);
-	names_and_types.Insert("spawn_rate_over_distance", tfxFloat);
-	names_and_types.Insert("spawn_distance_spacing", tfxFloat);
-	names_and_types.Insert("spawn_distance_max_rate", tfxFloat);
-	names_and_types.Insert("emission_distribution", tfxSInt);
-	names_and_types.Insert("emission_divisions", tfxUInt);
-	names_and_types.Insert("emission_jitter", tfxFloat);
-	names_and_types.Insert("emission_steps_restart", tfxBool);
-	names_and_types.Insert("emission_ring", tfxBool);
-	names_and_types.Insert("emission_layout", tfxSInt);
-	names_and_types.Insert("roll_distribution", tfxSInt);
-	names_and_types.Insert("roll_divisions", tfxUInt);
-	names_and_types.Insert("roll_jitter", tfxFloat);
-	names_and_types.Insert("roll_steps_restart", tfxBool);
-	names_and_types.Insert("drag_variation", tfxFloat);
-	names_and_types.Insert("sort_passes", tfxUInt);
-	names_and_types.Insert("paired_emitter_hash", tfxUInt64);
-
-	names_and_types.Insert("random_color", tfxBool);
-	names_and_types.Insert("exclude_from_global_hue", tfxBool);
-	names_and_types.Insert("relative_position", tfxBool);
-	names_and_types.Insert("run_on_gpu", tfxBool);
-	names_and_types.Insert("relative_angle", tfxBool);
-	names_and_types.Insert("match_amount_to_grid_points", tfxBool);
-	names_and_types.Insert("image_handle_auto_center", tfxBool);
-	names_and_types.Insert("single", tfxBool);
-	names_and_types.Insert("wrap_single_sprite", tfxBool);
-	names_and_types.Insert("one_shot", tfxBool);
-	names_and_types.Insert("spawn_on_grid", tfxBool);
-	names_and_types.Insert("grid_spawn_clockwise", tfxBool);
-	names_and_types.Insert("fill_area", tfxBool);
-	names_and_types.Insert("grid_spawn_random", tfxBool);
-	names_and_types.Insert("uniform_distribution", tfxBool);
-	names_and_types.Insert("area_open_ends", tfxBool);
-	names_and_types.Insert("emitter_handle_auto_center", tfxBool);
-	names_and_types.Insert("edge_traversal", tfxBool);
-	names_and_types.Insert("image_reverse_animation", tfxBool);
-	names_and_types.Insert("image_play_once", tfxBool);
-	names_and_types.Insert("image_animate", tfxBool);
-	names_and_types.Insert("image_random_start_frame", tfxBool);
-	names_and_types.Insert("global_uniform_size", tfxBool);
-	names_and_types.Insert("base_uniform_size", tfxBool);
-	names_and_types.Insert("lifetime_uniform_size", tfxBool);
-	names_and_types.Insert("use_spawn_ratio", tfxBool);
-	names_and_types.Insert("draw_order_by_age", tfxBool);
-	names_and_types.Insert("draw_order_by_depth", tfxBool);
-	names_and_types.Insert("guaranteed_draw_order", tfxBool);
-	names_and_types.Insert("include_in_sprite_data_export", tfxBool);
-	names_and_types.Insert("user_spawn_locations", tfxBool);
-	names_and_types.Insert("lod", tfxBool);
-	names_and_types.Insert("use_path_for_direction", tfxBool);
-	names_and_types.Insert("alt_velocity_lifetime_sampling", tfxBool);
-	names_and_types.Insert("alt_color_lifetime_sampling", tfxBool);
-	names_and_types.Insert("alt_size_lifetime_sampling", tfxBool);
-	names_and_types.Insert("use_simple_motion_randomness", tfxBool);
-	names_and_types.Insert("spawn_location_source", tfxBool);
-	names_and_types.Insert("use_color_hint", tfxBool);
-	names_and_types.Insert("hidden", tfxBool);
-	names_and_types.Insert("use_path_as_trajectory", tfxBool);
-	names_and_types.Insert("orient_to_camera", tfxBool);
-	names_and_types.Insert("enable_global_forces", tfxBool);
-	names_and_types.Insert("resimulate_on_edit", tfxBool);
-	names_and_types.Insert("version", tfxUInt);
-
-	//Ribbon properties
-	names_and_types.Insert("ribbon_segment_count", tfxUInt);
-	names_and_types.Insert("ribbon_tessellation", tfxUInt);
-	names_and_types.Insert("ribbon_shader_type", tfxUInt);
-	names_and_types.Insert("static_ribbon", tfxBool);
-	names_and_types.Insert("ribbon_path_morph", tfxBool);
-	names_and_types.Insert("ribbon_noise", tfxBool);
-	names_and_types.Insert("ribbon_noise_frequency", tfxFloat);
-	names_and_types.Insert("ribbon_noise_speed", tfxFloat);
-	names_and_types.Insert("ribbon_noise_phase_range", tfxFloat);
-	names_and_types.Insert("ribbon_noise_lock_rate", tfxFloat);
-	names_and_types.Insert("ribbon_noise_algorithm", tfxUInt);
-	names_and_types.Insert("ribbon_noise_octaves", tfxUInt);
-	names_and_types.Insert("ribbon_lag", tfxBool);
-	names_and_types.Insert("ribbon_orient_to_surface_normal", tfxBool);
-	names_and_types.Insert("ribbon_lag_time", tfxFloat);
-	names_and_types.Insert("ribbon_alpha_threshold", tfxFloat);
-	names_and_types.Insert("ribbon_lighting_roundness", tfxFloat);
-	names_and_types.Insert("ribbon_lighting_wrap", tfxFloat);
-	names_and_types.Insert("ribbon_normal", tfxUInt);
-	names_and_types.Insert("ribbon_fixed_angle_normal_x", tfxFloat);
-	names_and_types.Insert("ribbon_fixed_angle_normal_y", tfxFloat);
-	names_and_types.Insert("ribbon_fixed_angle_normal_z", tfxFloat);
-
-	//Graphs
-	names_and_types.Insert("global_life", tfxAttributeGraph);
-	names_and_types.Insert("global_amount", tfxAttributeGraph);
-	names_and_types.Insert("global_velocity", tfxAttributeGraph);
-	names_and_types.Insert("global_noise", tfxAttributeGraph);
-	names_and_types.Insert("global_width", tfxAttributeGraph);
-	names_and_types.Insert("global_height", tfxAttributeGraph);
-	names_and_types.Insert("global_weight", tfxAttributeGraph);
-	names_and_types.Insert("global_spin", tfxAttributeGraph);
-	names_and_types.Insert("global_roll_spin", tfxAttributeGraph);
-	names_and_types.Insert("global_pitch_spin", tfxAttributeGraph);
-	names_and_types.Insert("global_yaw_spin", tfxAttributeGraph);
-	names_and_types.Insert("global_stretch", tfxAttributeGraph);
-	names_and_types.Insert("global_overall_scale", tfxAttributeGraph);
-	//files spelled this "overal/global_overall_scale", tfxAttributeGraph);
-	names_and_types.Insert("global_overal_scale", tfxAttributeGraph);
-	names_and_types.Insert("global_intensity", tfxAttributeGraph);
-	names_and_types.Insert("global_splatter", tfxAttributeGraph);
-	names_and_types.Insert("global_emitter_width", tfxAttributeGraph);
-	names_and_types.Insert("global_emitter_height", tfxAttributeGraph);
-	names_and_types.Insert("global_emitter_depth", tfxAttributeGraph);
-	names_and_types.Insert("global_hue", tfxAttributeGraph);
-
-	names_and_types.Insert("property_emission_pitch", tfxAttributeGraph);
-	names_and_types.Insert("property_emission_yaw", tfxAttributeGraph);
-	names_and_types.Insert("property_emission_range", tfxAttributeGraph);
-	names_and_types.Insert("property_splatter", tfxAttributeGraph);
-	names_and_types.Insert("property_emitter_width", tfxAttributeGraph);
-	names_and_types.Insert("property_emitter_height", tfxAttributeGraph);
-	names_and_types.Insert("property_emitter_depth", tfxAttributeGraph);
-	names_and_types.Insert("property_extrusion", tfxAttributeGraph);
-	names_and_types.Insert("property_arc_size", tfxAttributeGraph);
-	names_and_types.Insert("property_arc_offset", tfxAttributeGraph);
-
-	names_and_types.Insert("base_life", tfxAttributeGraph);
-	names_and_types.Insert("base_amount", tfxAttributeGraph);
-	names_and_types.Insert("base_velocity", tfxAttributeGraph);
-	names_and_types.Insert("base_width", tfxAttributeGraph);
-	names_and_types.Insert("base_height", tfxAttributeGraph);
-	names_and_types.Insert("base_weight", tfxAttributeGraph);
-	names_and_types.Insert("base_spin", tfxAttributeGraph);
-	names_and_types.Insert("base_roll_spin", tfxAttributeGraph);
-	names_and_types.Insert("base_pitch_spin", tfxAttributeGraph);
-	names_and_types.Insert("base_yaw_spin", tfxAttributeGraph);
-
-	names_and_types.Insert("variation_life", tfxAttributeGraph);
-	names_and_types.Insert("variation_amount", tfxAttributeGraph);
-	names_and_types.Insert("variation_velocity", tfxAttributeGraph);
-	names_and_types.Insert("variation_width", tfxAttributeGraph);
-	names_and_types.Insert("variation_height", tfxAttributeGraph);
-	names_and_types.Insert("variation_path_trajectory_scale", tfxAttributeGraph);
-	names_and_types.Insert("variation_weight", tfxAttributeGraph);
-	names_and_types.Insert("variation_spin", tfxAttributeGraph);
-	names_and_types.Insert("variation_roll_spin", tfxAttributeGraph);
-	names_and_types.Insert("variation_pitch_spin", tfxAttributeGraph);
-	names_and_types.Insert("variation_yaw_spin", tfxAttributeGraph);
-	names_and_types.Insert("variation_noise_resolution", tfxAttributeGraph);
-	names_and_types.Insert("variation_motion_randomness", tfxAttributeGraph);
-
-	names_and_types.Insert("overtime_velocity", tfxAttributeGraph);
-	names_and_types.Insert("overtime_width", tfxAttributeGraph);
-	names_and_types.Insert("overtime_height", tfxAttributeGraph);
-	names_and_types.Insert("overtime_overal_scale", tfxAttributeGraph);
-	//files spelled this "overal/global_overall_scale", tfxAttributeGraph);
-	names_and_types.Insert("overtime_overall_scale", tfxAttributeGraph);
-	names_and_types.Insert("overtime_weight", tfxAttributeGraph);
-	names_and_types.Insert("overtime_spin", tfxAttributeGraph);
-	names_and_types.Insert("overtime_roll_spin", tfxAttributeGraph);
-	names_and_types.Insert("overtime_pitch_spin", tfxAttributeGraph);
-	names_and_types.Insert("overtime_yaw_spin", tfxAttributeGraph);
-	names_and_types.Insert("overtime_stretch", tfxAttributeGraph);
-	names_and_types.Insert("overtime_red", tfxAttributeGraph);
-	names_and_types.Insert("overtime_green", tfxAttributeGraph);
-	names_and_types.Insert("overtime_blue", tfxAttributeGraph);
-	names_and_types.Insert("overtime_opacity", tfxAttributeGraph);    //Legacy
-	names_and_types.Insert("overtime_blendfactor", tfxAttributeGraph);
-	names_and_types.Insert("overtime_heat_response", tfxAttributeGraph);
-	names_and_types.Insert("overtime_intensity", tfxAttributeGraph);
-	names_and_types.Insert("overtime_red_hint", tfxAttributeGraph);
-	names_and_types.Insert("overtime_green_hint", tfxAttributeGraph);
-	names_and_types.Insert("overtime_blue_hint", tfxAttributeGraph);
-	names_and_types.Insert("overtime_blendfactor_hint", tfxAttributeGraph);
-	names_and_types.Insert("overtime_alpha_sharpness", tfxAttributeGraph);
-	names_and_types.Insert("overtime_curved_alpha", tfxAttributeGraph);
-	names_and_types.Insert("overtime_gradient_mapper", tfxAttributeGraph);
-	names_and_types.Insert("overtime_velocity_turbulance", tfxAttributeGraph);
-	names_and_types.Insert("overtime_velocity_adjuster", tfxAttributeGraph);
-	names_and_types.Insert("overtime_noise_resolution", tfxAttributeGraph);
-	names_and_types.Insert("overtime_motion_randomness", tfxAttributeGraph);
-	names_and_types.Insert("overtime_uv_offset_y", tfxAttributeGraph);
-	names_and_types.Insert("overtime_uv_scale_y", tfxAttributeGraph);
-
-	names_and_types.Insert("factor_life", tfxAttributeGraph);
-	names_and_types.Insert("factor_velocity", tfxAttributeGraph);
-	names_and_types.Insert("factor_size", tfxAttributeGraph);
-	names_and_types.Insert("factor_intensity", tfxAttributeGraph);
-
-	names_and_types.Insert("overlength_intensity", tfxAttributeGraph);
-	names_and_types.Insert("overlength_alpha_sharpness", tfxAttributeGraph);
-	names_and_types.Insert("overlength_curved_alpha", tfxAttributeGraph);
-	names_and_types.Insert("overlength_gradient_map", tfxAttributeGraph);
-	names_and_types.Insert("overlength_width", tfxAttributeGraph);
-	names_and_types.Insert("overlength_fixed_angle", tfxAttributeGraph);
-	names_and_types.Insert("overlength_morph_bias", tfxAttributeGraph);
-	names_and_types.Insert("overtime_morph_amount", tfxAttributeGraph);
-	names_and_types.Insert("overtime_noise_amount", tfxAttributeGraph);
-	names_and_types.Insert("overtime_noise_scroll", tfxAttributeGraph);
-	names_and_types.Insert("overlength_noise_envelope", tfxAttributeGraph);
-	names_and_types.Insert("overtime_lag_amount", tfxAttributeGraph);
-	names_and_types.Insert("overlength_lag_profile", tfxAttributeGraph);
-	names_and_types.Insert("overtime_hue", tfxAttributeGraph);
-	names_and_types.Insert("overlength_hue", tfxAttributeGraph);
-	names_and_types.Insert("lod_amount", tfxAttributeGraph);
-	names_and_types.Insert("lod_size", tfxAttributeGraph);
-	names_and_types.Insert("overtime_clip_offset", tfxAttributeGraph);
-	names_and_types.Insert("overtime_clip_size", tfxAttributeGraph);
-	names_and_types.Insert("overtime_clip_start", tfxAttributeGraph);
-	names_and_types.Insert("overtime_clip_end", tfxAttributeGraph);
-
-	names_and_types.Insert("transform_roll", tfxTransformGraph);
-	names_and_types.Insert("transform_pitch", tfxTransformGraph);
-	names_and_types.Insert("transform_yaw", tfxTransformGraph);
-	names_and_types.Insert("propery_emitter_roll", tfxTransformGraph);	//legacy
-	names_and_types.Insert("propery_emitter_pitch", tfxTransformGraph);	//legacy
-	names_and_types.Insert("propery_emitter_yaw", tfxTransformGraph);	//legacy
-	names_and_types.Insert("transform_translate_x", tfxTransformGraph);
-	names_and_types.Insert("transform_translate_y", tfxTransformGraph);
-	names_and_types.Insert("transform_translate_z", tfxTransformGraph);
-	names_and_types.Insert("keyframe_translate_x", tfxTransformGraph);	//legacy
-	names_and_types.Insert("keyframe_translate_y", tfxTransformGraph);	//legacy
-	names_and_types.Insert("keyframe_translate_z", tfxTransformGraph);	//legacy
-
-	//Graph properties
-	names_and_types.Insert("sampling_type", tfxUInt);
-	names_and_types.Insert("easing_type", tfxUInt);
-	names_and_types.Insert("oscillator_type", tfxUInt);
-	names_and_types.Insert("enable_oscillator", tfxBool);
-	names_and_types.Insert("multi_node", tfxBool);
-	names_and_types.Insert("use_bezier_sampling", tfxBool);
-	names_and_types.Insert("oscillator_frequency", tfxFloat);
-	names_and_types.Insert("oscillator_amplitude", tfxFloat);
-	names_and_types.Insert("oscillator_offset_x", tfxFloat);
-	names_and_types.Insert("oscillator_offset_y", tfxFloat);
-
-	//Path properties
-	names_and_types.Insert("path_mode_origin", tfxBool);
-	names_and_types.Insert("path_mode_node", tfxBool);
-	names_and_types.Insert("path_node_count", tfxUInt);
-	names_and_types.Insert("path_reverse_direction", tfxBool);
-	names_and_types.Insert("path_extrusion_type", tfxSInt);
-	names_and_types.Insert("path_generator_type", tfxSInt);
-	names_and_types.Insert("path_rotation_range", tfxFloat);
-	names_and_types.Insert("path_rotation_pitch", tfxFloat);
-	names_and_types.Insert("path_rotation_yaw", tfxFloat);
-	names_and_types.Insert("path_rotation_lifetime", tfxFloat);
-	names_and_types.Insert("maximum_active_paths", tfxUInt);
-	names_and_types.Insert("maximum_path_cycles", tfxUInt);
-	names_and_types.Insert("path_rotation_stagger", tfxFloat);
-	names_and_types.Insert("path_rotation_range_yaw_only", tfxBool);
-	names_and_types.Insert("path_rotation_steps_restart", tfxBool);
-	names_and_types.Insert("path_rotation_distribution", tfxSInt);
-	names_and_types.Insert("path_rotation_divisions", tfxUInt);
-	names_and_types.Insert("path_rotation_jitter", tfxFloat);
-	names_and_types.Insert("path_handle_x", tfxFloat);
-	names_and_types.Insert("path_handle_y", tfxFloat);
-	names_and_types.Insert("path_handle_z", tfxFloat);
-
-	//Sprite/Ribbon data settings
-	names_and_types.Insert("start_offset", tfxUInt);
-	names_and_types.Insert("frames_after_compression", tfxUInt);
-	names_and_types.Insert("real_frames", tfxUInt);
-	names_and_types.Insert("frame_count", tfxUInt);
-	names_and_types.Insert("total_sprites", tfxUInt);
-	names_and_types.Insert("total_memory_for_sprites", tfxUInt);
-	names_and_types.Insert("flags", tfxUInt);
-	names_and_types.Insert("animation_flags", tfxUInt);
-	names_and_types.Insert("animation_time", tfxFloat);
-	names_and_types.Insert("animation_length_in_time", tfxFloat);
-	names_and_types.Insert("name", tfxString);
-	names_and_types.Insert("path_hash", tfxUInt64);
-	names_and_types.Insert("layer_mask", tfxUInt64);
-
-	names_and_types.Insert("total_ribbons", tfxUInt);
-	names_and_types.Insert("total_memory_for_ribbons", tfxUInt);
-	names_and_types.Insert("ribbon_start_offset", tfxUInt);
-	names_and_types.Insert("ribbon_segment_start_offset", tfxUInt);
-	names_and_types.Insert("ribbon_property_start", tfxUInt);
-	names_and_types.Insert("ribbon_property_count", tfxUInt);
-
-	//Frame meta
-	names_and_types.Insert("total_sprites", tfxUInt);
-	names_and_types.Insert("min_corner", tfxFloat3);
-	names_and_types.Insert("max_corner", tfxFloat3);
-
-	//Ribbon frame meta
-	names_and_types.Insert("index_offset", tfxUInt);
-	names_and_types.Insert("ribbon_count", tfxUInt);
-	names_and_types.Insert("captured_offset", tfxUInt);
-
-	//Sprite data emitter properties
-	names_and_types.Insert("animation_frames", tfxFloat);
-	names_and_types.Insert("handle", tfxFloat2);
-	names_and_types.Insert("start_frame_index", tfxUInt);
-	names_and_types.Insert("color_ramp_index", tfxUInt);
-
-	//Animation settings
-	names_and_types.Insert("layer", tfxUInt);
-	names_and_types.Insert("animation_flags", tfxUInt);
-	names_and_types.Insert("sprite_data_seed", tfxUInt);
-	names_and_types.Insert("sprite_data_flags", tfxUInt);
-	names_and_types.Insert("sprite_data_frames", tfxUInt);
-	names_and_types.Insert("sprite_data_frame_offset", tfxUInt);
-	names_and_types.Insert("sprite_data_extra_frames_count", tfxUInt);
-	names_and_types.Insert("sprite_data_playback_speed", tfxFloat);
-	names_and_types.Insert("sprite_data_recording_frame_rate", tfxFloat);
-	names_and_types.Insert("preview_camera_position_x", tfxFloat);
-	names_and_types.Insert("preview_camera_position_y", tfxFloat);
-	names_and_types.Insert("preview_camera_position_z", tfxFloat);
-	names_and_types.Insert("preview_camera_pitch", tfxFloat);
-	names_and_types.Insert("preview_camera_yaw", tfxFloat);
-	names_and_types.Insert("preview_camera_fov", tfxFloat);
-	names_and_types.Insert("preview_camera_floor_height", tfxFloat);
-	names_and_types.Insert("preview_camera_isometric", tfxBool);
-	names_and_types.Insert("preview_camera_isometric_scale", tfxFloat);
-	names_and_types.Insert("preview_camera_speed", tfxFloat);
-	names_and_types.Insert("preview_light_yaw", tfxFloat);
-	names_and_types.Insert("preview_light_pitch", tfxFloat);
-	names_and_types.Insert("preview_light_intensity", tfxFloat);
-	names_and_types.Insert("preview_light_color_r", tfxFloat);
-	names_and_types.Insert("preview_light_color_g", tfxFloat);
-	names_and_types.Insert("preview_light_color_b", tfxFloat);
-	names_and_types.Insert("preview_sky_color_r", tfxFloat);
-	names_and_types.Insert("preview_sky_color_g", tfxFloat);
-	names_and_types.Insert("preview_sky_color_b", tfxFloat);
-	names_and_types.Insert("preview_ground_color_r", tfxFloat);
-	names_and_types.Insert("preview_ground_color_g", tfxFloat);
-	names_and_types.Insert("preview_ground_color_b", tfxFloat);
-	names_and_types.Insert("preview_effect_z_offset", tfxFloat);
-	names_and_types.Insert("preview_camera_hide_floor", tfxBool);
-	names_and_types.Insert("preview_attach_effect_to_camera", tfxBool);
-	names_and_types.Insert("preview_camera_view_mode", tfxSInt);
+	for (tfxU32 index = 0; index != tfx__graph_name_entry_count; ++index) {
+		const tfx_graph_name_entry_t &entry = tfx__graph_name_entries[index];
+		if (entry.flags & tfxGraphName_dictionary_attribute) {
+			names_and_types.Insert(entry.name, tfxAttributeGraph);
+		} else if (entry.flags & tfxGraphName_dictionary_transform) {
+			names_and_types.Insert(entry.name, tfxTransformGraph);
+		}
+	}
 
 	dictionary->initialised = true;
 }
@@ -6052,299 +5909,124 @@ void tfx__assign_sprite_data_metrics_property_u32(tfx_sprite_data_metrics_t *met
 		metrics->ribbon_property_count = value;
 }
 
-tfxINTERNAL inline bool tfx__property_u32(tfx_property_value_t *out_value, tfxU32 value) {
-	out_value->type = tfxUInt;
-	out_value->uint_value = value;
-	return true;
+tfxINTERNAL inline void tfx__set_flag_bit(tfxU32 *flags, tfxU32 bit, bool enabled) {
+	if (enabled) {
+		*flags |= bit;
+	} else {
+		*flags &= ~bit;
+	}
 }
 
-tfxINTERNAL inline bool tfx__property_int(tfx_property_value_t *out_value, int value) {
-	out_value->type = tfxSInt;
-	out_value->int_value = value;
-	return true;
-}
-
-tfxINTERNAL inline bool tfx__property_float(tfx_property_value_t *out_value, float value) {
-	out_value->type = tfxFloat;
-	out_value->float_value = value;
-	return true;
-}
-
-tfxINTERNAL inline bool tfx__property_bool(tfx_property_value_t *out_value, tfxU64 masked_flags) {
-	out_value->type = tfxBool;
-	out_value->bool_value = masked_flags != 0;
-	return true;
-}
-
-tfxINTERNAL inline bool tfx__property_u64(tfx_property_value_t *out_value, tfxU64 value) {
-	out_value->type = tfxUInt64;
-	out_value->uint64_value = value;
-	return true;
-}
-
-tfxINTERNAL inline bool tfx__property_string(tfx_property_value_t *out_value, const char *value) {
-	out_value->type = tfxString;
-	out_value->string_value = value;
-	return true;
-}
-
-//With name null it lists instead: the list_index'th name checked matches and is returned in listed_name
-typedef struct tfx_property_query_s {
-	const char *name;
-	tfxU32 list_index;
-	tfxU32 checked;
-	const char *listed_name;
-} tfx_property_query_t;
-
-tfxINTERNAL inline bool tfx__property_is(tfx_property_query_t *query, const char *name) {
-	if (query->name) return !strcmp(query->name, name);
-	if (query->checked++ != query->list_index) return false;
-	query->listed_name = name;
-	return true;
-}
-
-//The one place that maps a saved property name to its field. Undo snapshots go through it via tfx__get_property_as_string.
-tfxINTERNAL bool tfx__descriptor_property(tfx_effect_descriptor effect, tfx_property_query_t *query, tfx_property_value_t *out_value) {
-	if (tfx__property_is(query, "name")) return tfx__property_string(out_value, effect->name.c_str());
-	if (effect->type == tfxFolder) return false;
-
+tfxINTERNAL tfx_byte *tfx__resolve_property_owner(tfx_effect_descriptor effect, const tfx_property_descriptor_t *property_descriptor, bool lazy_create_path) {
 	tfx_library library = effect->library;
-	tfx_common_state_properties_t &state_properties = effect->state_properties;
-	tfx_shared_properties_t *shared_properties = tfx__get_shared_emitter_properties(effect);
-	tfx_particle_emitter_properties_t *emitter_properties = nullptr;
-	tfx_gpu_particle_properties_t *gpu_properties = nullptr;
-	tfx_ribbon_emitter_properties_t *ribbon_properties = nullptr;
-	if (effect->type == tfxEmitterType) {
-		emitter_properties = tfx__get_particle_emitter_properties(effect);
-		gpu_properties = tfx__get_gpu_particle_properties(effect);
-	} else if (effect->type == tfxRibbonType) {
-		ribbon_properties = tfx__get_ribbon_emitter_properties(effect);
+	switch (property_descriptor->owner) {
+		case tfxPropertyOwner_descriptor:
+			return (tfx_byte *)effect;
+		case tfxPropertyOwner_shared:
+			return (tfx_byte *)tfx__get_shared_emitter_properties(effect);
+		case tfxPropertyOwner_emitter:
+			return effect->type == tfxEmitterType ? (tfx_byte *)tfx__get_particle_emitter_properties(effect) : nullptr;
+		case tfxPropertyOwner_gpu:
+			return effect->type == tfxEmitterType ? (tfx_byte *)tfx__get_gpu_particle_properties(effect) : nullptr;
+		case tfxPropertyOwner_ribbon:
+			return effect->type == tfxRibbonType ? (tfx_byte *)tfx__get_ribbon_emitter_properties(effect) : nullptr;
+		case tfxPropertyOwner_path:
+			if (lazy_create_path) {
+				return (tfx_byte *)&library->paths[tfx__create_emitter_path_attributes(effect)];
+			}
+			return effect->state_properties.path_attributes != tfxINVALID ? (tfx_byte *)&library->paths[effect->state_properties.path_attributes] : nullptr;
+		case tfxPropertyOwner_sprite_data:
+			return (effect->type == tfxEffectType && effect->sprite_data_settings_index != tfxINVALID) ? (tfx_byte *)&library->sprite_data_settings[effect->sprite_data_settings_index] : nullptr;
+		case tfxPropertyOwner_preview_camera:
+			return (effect->type == tfxEffectType && effect->preview_camera_settings != tfxINVALID) ? (tfx_byte *)&library->preview_camera_settings[effect->preview_camera_settings] : nullptr;
+		case tfxPropertyOwner_color_ramps:
+			return effect->state_properties.graph_list_index != tfxINVALID ? (tfx_byte *)&library->graphs[effect->state_properties.graph_list_index].color_ramps : nullptr;
+		default:
+			return nullptr;
 	}
+}
 
-	//Descriptor fields
-	if (tfx__property_is(query, "sort_passes")) return tfx__property_u32(out_value, effect->sort_passes);
-	if (tfx__property_is(query, "warmup_time")) return tfx__property_float(out_value, effect->warmup_time);
-	if (tfx__property_is(query, "lod_distance_1")) return tfx__property_float(out_value, effect->lod_distances[0]);
-	if (tfx__property_is(query, "lod_distance_2")) return tfx__property_float(out_value, effect->lod_distances[1]);
-	if (tfx__property_is(query, "lod_distance_3")) return tfx__property_float(out_value, effect->lod_distances[2]);
-	if (tfx__property_is(query, "noise_base_offset_range")) return tfx__property_float(out_value, effect->noise_base_offset_range);
-	if (tfx__property_is(query, "emitter_handle_x")) return tfx__property_float(out_value, effect->emitter_handle.x);
-	if (tfx__property_is(query, "emitter_handle_y")) return tfx__property_float(out_value, effect->emitter_handle.y);
-	if (tfx__property_is(query, "emitter_handle_z")) return tfx__property_float(out_value, effect->emitter_handle.z);
-	if (tfx__property_is(query, "delay_spawning")) return tfx__property_float(out_value, state_properties.delay_spawning);
-	if (tfx__property_is(query, "loop_length")) return tfx__property_float(out_value, state_properties.loop_length);
-	if (tfx__property_is(query, "image_end_frame")) return tfx__property_float(out_value, state_properties.end_frame);
-	if (tfx__property_is(query, "color_interpolation_mode")) {
-		if (state_properties.graph_list_index == tfxINVALID) return false;
-		return tfx__property_int(out_value, library->graphs[state_properties.graph_list_index].color_ramps.interpolation_mode);
+tfxINTERNAL bool tfx__read_descriptor_property(tfx_effect_descriptor effect, const tfx_property_descriptor_t *property_descriptor, tfx_property_value_t *out_value) {
+	if (property_descriptor->flags & tfxPropertyFlag_load_only) {
+		return false;
 	}
-
-	if (tfx__property_is(query, "global_uniform_size")) return tfx__property_bool(out_value, effect->effect_flags & tfxEffectPropertyFlags_global_uniform_size);
-	if (tfx__property_is(query, "draw_order_by_age")) return tfx__property_bool(out_value, effect->effect_flags & tfxEffectPropertyFlags_age_order);
-	if (tfx__property_is(query, "draw_order_by_depth")) return tfx__property_bool(out_value, effect->effect_flags & tfxEffectPropertyFlags_depth_draw_order);
-	if (tfx__property_is(query, "guaranteed_draw_order")) return tfx__property_bool(out_value, effect->effect_flags & tfxEffectPropertyFlags_guaranteed_order);
-	if (tfx__property_is(query, "include_in_sprite_data_export")) return tfx__property_bool(out_value, effect->effect_flags & tfxEffectPropertyFlags_include_in_sprite_data_export);
-	if (tfx__property_is(query, "user_spawn_locations")) return tfx__property_bool(out_value, effect->effect_flags & tfxEffectPropertyFlags_user_spawn_locations);
-	if (tfx__property_is(query, "lod")) return tfx__property_bool(out_value, effect->effect_flags & tfxEffectPropertyFlags_lod);
-
-	if (tfx__property_is(query, "random_color")) return tfx__property_bool(out_value, state_properties.shared_flags & tfxSharedEmitterPropertyFlags_random_color);
-	if (tfx__property_is(query, "exclude_from_global_hue")) return tfx__property_bool(out_value, state_properties.shared_flags & tfxSharedEmitterPropertyFlags_exclude_from_hue_adjustments);
-	if (tfx__property_is(query, "relative_position")) return tfx__property_bool(out_value, state_properties.shared_flags & tfxSharedEmitterPropertyFlags_relative_position);
-	if (tfx__property_is(query, "hidden")) return tfx__property_bool(out_value, state_properties.shared_flags & tfxSharedEmitterPropertyFlags_hidden);
-	if (tfx__property_is(query, "single")) return tfx__property_bool(out_value, state_properties.shared_flags & tfxSharedEmitterPropertyFlags_single);
-	if (tfx__property_is(query, "spawn_on_grid")) return tfx__property_bool(out_value, state_properties.shared_flags & tfxSharedEmitterPropertyFlags_spawn_on_grid);
-	if (tfx__property_is(query, "grid_spawn_clockwise")) return tfx__property_bool(out_value, state_properties.shared_flags & tfxSharedEmitterPropertyFlags_grid_spawn_clockwise);
-	if (tfx__property_is(query, "fill_area")) return tfx__property_bool(out_value, state_properties.shared_flags & tfxSharedEmitterPropertyFlags_fill_area);
-	if (tfx__property_is(query, "grid_spawn_random")) return tfx__property_bool(out_value, state_properties.shared_flags & tfxSharedEmitterPropertyFlags_grid_spawn_random);
-	if (tfx__property_is(query, "uniform_distribution")) return tfx__property_bool(out_value, state_properties.shared_flags & tfxSharedEmitterPropertyFlags_uniform_distribution);
-	if (tfx__property_is(query, "emitter_handle_auto_center")) return tfx__property_bool(out_value, state_properties.shared_flags & tfxSharedEmitterPropertyFlags_emitter_handle_auto_center);
-	if (tfx__property_is(query, "image_reverse_animation")) return tfx__property_bool(out_value, state_properties.shared_flags & tfxSharedEmitterPropertyFlags_reverse_animation);
-	if (tfx__property_is(query, "image_play_once")) return tfx__property_bool(out_value, state_properties.shared_flags & tfxSharedEmitterPropertyFlags_play_once);
-	if (tfx__property_is(query, "image_animate")) return tfx__property_bool(out_value, state_properties.shared_flags & tfxSharedEmitterPropertyFlags_animate);
-	if (tfx__property_is(query, "image_random_start_frame")) return tfx__property_bool(out_value, state_properties.shared_flags & tfxSharedEmitterPropertyFlags_random_start_frame);
-	if (tfx__property_is(query, "spawn_location_source")) return tfx__property_bool(out_value, state_properties.shared_flags & tfxSharedEmitterPropertyFlags_spawn_location_source);
-	if (tfx__property_is(query, "use_color_hint")) return tfx__property_bool(out_value, state_properties.shared_flags & tfxSharedEmitterPropertyFlags_use_color_hint);
-
-	if (tfx__property_is(query, "run_on_gpu")) return tfx__property_bool(out_value, state_properties.property_flags & tfxEmitterPropertyFlags_run_on_gpu);
-	if (tfx__property_is(query, "relative_angle")) return tfx__property_bool(out_value, state_properties.property_flags & tfxEmitterPropertyFlags_relative_angle);
-	if (tfx__property_is(query, "match_amount_to_grid_points")) return tfx__property_bool(out_value, state_properties.property_flags & tfxEmitterPropertyFlags_match_amount_to_grid_points);
-	if (tfx__property_is(query, "wrap_single_sprite")) return tfx__property_bool(out_value, state_properties.property_flags & tfxEmitterPropertyFlags_wrap_single_sprite);
-	if (tfx__property_is(query, "area_open_ends")) return tfx__property_bool(out_value, state_properties.property_flags & tfxEmitterPropertyFlags_area_open_ends);
-	if (tfx__property_is(query, "edge_traversal")) return tfx__property_bool(out_value, state_properties.property_flags & tfxEmitterPropertyFlags_edge_traversal);
-	if (tfx__property_is(query, "base_uniform_size")) return tfx__property_bool(out_value, state_properties.property_flags & tfxEmitterPropertyFlags_base_uniform_size);
-	if (tfx__property_is(query, "lifetime_uniform_size")) return tfx__property_bool(out_value, state_properties.property_flags & tfxEmitterPropertyFlags_lifetime_uniform_size);
-	if (tfx__property_is(query, "use_spawn_ratio")) return tfx__property_bool(out_value, state_properties.property_flags & tfxEmitterPropertyFlags_use_spawn_ratio);
-	if (tfx__property_is(query, "alt_velocity_lifetime_sampling")) return tfx__property_bool(out_value, state_properties.property_flags & tfxEmitterPropertyFlags_alt_velocity_lifetime_sampling);
-	if (tfx__property_is(query, "alt_color_lifetime_sampling")) return tfx__property_bool(out_value, state_properties.property_flags & tfxEmitterPropertyFlags_alt_color_lifetime_sampling);
-	if (tfx__property_is(query, "alt_size_lifetime_sampling")) return tfx__property_bool(out_value, state_properties.property_flags & tfxEmitterPropertyFlags_alt_size_lifetime_sampling);
-	if (tfx__property_is(query, "use_path_as_trajectory")) return tfx__property_bool(out_value, state_properties.property_flags & tfxEmitterPropertyFlags_use_path_as_trajectory);
-	if (tfx__property_is(query, "orient_to_camera")) return tfx__property_bool(out_value, state_properties.property_flags & tfxEmitterPropertyFlags_orient_to_camera);
-	if (tfx__property_is(query, "enable_global_forces")) return tfx__property_bool(out_value, state_properties.property_flags & tfxEmitterPropertyFlags_enable_global_forces);
-
-	if (tfx__property_is(query, "static_ribbon")) return tfx__property_bool(out_value, effect->ribbon_flags & tfxRibbonPropertyFlags_static);
-	if (tfx__property_is(query, "ribbon_path_morph")) return tfx__property_bool(out_value, effect->ribbon_flags & tfxRibbonPropertyFlags_enable_morph);
-	if (tfx__property_is(query, "ribbon_noise")) return tfx__property_bool(out_value, effect->ribbon_flags & tfxRibbonPropertyFlags_enable_noise);
-	if (tfx__property_is(query, "ribbon_lag")) return tfx__property_bool(out_value, effect->ribbon_flags & tfxRibbonPropertyFlags_enable_lag);
-	if (tfx__property_is(query, "ribbon_orient_to_surface_normal")) return tfx__property_bool(out_value, effect->ribbon_flags & tfxRibbonPropertyFlags_orient_to_surface_normal);
-
-	if (shared_properties) {
-		if (tfx__property_is(query, "spawn_amount")) return tfx__property_u32(out_value, shared_properties->spawn_amount);
-		if (tfx__property_is(query, "spawn_amount_variation")) return tfx__property_u32(out_value, shared_properties->spawn_amount_variation);
-		if (tfx__property_is(query, "layer")) return tfx__property_u32(out_value, shared_properties->layer);
-		if (tfx__property_is(query, "single_shot_limit")) return tfx__property_u32(out_value, shared_properties->single_shot_limit);
-		if (tfx__property_is(query, "single_decay_amount")) return tfx__property_u32(out_value, shared_properties->single_decay_amount);
-		if (tfx__property_is(query, "single_decay_time")) return tfx__property_float(out_value, shared_properties->single_decay_time);
-		if (tfx__property_is(query, "single_decay_shape")) return tfx__property_float(out_value, shared_properties->single_decay_shape);
-		if (tfx__property_is(query, "emission_type")) return tfx__property_int(out_value, shared_properties->emission_type);
-		if (tfx__property_is(query, "grid_rows")) return tfx__property_float(out_value, shared_properties->grid_points.x);
-		if (tfx__property_is(query, "grid_columns")) return tfx__property_float(out_value, shared_properties->grid_points.y);
-		if (tfx__property_is(query, "grid_depth")) return tfx__property_float(out_value, shared_properties->grid_points.z);
-		if (tfx__property_is(query, "base_noise_step_x")) return tfx__property_float(out_value, shared_properties->base_noise_step.x);
-		if (tfx__property_is(query, "base_noise_step_y")) return tfx__property_float(out_value, shared_properties->base_noise_step.y);
-		if (tfx__property_is(query, "base_noise_step_z")) return tfx__property_float(out_value, shared_properties->base_noise_step.z);
-		if (tfx__property_is(query, "noise_offset_variation")) return tfx__property_float(out_value, shared_properties->noise_offset_variation);
-		if (tfx__property_is(query, "image_start_frame")) return tfx__property_float(out_value, shared_properties->start_frame);
-		if (tfx__property_is(query, "image_frame_rate")) return tfx__property_float(out_value, shared_properties->frame_rate);
-		if (tfx__property_is(query, "image_hash")) return tfx__property_u64(out_value, shared_properties->image_hash);
-		if (tfx__property_is(query, "spawn_map_hash")) return tfx__property_u64(out_value, shared_properties->spawn_map_hash);
-		if (tfx__property_is(query, "spawn_map_source_hash")) return tfx__property_u64(out_value, shared_properties->spawn_map_source_hash);
-		if (tfx__property_is(query, "spawn_map_source_frame")) return tfx__property_u32(out_value, shared_properties->spawn_map_source_frame);
-		if (tfx__property_is(query, "spawn_map_resolution")) return tfx__property_u32(out_value, shared_properties->spawn_map_resolution);
-		if (tfx__property_is(query, "spawn_map_threshold")) return tfx__property_u32(out_value, shared_properties->spawn_map_threshold);
-		if (tfx__property_is(query, "spawn_map_channel")) return tfx__property_u32(out_value, shared_properties->spawn_map_channel);
-		if (tfx__property_is(query, "paired_emitter_hash")) return tfx__property_u64(out_value, shared_properties->paired_emitter_hash);
+	if (strcmp(property_descriptor->name, "name") == 0) {
+		out_value->type = tfxString;
+		out_value->string_value = effect->name.c_str();
+		return true;
 	}
-
-	if (emitter_properties) {
-		if (tfx__property_is(query, "emission_divisions")) return tfx__property_u32(out_value, emitter_properties->emission_steps.divisions);
-		if (tfx__property_is(query, "roll_divisions")) return tfx__property_u32(out_value, emitter_properties->roll_steps.divisions);
-		if (tfx__property_is(query, "vector_align_type")) return tfx__property_u32(out_value, (tfxU32)emitter_properties->vector_align_type);
-		if (tfx__property_is(query, "angle_setting")) return tfx__property_u32(out_value, (tfxU32)emitter_properties->angle_settings);
-		if (tfx__property_is(query, "emission_direction")) return tfx__property_int(out_value, emitter_properties->emission_direction);
-		if (tfx__property_is(query, "noise_algorithm")) return tfx__property_int(out_value, emitter_properties->noise_algorithm);
-		if (tfx__property_is(query, "end_behaviour")) return tfx__property_int(out_value, emitter_properties->end_behaviour);
-		if (tfx__property_is(query, "emission_distribution")) return tfx__property_int(out_value, emitter_properties->emission_steps.distribution);
-		if (tfx__property_is(query, "emission_layout")) return tfx__property_int(out_value, tfx__get_emission_step_layout(&emitter_properties->emission_steps));
-		if (tfx__property_is(query, "roll_distribution")) return tfx__property_int(out_value, emitter_properties->roll_steps.distribution);
-		if (tfx__property_is(query, "drag_half_life")) return tfx__property_float(out_value, emitter_properties->drag_half_life);
-		if (tfx__property_is(query, "noise_speed_bias")) return tfx__property_float(out_value, emitter_properties->noise_speed_bias);
-		if (tfx__property_is(query, "spawn_impulse")) return tfx__property_float(out_value, emitter_properties->spawn_impulse);
-		if (tfx__property_is(query, "spawn_impulse_variation")) return tfx__property_float(out_value, emitter_properties->spawn_impulse_variation);
-		if (tfx__property_is(query, "spawn_distance_spacing")) return tfx__property_float(out_value, emitter_properties->spawn_distance_spacing);
-		if (tfx__property_is(query, "spawn_distance_max_rate")) return tfx__property_float(out_value, emitter_properties->spawn_distance_max_rate);
-		if (tfx__property_is(query, "drag_variation")) return tfx__property_float(out_value, emitter_properties->drag_variation);
-		if (tfx__property_is(query, "emission_jitter")) return tfx__property_float(out_value, emitter_properties->emission_steps.jitter);
-		if (tfx__property_is(query, "roll_jitter")) return tfx__property_float(out_value, emitter_properties->roll_steps.jitter);
-		if (tfx__property_is(query, "emission_steps_restart")) return tfx__property_bool(out_value, emitter_properties->emission_steps.flags & tfxAngleStepFlags_restart_each_spawn);
-		if (tfx__property_is(query, "emission_ring")) return tfx__property_bool(out_value, emitter_properties->emission_steps.flags & tfxAngleStepFlags_ring);
-		if (tfx__property_is(query, "roll_steps_restart")) return tfx__property_bool(out_value, emitter_properties->roll_steps.flags & tfxAngleStepFlags_restart_each_spawn);
-		if (tfx__property_is(query, "angle_offset")) return tfx__property_float(out_value, state_properties.angle_offsets.roll);
-		if (tfx__property_is(query, "angle_offset_pitch")) return tfx__property_float(out_value, state_properties.angle_offsets.pitch);
-		if (tfx__property_is(query, "angle_offset_yaw")) return tfx__property_float(out_value, state_properties.angle_offsets.yaw);
+	if (effect->type == tfxFolder) {
+		return false;
 	}
-
-	if (gpu_properties) {
-		if (tfx__property_is(query, "billboard_option")) return tfx__property_u32(out_value, gpu_properties->flags & 0x3);
-		if (tfx__property_is(query, "alpha_threshold")) return tfx__property_float(out_value, gpu_properties->alpha_threshold);
-		if (tfx__property_is(query, "lighting_roundness")) return tfx__property_float(out_value, tfx__lighting_unorm8(gpu_properties->lighting, tfxLIGHTING_ROUNDNESS_SHIFT));
-		if (tfx__property_is(query, "lighting_wrap")) return tfx__property_float(out_value, tfx__lighting_unorm8(gpu_properties->lighting, tfxLIGHTING_WRAP_SHIFT));
-		if (tfx__property_is(query, "image_handle_x")) return tfx__property_float(out_value, gpu_properties->image_handle.x);
-		if (tfx__property_is(query, "image_handle_y")) return tfx__property_float(out_value, gpu_properties->image_handle.y);
+	if ((property_descriptor->flags & tfxPropertyFlag_require_emitter) && (effect->type != tfxEmitterType || !tfx__get_particle_emitter_properties(effect))) {
+		return false;
 	}
-
-	if (ribbon_properties) {
-		if (tfx__property_is(query, "ribbon_segment_count")) return tfx__property_u32(out_value, ribbon_properties->bucket_info.segment_count);
-		if (tfx__property_is(query, "ribbon_tessellation")) return tfx__property_u32(out_value, ribbon_properties->bucket_info.tessellation);
-		if (tfx__property_is(query, "ribbon_shader_type")) return tfx__property_u32(out_value, (tfxU32)ribbon_properties->angle_type);
-		if (tfx__property_is(query, "ribbon_noise_algorithm")) return tfx__property_u32(out_value, (tfxU32)ribbon_properties->noise_algorithm);
-		if (tfx__property_is(query, "ribbon_noise_octaves")) return tfx__property_u32(out_value, ribbon_properties->noise_octaves);
-		if (tfx__property_is(query, "ribbon_noise_frequency")) return tfx__property_float(out_value, ribbon_properties->noise_frequency);
-		if (tfx__property_is(query, "ribbon_noise_speed")) return tfx__property_float(out_value, ribbon_properties->noise_speed);
-		if (tfx__property_is(query, "ribbon_noise_phase_range")) return tfx__property_float(out_value, ribbon_properties->noise_phase_range);
-		if (tfx__property_is(query, "ribbon_noise_lock_rate")) return tfx__property_float(out_value, ribbon_properties->noise_lock_rate);
-		if (tfx__property_is(query, "ribbon_lag_time")) return tfx__property_float(out_value, ribbon_properties->lag_time);
-		if (tfx__property_is(query, "ribbon_alpha_threshold")) return tfx__property_float(out_value, ribbon_properties->alpha_threshold);
-		if (tfx__property_is(query, "ribbon_lighting_roundness")) return tfx__property_float(out_value, tfx__lighting_unorm8(ribbon_properties->lighting, tfxLIGHTING_ROUNDNESS_SHIFT));
-		if (tfx__property_is(query, "ribbon_lighting_wrap")) return tfx__property_float(out_value, tfx__lighting_unorm8(ribbon_properties->lighting, tfxLIGHTING_WRAP_SHIFT));
-		if (tfx__property_is(query, "ribbon_normal")) return tfx__property_u32(out_value, ribbon_properties->lighting & 0xFFu);
-		if (tfx__property_is(query, "ribbon_fixed_angle_normal_x")) return tfx__property_float(out_value, ribbon_properties->fixed_angle_normal.x);
-		if (tfx__property_is(query, "ribbon_fixed_angle_normal_y")) return tfx__property_float(out_value, ribbon_properties->fixed_angle_normal.y);
-		if (tfx__property_is(query, "ribbon_fixed_angle_normal_z")) return tfx__property_float(out_value, ribbon_properties->fixed_angle_normal.z);
+	tfx_byte *base = tfx__resolve_property_owner(effect, property_descriptor, false);
+	if (!base) {
+		return false;
 	}
-
-	if (state_properties.path_attributes != tfxINVALID) {
-		tfx_path_settings_t &path_settings = library->paths[state_properties.path_attributes].settings;
-		if (tfx__property_is(query, "maximum_active_paths")) return tfx__property_u32(out_value, path_settings.maximum_active_paths);
-		if (tfx__property_is(query, "maximum_path_cycles")) return tfx__property_u32(out_value, path_settings.maximum_paths);
-		if (tfx__property_is(query, "path_node_count")) return tfx__property_u32(out_value, path_settings.node_count);
-		if (tfx__property_is(query, "path_rotation_divisions")) return tfx__property_u32(out_value, path_settings.rotation_steps.divisions);
-		if (tfx__property_is(query, "path_extrusion_type")) return tfx__property_int(out_value, path_settings.extrusion_type);
-		if (tfx__property_is(query, "path_rotation_distribution")) return tfx__property_int(out_value, path_settings.rotation_steps.distribution);
-		if (tfx__property_is(query, "path_rotation_range")) return tfx__property_float(out_value, path_settings.rotation_range);
-		if (tfx__property_is(query, "path_rotation_pitch")) return tfx__property_float(out_value, path_settings.rotation_pitch);
-		if (tfx__property_is(query, "path_rotation_yaw")) return tfx__property_float(out_value, path_settings.rotation_yaw);
-		if (tfx__property_is(query, "path_rotation_lifetime")) return tfx__property_float(out_value, path_settings.rotation_cycle_length);
-		if (tfx__property_is(query, "path_rotation_stagger")) return tfx__property_float(out_value, path_settings.rotation_stagger);
-		if (tfx__property_is(query, "path_rotation_jitter")) return tfx__property_float(out_value, path_settings.rotation_steps.jitter);
-		if (tfx__property_is(query, "path_handle_x")) return tfx__property_float(out_value, path_settings.offset.x);
-		if (tfx__property_is(query, "path_handle_y")) return tfx__property_float(out_value, path_settings.offset.y);
-		if (tfx__property_is(query, "path_handle_z")) return tfx__property_float(out_value, path_settings.offset.z);
-		if (tfx__property_is(query, "path_mode_origin")) return tfx__property_bool(out_value, path_settings.flags & tfxPathFlags_mode_origin);
-		if (tfx__property_is(query, "path_mode_node")) return tfx__property_bool(out_value, path_settings.flags & tfxPathFlags_mode_node);
-		if (tfx__property_is(query, "path_rotation_range_yaw_only")) return tfx__property_bool(out_value, path_settings.flags & tfxPathFlags_rotation_range_yaw_only);
-		if (tfx__property_is(query, "path_rotation_steps_restart")) return tfx__property_bool(out_value, path_settings.rotation_steps.flags & tfxAngleStepFlags_restart_each_spawn);
-		if (tfx__property_is(query, "path_reverse_direction")) return tfx__property_bool(out_value, path_settings.flags & tfxPathFlags_reverse_direction);
+	const tfx_byte *field = base + property_descriptor->offset;
+	out_value->type = property_descriptor->type;
+	if (property_descriptor->kind == tfxPropertyType_flag_bit) {
+		tfxU32 bits;
+		memcpy(&bits, field, sizeof(bits));
+		out_value->bool_value = (bits & property_descriptor->bit_or_max) != 0;
+		return true;
 	}
-
-	//Only effects own sprite data and preview camera settings
-	if (effect->type != tfxEffectType) return false;
-
-
-	tfx_sprite_data_settings_t &sprite_data = library->sprite_data_settings[effect->sprite_data_settings_index];
-	if (tfx__property_is(query, "sprite_data_flags")) return tfx__property_u32(out_value, sprite_data.animation_flags & tfxAnimationFlags_needs_recording);
-	if (tfx__property_is(query, "sprite_data_seed")) return tfx__property_u32(out_value, sprite_data.seed);
-	if (tfx__property_is(query, "sprite_data_frame_offset")) return tfx__property_u32(out_value, (tfxU32)sprite_data.frame_offset);
-	if (tfx__property_is(query, "sprite_data_frames")) return tfx__property_u32(out_value, sprite_data.real_frames);
-	if (tfx__property_is(query, "sprite_data_extra_frames_count")) return tfx__property_u32(out_value, (tfxU32)sprite_data.extra_frames_count);
-	if (tfx__property_is(query, "sprite_data_playback_speed")) return tfx__property_float(out_value, sprite_data.playback_speed);
-	if (tfx__property_is(query, "sprite_data_recording_frame_rate")) return tfx__property_float(out_value, sprite_data.recording_frame_rate);
-
-	tfx_preview_camera_settings_t &preview_camera = library->preview_camera_settings[effect->preview_camera_settings];
-	if (tfx__property_is(query, "preview_camera_position_x")) return tfx__property_float(out_value, preview_camera.camera_settings.camera_position.x);
-	if (tfx__property_is(query, "preview_camera_position_y")) return tfx__property_float(out_value, preview_camera.camera_settings.camera_position.y);
-	if (tfx__property_is(query, "preview_camera_position_z")) return tfx__property_float(out_value, preview_camera.camera_settings.camera_position.z);
-	if (tfx__property_is(query, "preview_camera_pitch")) return tfx__property_float(out_value, preview_camera.camera_settings.camera_pitch);
-	if (tfx__property_is(query, "preview_camera_yaw")) return tfx__property_float(out_value, preview_camera.camera_settings.camera_yaw);
-	if (tfx__property_is(query, "preview_camera_fov")) return tfx__property_float(out_value, preview_camera.camera_settings.camera_fov);
-	if (tfx__property_is(query, "preview_camera_floor_height")) return tfx__property_float(out_value, preview_camera.camera_settings.camera_floor_height);
-	if (tfx__property_is(query, "preview_camera_isometric_scale")) return tfx__property_float(out_value, preview_camera.camera_settings.camera_isometric_scale);
-	if (tfx__property_is(query, "preview_effect_z_offset")) return tfx__property_float(out_value, preview_camera.effect_z_offset);
-	if (tfx__property_is(query, "preview_camera_speed")) return tfx__property_float(out_value, preview_camera.camera_speed);
-	if (tfx__property_is(query, "preview_light_yaw")) return tfx__property_float(out_value, preview_camera.light_yaw);
-	if (tfx__property_is(query, "preview_light_pitch")) return tfx__property_float(out_value, preview_camera.light_pitch);
-	if (tfx__property_is(query, "preview_light_intensity")) return tfx__property_float(out_value, preview_camera.light_intensity);
-	if (tfx__property_is(query, "preview_light_color_r")) return tfx__property_float(out_value, preview_camera.light_color.x);
-	if (tfx__property_is(query, "preview_light_color_g")) return tfx__property_float(out_value, preview_camera.light_color.y);
-	if (tfx__property_is(query, "preview_light_color_b")) return tfx__property_float(out_value, preview_camera.light_color.z);
-	if (tfx__property_is(query, "preview_sky_color_r")) return tfx__property_float(out_value, preview_camera.sky_color.x);
-	if (tfx__property_is(query, "preview_sky_color_g")) return tfx__property_float(out_value, preview_camera.sky_color.y);
-	if (tfx__property_is(query, "preview_sky_color_b")) return tfx__property_float(out_value, preview_camera.sky_color.z);
-	if (tfx__property_is(query, "preview_ground_color_r")) return tfx__property_float(out_value, preview_camera.ground_color.x);
-	if (tfx__property_is(query, "preview_ground_color_g")) return tfx__property_float(out_value, preview_camera.ground_color.y);
-	if (tfx__property_is(query, "preview_ground_color_b")) return tfx__property_float(out_value, preview_camera.ground_color.z);
-	if (tfx__property_is(query, "preview_camera_view_mode")) return tfx__property_int(out_value, preview_camera.view_mode);
-	if (tfx__property_is(query, "preview_attach_effect_to_camera")) return tfx__property_bool(out_value, preview_camera.attach_effect_to_camera);
-	if (tfx__property_is(query, "preview_camera_hide_floor")) return tfx__property_bool(out_value, preview_camera.camera_settings.camera_hide_floor);
-	if (tfx__property_is(query, "preview_camera_isometric")) return tfx__property_bool(out_value, preview_camera.camera_settings.camera_isometric);
-
-	return false;
+	if (property_descriptor->kind == tfxPropertyType_lighting_unorm8) {
+		tfxU32 lighting;
+		memcpy(&lighting, field, sizeof(lighting));
+		out_value->float_value = tfx__lighting_unorm8(lighting, property_descriptor->bit_or_max);
+		return true;
+	}
+	if (property_descriptor->kind == tfxPropertyType_custom) {
+		if (property_descriptor->type == tfxBool) {
+			tfxU32 bits;
+			memcpy(&bits, field, sizeof(bits));
+			out_value->bool_value = (bits & property_descriptor->bit_or_max) != 0;
+			return true;
+		}
+		if (strcmp(property_descriptor->name, "emission_layout") == 0) {
+			out_value->int_value = tfx__get_emission_step_layout(&((tfx_particle_emitter_properties_t *)base)->emission_steps);
+			return true;
+		}
+		if (strcmp(property_descriptor->name, "billboard_option") == 0) {
+			tfxU32 bits;
+			memcpy(&bits, field, sizeof(bits));
+			out_value->uint_value = bits & 0x3u;
+			return true;
+		}
+		if (strcmp(property_descriptor->name, "ribbon_normal") == 0) {
+			tfxU32 bits;
+			memcpy(&bits, field, sizeof(bits));
+			out_value->uint_value = bits & 0xFFu;
+			return true;
+		}
+		if (strcmp(property_descriptor->name, "sprite_data_flags") == 0) {
+			tfxU32 bits;
+			memcpy(&bits, field, sizeof(bits));
+			out_value->uint_value = bits & tfxAnimationFlags_needs_recording;
+			return true;
+		}
+	}
+	switch (property_descriptor->type) {
+		case tfxUInt:   memcpy(&out_value->uint_value, field, sizeof(out_value->uint_value)); return true;
+		case tfxSInt:   memcpy(&out_value->int_value, field, sizeof(out_value->int_value)); return true;
+		case tfxFloat:  memcpy(&out_value->float_value, field, sizeof(out_value->float_value)); return true;
+		case tfxBool:   memcpy(&out_value->bool_value, field, sizeof(out_value->bool_value)); return true;
+		case tfxUInt64: memcpy(&out_value->uint64_value, field, sizeof(out_value->uint64_value)); return true;
+		default:        return false;
+	}
 }
 
 bool tfx_GetDescriptorProperty(tfx_effect_descriptor effect, const char *property_name, tfx_property_value_t *out_value) {
 	TFX_ASSERT_HANDLE(effect);	//Not a valid descriptor handle
 	TFX_ASSERT(property_name && out_value);
-	tfx_property_query_t query = { property_name, 0, 0, nullptr };
-	return tfx__descriptor_property(effect, &query, out_value);
+	tfxU32 *found = tfxStore->property_lookup.AtPtr(property_name);
+	if (!found) {
+		return false;
+	}
+	return tfx__read_descriptor_property(effect, &tfx__property_descriptors[*found], out_value);
 }
 
 //Returns the tfx_property_value_t member that holds the value
@@ -6383,68 +6065,299 @@ void tfx_PrintDescriptorProperties(tfx_library library, const char *path) {
 	static const char *type_names[] = { "Effect", "Emitter", "Ribbon", "Folder" };
 	const char *type_name = descriptor->type <= tfxFolder ? type_names[descriptor->type] : "Descriptor";
 	tfxPrint("%s \"%s\", the names tfx_GetDescriptorProperty takes:", type_name, tfx_GetDescriptorPath(descriptor));
-	for (tfxU32 list_index = 0;; ++list_index) {
-		tfx_property_query_t query = { nullptr, list_index, 0, nullptr };
-		tfx_property_value_t property_value;
-		const bool applies = tfx__descriptor_property(descriptor, &query, &property_value);
-		if (!query.listed_name) {
-			break;
+	for (tfxU32 index = 0; index != tfx__property_descriptor_count; ++index) {
+		const tfx_property_descriptor_t *property_descriptor = &tfx__property_descriptors[index];
+		if (property_descriptor->flags & tfxPropertyFlag_load_only) {
+			continue;
 		}
-		if (applies) {
+		tfx_property_value_t property_value;
+		if (tfx__read_descriptor_property(descriptor, property_descriptor, &property_value)) {
 			tfx_str256_t value;
 			const char *member = tfx__format_property_value(&property_value, &value);
-			tfxPrint("  %s = %s (%s)", query.listed_name, value.c_str(), member);
+			tfxPrint("  %s = %s (%s)", property_descriptor->name, value.c_str(), member);
 		}
 	}
 }
 
-void tfx__assign_property_from_string(tfx_effect_descriptor effect, tfx_str256_t property_name, const char *value) {
+tfxINTERNAL void tfx__write_property_field(tfx_effect_descriptor effect, const tfx_property_descriptor_t *property_descriptor, const tfx_property_value_t *value, bool is_template, tfxU32 file_version) {
+	if (strcmp(property_descriptor->name, "name") == 0) {
+		TFX_ASSERT(strlen(value->string_value) <= 64);	//Trying to assign a property that is too large
+		effect->name.Set(value->string_value);
+		return;
+	}
+	if ((property_descriptor->flags & tfxPropertyFlag_require_emitter) && effect->type != tfxEmitterType) {
+		return;
+	}
+	if (!is_template && (property_descriptor->flags & tfxPropertyFlag_require_shared_load) && !tfx__get_shared_emitter_properties(effect)) {
+		return;
+	}
+	if (is_template && (property_descriptor->flags & tfxPropertyFlag_gpu_unshare)) {
+		tfx__unshare_template_color_ramp(effect);
+	}
+	tfx_byte *base = tfx__resolve_property_owner(effect, property_descriptor, !is_template);
+	if (!base) {
+		return;
+	}
+	tfx_byte *field = base + property_descriptor->offset;
+	if (property_descriptor->kind == tfxPropertyType_flag_bit) {
+		tfxU32 bits;
+		memcpy(&bits, field, sizeof(bits));
+		tfx__set_flag_bit(&bits, property_descriptor->bit_or_max, value->bool_value);
+		if (value->bool_value && property_descriptor->exclusive_sibling) {
+			tfxU32 *sibling_index = tfxStore->property_lookup.AtPtr(property_descriptor->exclusive_sibling);
+			if (sibling_index && tfx__property_descriptors[*sibling_index].kind == tfxPropertyType_flag_bit) {
+				bits &= ~tfx__property_descriptors[*sibling_index].bit_or_max;
+			}
+		}
+		memcpy(field, &bits, sizeof(bits));
+	} else if (property_descriptor->kind == tfxPropertyType_lighting_unorm8) {
+		tfxU32 lighting;
+		memcpy(&lighting, field, sizeof(lighting));
+		lighting = tfx__set_lighting_unorm8(lighting, property_descriptor->bit_or_max, value->float_value);
+		memcpy(field, &lighting, sizeof(lighting));
+	} else if (property_descriptor->kind == tfxPropertyType_direct) {
+		switch (property_descriptor->type) {
+			case tfxFloat: {
+				float float_value = value->float_value;
+				if ((property_descriptor->flags & tfxPropertyFlag_clamp_min_zero) || (is_template && (property_descriptor->flags & tfxPropertyFlag_clamp_min_zero_template))) {
+					float_value = float_value < 0.f ? 0.f : float_value;
+				} else if (is_template && (property_descriptor->flags & tfxPropertyFlag_clamp_min_one_template)) {
+					float_value = tfxMax(1.f, float_value);
+				} else if (property_descriptor->flags & tfxPropertyFlag_clamp_zero_to_one) {
+					float_value = tfx__Clamp(0.f, 1.f, float_value);
+				} else if (property_descriptor->flags & tfxPropertyFlag_clamp_negative_one_to_one) {
+					float_value = tfx__Clamp(-1.f, 1.f, float_value);
+				}
+				memcpy(field, &float_value, sizeof(float_value));
+				break;
+			}
+			case tfxUInt: {
+				tfxU32 uint_value = value->uint_value;
+				if (property_descriptor->flags & tfxPropertyFlag_clamp_min_one) {
+					uint_value = tfx__Max(uint_value, (tfxU32)1);
+				} else if (property_descriptor->bit_or_max) {
+					if (is_template) {
+						if (uint_value >= property_descriptor->bit_or_max) return;
+					} else if (property_descriptor->flags & tfxPropertyFlag_reset_on_bad_enum) {
+						uint_value = uint_value < property_descriptor->bit_or_max ? uint_value : 0u;
+					}
+				}
+				memcpy(field, &uint_value, sizeof(uint_value));
+				break;
+			}
+			case tfxSInt: {
+				int int_value = value->int_value;
+				if (property_descriptor->bit_or_max) {
+					if (is_template) {
+						if (int_value < 0 || (tfxU32)int_value >= property_descriptor->bit_or_max) return;
+					} else if (property_descriptor->flags & tfxPropertyFlag_reset_on_bad_enum) {
+						int_value = (int_value >= 0 && (tfxU32)int_value < property_descriptor->bit_or_max) ? int_value : 0;
+					}
+				}
+				memcpy(field, &int_value, sizeof(int_value));
+				break;
+			}
+			case tfxBool: {
+				bool bool_value = value->bool_value;
+				memcpy(field, &bool_value, sizeof(bool_value));
+				break;
+			}
+			case tfxUInt64: {
+				tfxU64 uint64_value = value->uint64_value;
+				memcpy(field, &uint64_value, sizeof(uint64_value));
+				break;
+			}
+			default: break;
+		}
+	} else {
+		const char *name = property_descriptor->name;
+		if (strcmp(name, "sort_passes") == 0) {
+			effect->sort_passes = tfxMin((tfxU32)5, value->uint_value);
+		} else if (strcmp(name, "lod_distance_1") == 0) {
+			effect->lod_distances[0] = tfx__Clamp(0.f, tfxLOD_MAX_DISTANCE, value->float_value);
+			if (is_template) {
+				effect->lod_distances[1] = tfxMax(effect->lod_distances[1], effect->lod_distances[0]);
+				effect->lod_distances[2] = tfxMax(effect->lod_distances[2], effect->lod_distances[1]);
+			}
+		} else if (strcmp(name, "lod_distance_2") == 0) {
+			effect->lod_distances[1] = tfx__Clamp(effect->lod_distances[0], tfxLOD_MAX_DISTANCE, value->float_value);
+			if (is_template) {
+				effect->lod_distances[2] = tfxMax(effect->lod_distances[2], effect->lod_distances[1]);
+			}
+		} else if (strcmp(name, "lod_distance_3") == 0) {
+			effect->lod_distances[2] = tfx__Clamp(effect->lod_distances[1], tfxLOD_MAX_DISTANCE, value->float_value);
+		} else if (strcmp(name, "color_interpolation_mode") == 0) {
+			if (is_template) {
+				tfx__unshare_template_color_ramp(effect);
+				tfx_graph_list_t *graph_list = &effect->library->graphs[effect->state_properties.graph_list_index];
+				graph_list->color_ramps.interpolation_mode = (tfx_color_interpolation_mode)value->int_value;
+				tfx__edit_color_ramp_bitmap(effect->library, graph_list);
+				if (effect->type == tfxEmitterType) {
+					tfx__update_emitter_gpu_properties(effect);
+				}
+			} else {
+				((tfx_color_ramp_t *)base)->interpolation_mode = (tfx_color_interpolation_mode)value->int_value;
+			}
+		} else if (strcmp(name, "static_ribbon") == 0) {
+			//Ribbons only spawn when static, so a value of 0 from an older library is ignored rather than leaving the ribbon unable to spawn
+			effect->ribbon_flags |= tfxRibbonPropertyFlags_static;
+		} else if (strcmp(name, "layer") == 0) {
+			((tfx_shared_properties_t *)base)->layer = value->uint_value >= tfxLAYERS ? tfxLAYERS - 1 : value->uint_value;
+		} else if (strcmp(name, "grid_rows") == 0) {
+			tfx_shared_properties_t *shared = (tfx_shared_properties_t *)base;
+			if (is_template) {
+				shared->grid_points.x = shared->emission_type == tfxIcosphere ? tfx__Clamp(0.f, 5.f, value->float_value) : tfxMax(1.f, value->float_value);
+			} else {
+				shared->grid_points.x = value->float_value;
+			}
+		} else if (strcmp(name, "image_start_frame") == 0) {
+			tfx_shared_properties_t *shared = (tfx_shared_properties_t *)base;
+			if (is_template) {
+				tfx_library library = effect->library;
+				float max_frame = effect->state_properties.end_frame;
+				//During tfx_RefreshLibrary replay, shape references haven't updated state_properties.end_frame yet
+				if (library->particle_shapes.ValidKey(shared->image_hash)) {
+					float frames = library->particle_shapes.At(shared->image_hash).animation_frames;
+					max_frame = frames > 0.f ? frames - 1.f : 0.f;
+				} else if (library->particle_shapes.Size() > 0) {
+					float frames = library->particle_shapes.data[0].animation_frames;
+					max_frame = frames > 0.f ? frames - 1.f : 0.f;
+				}
+				shared->start_frame = tfx__Clamp(0.f, max_frame, value->float_value);
+			} else {
+				shared->start_frame = value->float_value;
+			}
+		} else if (strcmp(name, "spawn_map_resolution") == 0) {
+			((tfx_shared_properties_t *)base)->spawn_map_resolution = tfx__Clamp((tfxU32)16, (tfxU32)tfxSPAWN_MAP_MAX_SIZE, value->uint_value);
+		} else if (strcmp(name, "spawn_map_threshold") == 0) {
+			((tfx_shared_properties_t *)base)->spawn_map_threshold = tfx__Clamp((tfxU32)1, (tfxU32)255, value->uint_value);
+		} else if (strcmp(name, "angle_setting") == 0) {
+			((tfx_particle_emitter_properties_t *)base)->angle_settings = (tfxAngleSettingFlags)(is_template ? (value->uint_value & 0xFFu) : value->uint_value);
+		} else if (strcmp(name, "emission_direction") == 0) {
+			tfx_particle_emitter_properties_t *emitter = (tfx_particle_emitter_properties_t *)base;
+			if (is_template) {
+				if (value->int_value >= 0 && value->int_value < tfxMaxEmissionDirection) {
+					emitter->emission_direction = (tfx_emission_direction)value->int_value;
+				}
+			} else {
+				emitter->emission_direction = (tfx_emission_direction)value->int_value >= tfxMaxEmissionDirection ? tfxOutwards : (tfx_emission_direction)value->int_value;
+			}
+		} else if (strcmp(name, "emission_layout") == 0) {
+			tfx_particle_emitter_properties_t *emitter = (tfx_particle_emitter_properties_t *)base;
+			if (is_template) {
+				if (value->int_value >= 0 && value->int_value < tfxEmissionStepLayout_max) {
+					tfx__set_emission_step_layout(&emitter->emission_steps, (tfx_emission_step_layout)value->int_value);
+				}
+			} else {
+				tfx__set_emission_step_layout(&emitter->emission_steps, value->int_value >= 0 && value->int_value < tfxEmissionStepLayout_max ? (tfx_emission_step_layout)value->int_value : tfxEmissionStepLayout_fan);
+			}
+		} else if (strcmp(name, "emission_ring") == 0) {
+			tfx_particle_emitter_properties_t *emitter = (tfx_particle_emitter_properties_t *)base;
+			tfx__set_flag_bit(&emitter->emission_steps.flags, tfxAngleStepFlags_ring, value->bool_value);
+			if (is_template && value->bool_value) {
+				emitter->emission_steps.flags &= ~tfxAngleStepFlags_cap;
+			}
+		} else if (strcmp(name, "billboard_option") == 0) {
+			tfxU32 option = value->uint_value;
+			if (!is_template && file_version == 1) {
+				if (option == 4) {
+					option = 2;
+				} else if (option == 2) {
+					option = 3;
+				}
+			}
+			tfx_gpu_particle_properties_t *gpu = (tfx_gpu_particle_properties_t *)base;
+			gpu->flags = (gpu->flags & ~0x3u) | (option & 0x3u);
+		} else if (strcmp(name, "ribbon_segment_count") == 0) {
+			((tfx_ribbon_emitter_properties_t *)base)->bucket_info.segment_count = is_template ? tfx__Clamp((tfxU32)tfxMIN_SEGMENT_COUNT, (tfxU32)tfxMAX_SEGMENT_COUNT, value->uint_value) : value->uint_value;
+		} else if (strcmp(name, "ribbon_tessellation") == 0) {
+			((tfx_ribbon_emitter_properties_t *)base)->bucket_info.tessellation = tfx__Clamp((tfxU32)1, (tfxU32)tfxRIBBON_MAX_TESSELLATION, value->uint_value);
+		} else if (strcmp(name, "ribbon_noise_octaves") == 0) {
+			((tfx_ribbon_emitter_properties_t *)base)->noise_octaves = is_template ? tfx__Clamp((tfxU32)1, (tfxU32)15, value->uint_value) : value->uint_value;
+		} else if (strcmp(name, "ribbon_normal") == 0) {
+			tfx_ribbon_emitter_properties_t *ribbon = (tfx_ribbon_emitter_properties_t *)base;
+			if (is_template) {
+				if (value->uint_value < tfxRibbonNormal_max) {
+					ribbon->lighting = (ribbon->lighting & ~0xFFu) | value->uint_value;
+				}
+			} else {
+				ribbon->lighting = (ribbon->lighting & ~0xFFu) | (value->uint_value < tfxRibbonNormal_max ? value->uint_value : (tfxU32)tfxRibbonNormal_radial);
+			}
+		} else if (strcmp(name, "sprite_data_flags") == 0) {
+			((tfx_sprite_data_settings_t *)base)->animation_flags = value->uint_value | tfxAnimationFlags_needs_recording;
+		} else if (strcmp(name, "preview_camera_isometric_scale") == 0) {
+			((tfx_preview_camera_settings_t *)base)->camera_settings.camera_isometric_scale = value->float_value == 0.f ? 5.f : value->float_value;
+		} else if (strcmp(name, "spawn_rate_over_distance") == 0) {
+			//Older files: a rate per unit of distance with no limit
+			tfx_particle_emitter_properties_t *emitter = (tfx_particle_emitter_properties_t *)base;
+			emitter->spawn_distance_spacing = value->float_value > 0.f ? 1.f / value->float_value : 0.f;
+			emitter->spawn_distance_max_rate = 0.f;
+		}
+	}
+	if (is_template && (property_descriptor->flags & tfxPropertyFlag_gpu_unshare)) {
+		effect->library->particle_properties_version++;
+	}
+	if (is_template && (property_descriptor->flags & tfxPropertyFlag_rebuild_path)) {
+		tfx_emitter_path_t *path = (tfx_emitter_path_t *)base;
+		tfx__build_path_nodes(path);
+		//Bumped so ribbon buckets don't reuse cached static path segments sampled with the old offset
+		path->generation++;
+	}
+}
 
+void tfx__assign_descriptor_property(tfx_effect_descriptor effect, const char *field_name, const tfx_property_value_t *value, tfxU32 file_version) {
+	tfxU32 *found = tfxStore->property_lookup.AtPtr(field_name);
+	if (!found) {
+		return;
+	}
+	const tfx_property_descriptor_t *property_descriptor = &tfx__property_descriptors[*found];
+	if (value->type != property_descriptor->type) {
+		return;
+	}
+	tfx__write_property_field(effect, property_descriptor, value, false, file_version);
+}
+
+void tfx__assign_property_from_string(tfx_effect_descriptor effect, tfx_str256_t property_name, const char *value) {
 	TFX_ASSERT(value);		//Must pass in a value
 	TFX_ASSERT(tfxStore->data_types.names_and_types.ValidName(property_name.c_str()));	//Property name not found
 	size_t value_len = strlen(value);
 	TFX_ASSERT(value_len <= 64);	//Value is too long. Maximum length is 64
 
-	switch (tfxStore->data_types.names_and_types.At(property_name.c_str())) {
-		case tfxUInt64: {
-			tfxU64 converted_value;
-			if (tfx__string_to_u64(value, &converted_value)) {
-				tfx__assign_effector_property_u64(effect, &property_name, converted_value, 0);
+	tfx_property_value_t property_value = {};
+	property_value.type = tfxStore->data_types.names_and_types.At(property_name.c_str());
+	switch (property_value.type) {
+		case tfxUInt64:
+			if (tfx__string_to_u64(value, &property_value.uint64_value)) {
+				tfx__assign_descriptor_property(effect, property_name.c_str(), &property_value, 0);
 			}
 			break;
-		}
-		case tfxUInt: {
-			tfxU32 converted_value;
-			if (tfx__string_to_u32(value, &converted_value)) {
-				tfx__assign_effector_property_u32(effect, &property_name, converted_value, 0);
+		case tfxUInt:
+			if (tfx__string_to_u32(value, &property_value.uint_value)) {
+				tfx__assign_descriptor_property(effect, property_name.c_str(), &property_value, 0);
 			}
 			break;
-		}
-		case tfxFloat: {
-			float converted_value;
-			if (tfx__string_to_float(value, &converted_value)) {
-				tfx__assign_effector_property(effect, &property_name, converted_value);
+		case tfxFloat:
+			if (tfx__string_to_float(value, &property_value.float_value)) {
+				tfx__assign_descriptor_property(effect, property_name.c_str(), &property_value, 0);
 			}
 			break;
-		}
-		case tfxSInt: {
-			int converted_value;
-			if (tfx__string_to_int(value, &converted_value)) {
-				tfx__assign_effector_property_int(effect, &property_name, converted_value);
+		case tfxSInt:
+			if (tfx__string_to_int(value, &property_value.int_value)) {
+				tfx__assign_descriptor_property(effect, property_name.c_str(), &property_value, 0);
 			}
 			break;
-		}
 		case tfxBool: {
 			int converted_value;
 			if (tfx__string_to_int(value, &converted_value)) {
-				tfx__assign_effector_property_bool(effect, &property_name, (bool)converted_value);
+				property_value.bool_value = (bool)converted_value;
+				tfx__assign_descriptor_property(effect, property_name.c_str(), &property_value, 0);
 			}
 			break;
 		}
-		case tfxString: {
-			tfx__assign_effector_property_str(effect, &property_name, value);
+		case tfxString:
+			property_value.string_value = value;
+			tfx__assign_descriptor_property(effect, property_name.c_str(), &property_value, 0);
 			break;
-		}
 		case tfxAttributeGraph: {
 			tfx_line_t line;
 			line.start = value;
@@ -6459,14 +6372,12 @@ void tfx__assign_property_from_string(tfx_effect_descriptor effect, tfx_str256_t
 		}
 		default: break;
 	}
-
 }
 
 void tfx__assign_property_line(tfx_effect_descriptor effect, tfx_vector_t<tfx_str256_t> *pair, tfxU32 file_version) {
 	tfx__assign_property_from_string(effect, (*pair)[0], (*pair)[1].c_str());
 	return;
 }
-
 
 void tfx__assign_sprite_data_metrics_property_float(tfx_sprite_data_metrics_t *metrics, tfx_str256_t *field, float value, tfxU32 file_version) {
 	if (*field == "animation_length_in_time") metrics->animation_length_in_time = value;
@@ -6475,334 +6386,6 @@ void tfx__assign_sprite_data_metrics_property_float(tfx_sprite_data_metrics_t *m
 void tfx__assign_sprite_data_metrics_property_str(tfx_sprite_data_metrics_t *metrics, tfx_str256_t *field, const char *value, tfxU32 file_version) {
 	TFX_ASSERT(strlen(value) <= 64);	//Trying to assign property that is too large
 	if (*field == "name") metrics->name.Set(value);
-}
-
-void tfx__assign_effector_property_u64(tfx_effect_descriptor effect, tfx_str256_t *field, tfxU64 value, tfxU32 file_version) {
-	tfx_shared_properties_t *shared_properties = tfx__get_shared_emitter_properties(effect);
-	if (*field == "image_hash" && shared_properties) tfx__get_shared_emitter_properties(effect)->image_hash = value;
-	else if (*field == "paired_emitter_hash" && shared_properties) tfx__get_shared_emitter_properties(effect)->paired_emitter_hash = value;
-	else if (*field == "spawn_map_hash" && shared_properties) shared_properties->spawn_map_hash = value;
-	else if (*field == "spawn_map_source_hash" && shared_properties) shared_properties->spawn_map_source_hash = value;
-}
-
-void tfx__assign_effector_property_u32(tfx_effect_descriptor effect, tfx_str256_t *field, tfxU32 value, tfxU32 file_version) {
-	tfx_shared_properties_t *shared_properties = tfx__get_shared_emitter_properties(effect);
-	tfx_particle_emitter_properties_t *emitter_properties = nullptr;
-	tfx_gpu_particle_properties_t *gpu_particle_properties = nullptr;
-	tfx_ribbon_emitter_properties_t *ribbon_properties = nullptr;
-	if (effect->type == tfxEmitterType) {
-		emitter_properties = tfx__get_particle_emitter_properties(effect);
-		gpu_particle_properties = tfx__get_gpu_particle_properties(effect);
-	} else if (effect->type == tfxRibbonType) {
-		ribbon_properties = tfx__get_ribbon_emitter_properties(effect);
-	}
-	if (*field == "spawn_amount" && shared_properties) shared_properties->spawn_amount = value;
-	else if (*field == "spawn_amount_variation" && shared_properties) shared_properties->spawn_amount_variation = value;
-	else if (*field == "layer" && shared_properties) shared_properties->layer = value >= tfxLAYERS ? value = tfxLAYERS - 1 : value;
-	else if (*field == "single_shot_limit" && shared_properties) shared_properties->single_shot_limit = value;
-	else if (*field == "single_decay_amount" && shared_properties) shared_properties->single_decay_amount = value;
-	else if (*field == "spawn_map_source_frame" && shared_properties) shared_properties->spawn_map_source_frame = value;
-	else if (*field == "spawn_map_resolution" && shared_properties) shared_properties->spawn_map_resolution = tfx__Clamp((tfxU32)16, (tfxU32)tfxSPAWN_MAP_MAX_SIZE, value);
-	else if (*field == "spawn_map_threshold" && shared_properties) shared_properties->spawn_map_threshold = tfx__Clamp((tfxU32)1, (tfxU32)255, value);
-	else if (*field == "spawn_map_channel" && shared_properties) shared_properties->spawn_map_channel = value;
-	else if (*field == "emission_divisions" && emitter_properties) emitter_properties->emission_steps.divisions = tfx__Max(value, (tfxU32)1);
-	else if (*field == "roll_divisions" && emitter_properties) emitter_properties->roll_steps.divisions = tfx__Max(value, (tfxU32)1);
-	else if (*field == "ribbon_segment_count" && ribbon_properties) ribbon_properties->bucket_info.segment_count = value;
-	else if (*field == "ribbon_tessellation" && ribbon_properties) ribbon_properties->bucket_info.tessellation = tfx__Clamp((tfxU32)1, (tfxU32)tfxRIBBON_MAX_TESSELLATION, value);
-	else if (*field == "ribbon_noise_algorithm" && ribbon_properties) ribbon_properties->noise_algorithm = (tfx_noise_type)value;
-	else if (*field == "ribbon_noise_octaves" && ribbon_properties) ribbon_properties->noise_octaves = value;
-	else if (*field == "ribbon_shader_type" && ribbon_properties) ribbon_properties->angle_type = (tfxRibbonBucketComputeShaderType)value;
-	else if (*field == "ribbon_normal" && ribbon_properties) ribbon_properties->lighting = (ribbon_properties->lighting & ~0xFFu) | (value < tfxRibbonNormal_max ? value : (tfxU32)tfxRibbonNormal_radial);
-	else if (*field == "billboard_option" && gpu_particle_properties) {
-		//billboard options were changed so I added this to at least update the align to camera and vector values.
-		//0 and 1 should still be ok, 4 now maps to 2, and 2 should now be 3 but I'll just manually update the effect
-		//libs for that. This can be removed at some point.
-		if (file_version == 1) {
-			if (value == 4)
-				value = 2;
-			else if (value == 2) {
-				value = 3;
-			}
-		}
-		//Make sure we clear out the bits first before setting
-		gpu_particle_properties->flags = (gpu_particle_properties->flags & ~0x3u) | (value & 0x3u);
-	}
-	else if (*field == "vector_align_type" && emitter_properties) emitter_properties->vector_align_type = value >= 0 && value < tfxVectorAlignType_max ? (tfx_vector_align_type)value : (tfx_vector_align_type)0;
-	else if (*field == "angle_setting" && emitter_properties) emitter_properties->angle_settings = (tfxAngleSettingFlags)value;
-	else if (*field == "sort_passes") effect->sort_passes = tfxMin(5, value);
-	else if (*field == "sprite_data_flags") effect->library->sprite_data_settings[effect->sprite_data_settings_index].animation_flags = value | tfxAnimationFlags_needs_recording;
-	else if (*field == "sprite_data_seed") effect->library->sprite_data_settings[effect->sprite_data_settings_index].seed = value;
-	else if (*field == "sprite_data_frame_offset") effect->library->sprite_data_settings[effect->sprite_data_settings_index].frame_offset = value;
-	else if (*field == "sprite_data_frames") effect->library->sprite_data_settings[effect->sprite_data_settings_index].real_frames = value;
-	else if (*field == "sprite_data_extra_frames_count") effect->library->sprite_data_settings[effect->sprite_data_settings_index].extra_frames_count = value;
-	else if (*field == "maximum_active_paths") {
-		tfx_emitter_path_t *path = &effect->library->paths[tfx__create_emitter_path_attributes(effect)]; path->settings.maximum_active_paths = value;
-	} else if (*field == "maximum_path_cycles") {
-		tfx_emitter_path_t *path = &effect->library->paths[tfx__create_emitter_path_attributes(effect)]; path->settings.maximum_paths = value;
-	} else if (*field == "path_node_count") {
-		tfx_emitter_path_t *path = &effect->library->paths[tfx__create_emitter_path_attributes(effect)]; path->settings.node_count = value;
-	} else if (*field == "path_rotation_divisions") {
-		tfx_emitter_path_t *path = &effect->library->paths[tfx__create_emitter_path_attributes(effect)]; path->settings.rotation_steps.divisions = tfx__Max(value, (tfxU32)1);
-	}
-	else if (*field == "version") effect->version = value;
-}
-void tfx__assign_effector_property_int(tfx_effect_descriptor effect, tfx_str256_t *field, int value) {
-	tfx_shared_properties_t *shared_properties = tfx__get_shared_emitter_properties(effect);
-	tfx_particle_emitter_properties_t *emitter_properties = effect->type == tfxEmitterType ? tfx__get_particle_emitter_properties(effect) : nullptr;
-	if (*field == "emission_direction" && emitter_properties) {
-		emitter_properties->emission_direction = (tfx_emission_direction)value >= tfxMaxEmissionDirection ? tfxOutwards : (tfx_emission_direction)value;
-	}
-	else if (*field == "noise_algorithm" && emitter_properties) emitter_properties->noise_algorithm = (tfx_noise_type)value;
-	else if (*field == "end_behaviour" && emitter_properties) emitter_properties->end_behaviour = (tfx_line_traversal_end_behaviour)value;
-	else if (*field == "emission_distribution" && emitter_properties) emitter_properties->emission_steps.distribution = value >= 0 && value < tfxAngleStepDistribution_max ? (tfx_angle_step_distribution)value : tfxAngleStepDistribution_random;
-	else if (*field == "emission_layout" && emitter_properties) tfx__set_emission_step_layout(&emitter_properties->emission_steps, value >= 0 && value < tfxEmissionStepLayout_max ? (tfx_emission_step_layout)value : tfxEmissionStepLayout_fan);
-	else if (*field == "roll_distribution" && emitter_properties) emitter_properties->roll_steps.distribution = value >= 0 && value < tfxAngleStepDistribution_max ? (tfx_angle_step_distribution)value : tfxAngleStepDistribution_random;
-	else if (*field == "emission_type" && shared_properties) shared_properties->emission_type = (tfx_emission_type)value;
-	else if (*field == "preview_camera_view_mode") effect->library->preview_camera_settings[effect->preview_camera_settings].view_mode = (tfx_render_view_mode)value;
-	else if (*field == "path_extrusion_type") {
-		tfx_emitter_path_t *path = &effect->library->paths[tfx__create_emitter_path_attributes(effect)];  path->settings.extrusion_type = (tfx_path_extrusion_type)value;
-	} else if (*field == "path_rotation_distribution") {
-		tfx_emitter_path_t *path = &effect->library->paths[tfx__create_emitter_path_attributes(effect)]; path->settings.rotation_steps.distribution = value >= 0 && value < tfxAngleStepDistribution_max ? (tfx_angle_step_distribution)value : tfxAngleStepDistribution_random;
-	} else if (*field == "color_interpolation_mode") {
-		effect->library->graphs[effect->state_properties.graph_list_index].color_ramps.interpolation_mode = (tfx_color_interpolation_mode)value;
-	}
-}
-void tfx__assign_effector_property_str(tfx_effect_descriptor effect, tfx_str256_t *field, const char *value) {
-	TFX_ASSERT(strlen(value) <= 64);	//Trying to assign a property that is too large
-	if (*field == "name") {
-		effect->name.Set(value);
-	}
-}
-void tfx__assign_effector_property(tfx_effect_descriptor effect, tfx_str256_t *field, float value) {
-	tfx_shared_properties_t *shared_properties = tfx__get_shared_emitter_properties(effect);
-	tfx_ribbon_emitter_properties_t *ribbon_properties = effect->type == tfxRibbonType ? tfx__get_ribbon_emitter_properties(effect) : nullptr;
-	if (ribbon_properties) {
-		if (*field == "ribbon_noise_frequency") { ribbon_properties->noise_frequency = value; return; }
-		else if (*field == "ribbon_noise_speed") { ribbon_properties->noise_speed = value; return; }
-		else if (*field == "ribbon_noise_phase_range") { ribbon_properties->noise_phase_range = value; return; }
-		else if (*field == "ribbon_noise_lock_rate") { ribbon_properties->noise_lock_rate = value; return; }
-		else if (*field == "ribbon_lag_time") { ribbon_properties->lag_time = value; return; }
-		else if (*field == "ribbon_alpha_threshold") { ribbon_properties->alpha_threshold = tfx__Clamp(0.f, 1.f, value); return; }
-		else if (*field == "ribbon_lighting_roundness") { ribbon_properties->lighting = tfx__set_lighting_unorm8(ribbon_properties->lighting, tfxLIGHTING_ROUNDNESS_SHIFT, value); return; }
-		else if (*field == "ribbon_lighting_wrap") { ribbon_properties->lighting = tfx__set_lighting_unorm8(ribbon_properties->lighting, tfxLIGHTING_WRAP_SHIFT, value); return; }
-	}
-	if (*field == "preview_camera_position_x") effect->library->preview_camera_settings[effect->preview_camera_settings].camera_settings.camera_position.x = value;
-	else if (*field == "preview_camera_position_y") effect->library->preview_camera_settings[effect->preview_camera_settings].camera_settings.camera_position.y = value;
-	else if (*field == "preview_camera_position_z") effect->library->preview_camera_settings[effect->preview_camera_settings].camera_settings.camera_position.z = value;
-	else if (*field == "preview_camera_pitch") effect->library->preview_camera_settings[effect->preview_camera_settings].camera_settings.camera_pitch = value;
-	else if (*field == "preview_camera_yaw") effect->library->preview_camera_settings[effect->preview_camera_settings].camera_settings.camera_yaw = value;
-	else if (*field == "preview_camera_fov") effect->library->preview_camera_settings[effect->preview_camera_settings].camera_settings.camera_fov = value;
-	else if (*field == "preview_camera_floor_height") effect->library->preview_camera_settings[effect->preview_camera_settings].camera_settings.camera_floor_height = value;
-	else if (*field == "preview_camera_isometric_scale") effect->library->preview_camera_settings[effect->preview_camera_settings].camera_settings.camera_isometric_scale = value == 0 ? 5.f : value;
-	else if (*field == "preview_effect_z_offset") effect->library->preview_camera_settings[effect->preview_camera_settings].effect_z_offset = value;
-	else if (*field == "preview_camera_speed") effect->library->preview_camera_settings[effect->preview_camera_settings].camera_speed = value;
-	else if (*field == "preview_light_yaw") effect->library->preview_camera_settings[effect->preview_camera_settings].light_yaw = value;
-	else if (*field == "preview_light_pitch") effect->library->preview_camera_settings[effect->preview_camera_settings].light_pitch = value;
-	else if (*field == "preview_light_intensity") effect->library->preview_camera_settings[effect->preview_camera_settings].light_intensity = value;
-	else if (*field == "preview_light_color_r") effect->library->preview_camera_settings[effect->preview_camera_settings].light_color.x = value;
-	else if (*field == "preview_light_color_g") effect->library->preview_camera_settings[effect->preview_camera_settings].light_color.y = value;
-	else if (*field == "preview_light_color_b") effect->library->preview_camera_settings[effect->preview_camera_settings].light_color.z = value;
-	else if (*field == "preview_sky_color_r") effect->library->preview_camera_settings[effect->preview_camera_settings].sky_color.x = value;
-	else if (*field == "preview_sky_color_g") effect->library->preview_camera_settings[effect->preview_camera_settings].sky_color.y = value;
-	else if (*field == "preview_sky_color_b") effect->library->preview_camera_settings[effect->preview_camera_settings].sky_color.z = value;
-	else if (*field == "preview_ground_color_r") effect->library->preview_camera_settings[effect->preview_camera_settings].ground_color.x = value;
-	else if (*field == "preview_ground_color_g") effect->library->preview_camera_settings[effect->preview_camera_settings].ground_color.y = value;
-	else if (*field == "preview_ground_color_b") effect->library->preview_camera_settings[effect->preview_camera_settings].ground_color.z = value;
-	else if (*field == "loop_length") effect->state_properties.loop_length = value < 0 ? 0.f : value;
-	else if (*field == "emitter_handle_x") effect->emitter_handle.x = value;
-	else if (*field == "emitter_handle_y") effect->emitter_handle.y = value;
-	else if (*field == "emitter_handle_z") effect->emitter_handle.z = value;
-	else if (*field == "delay_spawning" && shared_properties) effect->state_properties.delay_spawning = value;
-	else if (*field == "warmup_time") effect->warmup_time = value;
-	else if (*field == "lod_distance_1") effect->lod_distances[0] = tfxMin(tfxMax(value, 0.f), tfxLOD_MAX_DISTANCE);
-	else if (*field == "lod_distance_2") effect->lod_distances[1] = tfxMin(tfxMax(value, effect->lod_distances[0]), tfxLOD_MAX_DISTANCE);
-	else if (*field == "lod_distance_3") effect->lod_distances[2] = tfxMin(tfxMax(value, effect->lod_distances[1]), tfxLOD_MAX_DISTANCE);
-	else if (*field == "grid_rows" && shared_properties) shared_properties->grid_points.x = value;
-	else if (*field == "grid_columns" && shared_properties) shared_properties->grid_points.y = value;
-	else if (*field == "grid_depth" && shared_properties) shared_properties->grid_points.z = value;
-	else if (*field == "base_noise_step_x" && shared_properties) shared_properties->base_noise_step.x = value;
-	else if (*field == "base_noise_step_y" && shared_properties) shared_properties->base_noise_step.y = value;
-	else if (*field == "base_noise_step_z" && shared_properties) shared_properties->base_noise_step.z = value;
-	else if (*field == "noise_offset_variation" && shared_properties) shared_properties->noise_offset_variation = value < 0.f ? 0.f : value;
-	else if (*field == "single_decay_time" && shared_properties) shared_properties->single_decay_time = value < 0.f ? 0.f : value;
-	else if (*field == "single_decay_shape" && shared_properties) shared_properties->single_decay_shape = value < 0.f ? 0.f : value;
-	else if (*field == "image_start_frame" && shared_properties) shared_properties->start_frame = value;
-	else if (*field == "image_end_frame" && shared_properties) effect->state_properties.end_frame = value;
-	else if (*field == "image_frame_rate" && shared_properties) shared_properties->frame_rate = value;
-	else if (*field == "sprite_data_playback_speed") effect->library->sprite_data_settings[effect->sprite_data_settings_index].playback_speed = value;
-	else if (*field == "sprite_data_recording_frame_rate") effect->library->sprite_data_settings[effect->sprite_data_settings_index].recording_frame_rate = value;
-	else if (*field == "path_rotation_range") {
-		tfx_emitter_path_t *path = &effect->library->paths[tfx__create_emitter_path_attributes(effect)]; path->settings.rotation_range = value;
-	}
-	else if (*field == "path_rotation_pitch") {
-		tfx_emitter_path_t *path = &effect->library->paths[tfx__create_emitter_path_attributes(effect)]; path->settings.rotation_pitch = value;
-	}
-	else if (*field == "path_rotation_yaw") {
-		tfx_emitter_path_t *path = &effect->library->paths[tfx__create_emitter_path_attributes(effect)]; path->settings.rotation_yaw = value;
-	}
-	else if (*field == "path_rotation_stagger") {
-		tfx_emitter_path_t *path = &effect->library->paths[tfx__create_emitter_path_attributes(effect)]; path->settings.rotation_stagger = value;
-	}
-	else if (*field == "path_rotation_jitter") {
-		tfx_emitter_path_t *path = &effect->library->paths[tfx__create_emitter_path_attributes(effect)]; path->settings.rotation_steps.jitter = value < 0.f ? 0.f : (value > 1.f ? 1.f : value);
-	}
-	else if (*field == "path_rotation_lifetime") {
-		tfx_emitter_path_t *path = &effect->library->paths[tfx__create_emitter_path_attributes(effect)]; path->settings.rotation_cycle_length = value;
-	}
-	else if (*field == "path_handle_x") {
-		tfx_emitter_path_t *path = &effect->library->paths[tfx__create_emitter_path_attributes(effect)];  path->settings.offset.x = value;
-	}
-	else if (*field == "path_handle_y") {
-		tfx_emitter_path_t *path = &effect->library->paths[tfx__create_emitter_path_attributes(effect)]; path->settings.offset.y = value;
-	}
-	else if (*field == "path_handle_z") {
-		tfx_emitter_path_t *path = &effect->library->paths[tfx__create_emitter_path_attributes(effect)]; path->settings.offset.z = value;
-	}
-	else if (*field == "noise_base_offset_range") effect->noise_base_offset_range = value < 0 ? 0.f : value;
-	if (effect->type == tfxEmitterType) {
-		tfx_gpu_particle_properties_t *gpu_properties = tfx__get_gpu_particle_properties(effect);
-		tfx_particle_emitter_properties_t *emitter_properties = tfx__get_particle_emitter_properties(effect);
-		if (*field == "image_handle_x") gpu_properties->image_handle.x = value;
-		else if (*field == "image_handle_y") gpu_properties->image_handle.y = value;
-		else if (*field == "alpha_threshold") gpu_properties->alpha_threshold = tfx__Clamp(0.f, 1.f, value);
-		else if (*field == "lighting_roundness") gpu_properties->lighting = tfx__set_lighting_unorm8(gpu_properties->lighting, tfxLIGHTING_ROUNDNESS_SHIFT, value);
-		else if (*field == "lighting_wrap") gpu_properties->lighting = tfx__set_lighting_unorm8(gpu_properties->lighting, tfxLIGHTING_WRAP_SHIFT, value);
-		else if (*field == "angle_offset") effect->state_properties.angle_offsets.roll = value;
-		else if (*field == "angle_offset_pitch") effect->state_properties.angle_offsets.pitch = value;
-		else if (*field == "angle_offset_yaw") effect->state_properties.angle_offsets.yaw = value;
-		else if (*field == "drag_half_life") emitter_properties->drag_half_life = value;
-		else if (*field == "noise_speed_bias") emitter_properties->noise_speed_bias = value < -1.f ? -1.f : (value > 1.f ? 1.f : value);
-		else if (*field == "spawn_impulse") emitter_properties->spawn_impulse = value;
-		else if (*field == "spawn_impulse_variation") emitter_properties->spawn_impulse_variation = value;
-		else if (*field == "spawn_rate_over_distance") {
-			//Older files: a rate per unit of distance with no limit
-			emitter_properties->spawn_distance_spacing = value > 0.f ? 1.f / value : 0.f;
-			emitter_properties->spawn_distance_max_rate = 0.f;
-		}
-		else if (*field == "spawn_distance_spacing") emitter_properties->spawn_distance_spacing = value < 0.f ? 0.f : value;
-		else if (*field == "spawn_distance_max_rate") emitter_properties->spawn_distance_max_rate = value < 0.f ? 0.f : value;
-		else if (*field == "drag_variation") emitter_properties->drag_variation = value;
-		else if (*field == "emission_jitter") emitter_properties->emission_steps.jitter = value < 0.f ? 0.f : (value > 1.f ? 1.f : value);
-		else if (*field == "roll_jitter") emitter_properties->roll_steps.jitter = value < 0.f ? 0.f : (value > 1.f ? 1.f : value);
-	} else if (effect->type == tfxRibbonType) {
-		tfx_ribbon_emitter_properties_t *ribbon_properties = tfx__get_ribbon_emitter_properties(effect);
-		if (*field == "ribbon_fixed_angle_normal_x") ribbon_properties->fixed_angle_normal.x = value;
-		else if (*field == "ribbon_fixed_angle_normal_y") ribbon_properties->fixed_angle_normal.y = value;
-		else if (*field == "ribbon_fixed_angle_normal_z") ribbon_properties->fixed_angle_normal.z = value;
-	}
-}
-void tfx__assign_effector_property_bool(tfx_effect_descriptor effect, tfx_str256_t *field, bool value) {
-	if (*field == "preview_attach_effect_to_camera") effect->library->preview_camera_settings[effect->preview_camera_settings].attach_effect_to_camera = value;
-	else if (*field == "preview_camera_hide_floor") effect->library->preview_camera_settings[effect->preview_camera_settings].camera_settings.camera_hide_floor = value;
-	else if (*field == "preview_camera_isometric") effect->library->preview_camera_settings[effect->preview_camera_settings].camera_settings.camera_isometric = value;
-	else if (*field == "roll_steps_restart" && effect->type == tfxEmitterType) {
-		tfx_angle_steps_t &roll_steps = tfx__get_particle_emitter_properties(effect)->roll_steps;
-		if (value) { roll_steps.flags |= tfxAngleStepFlags_restart_each_spawn; } else { roll_steps.flags &= ~tfxAngleStepFlags_restart_each_spawn; }
-	} else if ((*field == "emission_steps_restart" || *field == "emission_ring") && effect->type == tfxEmitterType) {
-		tfx_angle_steps_t &emission_steps = tfx__get_particle_emitter_properties(effect)->emission_steps;
-		tfxAngleStepFlags flag = *field == "emission_ring" ? tfxAngleStepFlags_ring : tfxAngleStepFlags_restart_each_spawn;
-		if (value) { emission_steps.flags |= flag; } else { emission_steps.flags &= ~flag; }
-	} else if (*field == "hidden") {
-		if (value) { effect->state_properties.shared_flags |= tfxSharedEmitterPropertyFlags_hidden; } else { effect->state_properties.shared_flags &= ~tfxSharedEmitterPropertyFlags_hidden; }
-	} else if (*field == "random_color") {
-		if (value) { effect->state_properties.shared_flags |= tfxSharedEmitterPropertyFlags_random_color; } else { effect->state_properties.shared_flags &= ~tfxSharedEmitterPropertyFlags_random_color; }
-	} else if (*field == "exclude_from_global_hue") {
-		if (value) { effect->state_properties.shared_flags |= tfxSharedEmitterPropertyFlags_exclude_from_hue_adjustments; } else { effect->state_properties.shared_flags &= ~tfxSharedEmitterPropertyFlags_exclude_from_hue_adjustments; }
-	} else if (*field == "relative_position") {
-		if (value) { effect->state_properties.shared_flags |= tfxSharedEmitterPropertyFlags_relative_position; } else { effect->state_properties.shared_flags &= ~tfxSharedEmitterPropertyFlags_relative_position; }
-	} else if (*field == "run_on_gpu") {
-		if (value) { effect->state_properties.property_flags |= tfxEmitterPropertyFlags_run_on_gpu; } else { effect->state_properties.property_flags &= ~tfxEmitterPropertyFlags_run_on_gpu; }
-	} else if (*field == "relative_angle") {
-		if (value) { effect->state_properties.property_flags |= tfxEmitterPropertyFlags_relative_angle; } else { effect->state_properties.property_flags &= ~tfxEmitterPropertyFlags_relative_angle; }
-	} else if (*field == "match_amount_to_grid_points") {
-		if (value) { effect->state_properties.property_flags |= tfxEmitterPropertyFlags_match_amount_to_grid_points; } else { effect->state_properties.property_flags &= ~tfxEmitterPropertyFlags_match_amount_to_grid_points; }
-	} else if (*field == "single") {
-		if (value) { effect->state_properties.shared_flags |= tfxSharedEmitterPropertyFlags_single; } else { effect->state_properties.shared_flags &= ~tfxSharedEmitterPropertyFlags_single; }
-	} else if (*field == "wrap_single_sprite") {
-		if (value) { effect->state_properties.property_flags |= tfxEmitterPropertyFlags_wrap_single_sprite; } else { effect->state_properties.property_flags &= ~tfxEmitterPropertyFlags_wrap_single_sprite; }
-	} else if (*field == "spawn_on_grid") {
-		if (value) { effect->state_properties.shared_flags |= tfxSharedEmitterPropertyFlags_spawn_on_grid; } else { effect->state_properties.shared_flags &= ~tfxSharedEmitterPropertyFlags_spawn_on_grid; }
-	} else if (*field == "grid_spawn_clockwise") {
-		if (value) { effect->state_properties.shared_flags |= tfxSharedEmitterPropertyFlags_grid_spawn_clockwise; } else { effect->state_properties.shared_flags &= ~tfxSharedEmitterPropertyFlags_grid_spawn_clockwise; }
-	} else if (*field == "fill_area") {
-		if (value) { effect->state_properties.shared_flags |= tfxSharedEmitterPropertyFlags_fill_area; } else { effect->state_properties.shared_flags &= ~tfxSharedEmitterPropertyFlags_fill_area; }
-	} else if (*field == "grid_spawn_random") {
-		if (value) { effect->state_properties.shared_flags |= tfxSharedEmitterPropertyFlags_grid_spawn_random; } else { effect->state_properties.shared_flags &= ~tfxSharedEmitterPropertyFlags_grid_spawn_random; }
-	} else if (*field == "uniform_distribution") {
-		if (value) { effect->state_properties.shared_flags |= tfxSharedEmitterPropertyFlags_uniform_distribution; } else { effect->state_properties.shared_flags &= ~tfxSharedEmitterPropertyFlags_uniform_distribution; }
-	} else if (*field == "area_open_ends") {
-		if (value) { effect->state_properties.property_flags |= tfxEmitterPropertyFlags_area_open_ends; } else { effect->state_properties.property_flags &= ~tfxEmitterPropertyFlags_area_open_ends; }
-	} else if (*field == "emitter_handle_auto_center") {
-		if (value) { effect->state_properties.shared_flags |= tfxSharedEmitterPropertyFlags_emitter_handle_auto_center; } else { effect->state_properties.shared_flags &= ~tfxSharedEmitterPropertyFlags_emitter_handle_auto_center; }
-	} else if (*field == "edge_traversal") {
-		if (value) { effect->state_properties.property_flags |= tfxEmitterPropertyFlags_edge_traversal; } else { effect->state_properties.property_flags &= ~tfxEmitterPropertyFlags_edge_traversal; }
-	} else if (*field == "image_reverse_animation") {
-		if (value) { effect->state_properties.shared_flags |= tfxSharedEmitterPropertyFlags_reverse_animation; } else { effect->state_properties.shared_flags &= ~tfxSharedEmitterPropertyFlags_reverse_animation; }
-	} else if (*field == "image_play_once") {
-		if (value) { effect->state_properties.shared_flags |= tfxSharedEmitterPropertyFlags_play_once; } else { effect->state_properties.shared_flags &= ~tfxSharedEmitterPropertyFlags_play_once; }
-	} else if (*field == "image_animate") {
-		if (value) { effect->state_properties.shared_flags |= tfxSharedEmitterPropertyFlags_animate; } else { effect->state_properties.shared_flags &= ~tfxSharedEmitterPropertyFlags_animate; }
-	} else if (*field == "image_random_start_frame") {
-		if (value) { effect->state_properties.shared_flags |= tfxSharedEmitterPropertyFlags_random_start_frame; } else { effect->state_properties.shared_flags &= ~tfxSharedEmitterPropertyFlags_random_start_frame; }
-	} else if (*field == "global_uniform_size") {
-		if (value) { effect->effect_flags |= tfxEffectPropertyFlags_global_uniform_size; } else { effect->effect_flags &= ~tfxEffectPropertyFlags_global_uniform_size; }
-	} else if (*field == "base_uniform_size") {
-		if (value) { effect->state_properties.property_flags |= tfxEmitterPropertyFlags_base_uniform_size; } else { effect->state_properties.property_flags &= ~tfxEmitterPropertyFlags_base_uniform_size; }
-	} else if (*field == "lifetime_uniform_size") {
-		if (value) { effect->state_properties.property_flags |= tfxEmitterPropertyFlags_lifetime_uniform_size; } else { effect->state_properties.property_flags &= ~tfxEmitterPropertyFlags_lifetime_uniform_size; }
-	} else if (*field == "use_spawn_ratio") {
-		if (value) { effect->state_properties.property_flags |= tfxEmitterPropertyFlags_use_spawn_ratio; } else { effect->state_properties.property_flags &= ~tfxEmitterPropertyFlags_use_spawn_ratio; }
-	} else if (*field == "draw_order_by_age") {
-		if (value) { effect->effect_flags |= tfxEffectPropertyFlags_age_order; effect->effect_flags &= ~tfxEffectPropertyFlags_depth_draw_order; } else { effect->effect_flags &= ~tfxEffectPropertyFlags_age_order; }
-	} else if (*field == "draw_order_by_depth") {
-		if (value) { effect->effect_flags |= tfxEffectPropertyFlags_depth_draw_order; effect->effect_flags &= ~tfxEffectPropertyFlags_age_order; } else { effect->effect_flags &= ~tfxEffectPropertyFlags_depth_draw_order; }
-	} else if (*field == "guaranteed_draw_order") {
-		if (value) { effect->effect_flags |= tfxEffectPropertyFlags_guaranteed_order; } else { effect->effect_flags &= ~tfxEffectPropertyFlags_guaranteed_order; }
-	} else if (*field == "include_in_sprite_data_export") {
-		if (value) { effect->effect_flags |= tfxEffectPropertyFlags_include_in_sprite_data_export; } else { effect->effect_flags &= ~tfxEffectPropertyFlags_include_in_sprite_data_export; }
-	} else if (*field == "user_spawn_locations") {
-		if (value) { effect->effect_flags |= tfxEffectPropertyFlags_user_spawn_locations; } else { effect->effect_flags &= ~tfxEffectPropertyFlags_user_spawn_locations; }
-	} else if (*field == "lod") {
-		if (value) { effect->effect_flags |= tfxEffectPropertyFlags_lod; } else { effect->effect_flags &= ~tfxEffectPropertyFlags_lod; }
-	} else if (*field == "alt_velocity_lifetime_sampling") {
-		if (value) { effect->state_properties.property_flags |= tfxEmitterPropertyFlags_alt_velocity_lifetime_sampling; } else { effect->state_properties.property_flags &= ~tfxEmitterPropertyFlags_alt_velocity_lifetime_sampling; }
-	} else if (*field == "alt_color_lifetime_sampling") {
-		if (value) { effect->state_properties.property_flags |= tfxEmitterPropertyFlags_alt_color_lifetime_sampling; } else { effect->state_properties.property_flags &= ~tfxEmitterPropertyFlags_alt_color_lifetime_sampling; }
-	} else if (*field == "alt_size_lifetime_sampling") {
-		if (value) { effect->state_properties.property_flags |= tfxEmitterPropertyFlags_alt_size_lifetime_sampling; } else { effect->state_properties.property_flags &= ~tfxEmitterPropertyFlags_alt_size_lifetime_sampling; }
-	} else if (*field == "use_path_as_trajectory") {
-		if (value) { effect->state_properties.property_flags |= tfxEmitterPropertyFlags_use_path_as_trajectory; } else { effect->state_properties.property_flags &= ~tfxEmitterPropertyFlags_use_path_as_trajectory; }
-	} else if (*field == "orient_to_camera") {
-		if (value) { effect->state_properties.property_flags |= tfxEmitterPropertyFlags_orient_to_camera; } else { effect->state_properties.property_flags &= ~tfxEmitterPropertyFlags_orient_to_camera; }
-	} else if (*field == "enable_global_forces") {
-		if (value) { effect->state_properties.property_flags |= tfxEmitterPropertyFlags_enable_global_forces; } else { effect->state_properties.property_flags &= ~tfxEmitterPropertyFlags_enable_global_forces; }
-	} else if (*field == "spawn_location_source") {
-		if (value) { effect->state_properties.shared_flags |= tfxSharedEmitterPropertyFlags_spawn_location_source; } else { effect->state_properties.shared_flags &= ~tfxSharedEmitterPropertyFlags_spawn_location_source; }
-	} else if (*field == "use_color_hint") {
-		if (value) { effect->state_properties.shared_flags |= tfxSharedEmitterPropertyFlags_use_color_hint; } else { effect->state_properties.shared_flags &= ~tfxSharedEmitterPropertyFlags_use_color_hint; }
-	} else if (*field == "static_ribbon") {
-		//Ribbons only spawn when static, so a value of 0 from an older library is ignored rather than leaving the ribbon unable to spawn
-		effect->ribbon_flags |= tfxRibbonPropertyFlags_static;
-	} else if (*field == "ribbon_path_morph") {
-		if (value) { effect->ribbon_flags |= tfxRibbonPropertyFlags_enable_morph; } else { effect->ribbon_flags &= ~tfxRibbonPropertyFlags_enable_morph; }
-	} else if (*field == "ribbon_noise") {
-		if (value) { effect->ribbon_flags |= tfxRibbonPropertyFlags_enable_noise; } else { effect->ribbon_flags &= ~tfxRibbonPropertyFlags_enable_noise; }
-	} else if (*field == "ribbon_lag") {
-		if (value) { effect->ribbon_flags |= tfxRibbonPropertyFlags_enable_lag; } else { effect->ribbon_flags &= ~tfxRibbonPropertyFlags_enable_lag; }
-	} else if (*field == "ribbon_orient_to_surface_normal") {
-		if (value) { effect->ribbon_flags |= tfxRibbonPropertyFlags_orient_to_surface_normal; } else { effect->ribbon_flags &= ~tfxRibbonPropertyFlags_orient_to_surface_normal; }
-	} else if (*field == "path_mode_origin") {
-		tfx_emitter_path_t *path = &effect->library->paths[tfx__create_emitter_path_attributes(effect)]; if (value) { path->settings.flags |= tfxPathFlags_mode_origin; path->settings.flags &= ~tfxPathFlags_mode_node; } else { path->settings.flags &= ~tfxPathFlags_mode_origin; }
-	} else if (*field == "path_mode_node") {
-		tfx_emitter_path_t *path = &effect->library->paths[tfx__create_emitter_path_attributes(effect)]; if (value) { path->settings.flags |= tfxPathFlags_mode_node; path->settings.flags &= ~tfxPathFlags_mode_origin; } else { path->settings.flags &= ~tfxPathFlags_mode_node; }
-	} else if (*field == "path_rotation_range_yaw_only") {
-		tfx_emitter_path_t *path = &effect->library->paths[tfx__create_emitter_path_attributes(effect)]; if (value) { path->settings.flags |= tfxPathFlags_rotation_range_yaw_only; } else { path->settings.flags &= ~tfxPathFlags_rotation_range_yaw_only; }
-	} else if (*field == "path_rotation_steps_restart") {
-		tfx_emitter_path_t *path = &effect->library->paths[tfx__create_emitter_path_attributes(effect)]; if (value) { path->settings.rotation_steps.flags |= tfxAngleStepFlags_restart_each_spawn; } else { path->settings.rotation_steps.flags &= ~tfxAngleStepFlags_restart_each_spawn; }
-	} else if (*field == "path_reverse_direction") {
-		tfx_emitter_path_t *path = &effect->library->paths[tfx__create_emitter_path_attributes(effect)]; if (value) { path->settings.flags |= tfxPathFlags_reverse_direction; } else { path->settings.flags &= ~tfxPathFlags_reverse_direction; }
-	}
-
 }
 
 //Both Set and Setf assert rather than truncate, so a name arriving from a file or a text box has to be
@@ -7254,179 +6837,72 @@ void tfx__update_graph_wide_oscillator(tfx_graph_t *graph) {
 	graph->wide_oscillator.offset_y = tfxWideSetSingle(graph->oscillator.offset_y);
 }
 
+typedef struct tfx_graph_preset_bounds_s {
+	float min_y;
+	float max_x;
+	float max_y;
+} tfx_graph_preset_bounds_t;
+
+//Indexed by tfx_graph_preset (min_x is always 0.f)
+static const tfx_graph_preset_bounds_t tfx__graph_preset_bounds[] = {
+	{ 0.f,      tfxMAX_FRAME,        20.f },		//tfxGlobalPercentPreset
+	{ 1.f,      tfxMAX_FRAME,        1.f },			//tfxGlobalOpacityPreset
+	{ -20.f,    tfxMAX_FRAME,        20.f },		//tfxGlobalPercentPresetSigned
+	{ -1080.f,  tfxMAX_FRAME,        1080.f },		//tfxAnglePreset
+	{ 0.f,      tfxMAX_FRAME,        360.f },		//tfxArcPreset
+	{ 0.f,      tfxMAX_FRAME,        360.f },		//tfxEmissionRangePreset
+	{ 0.f,      tfxMAX_FRAME,        4000.f },		//tfxDimensionsPreset
+	{ -4000.f,  tfxMAX_FRAME,        4000.f },		//tfxTranslationPreset
+	{ 0.f,      tfxMAX_FRAME,        100000.f },	//tfxLifePreset
+	{ 0.f,      tfxMAX_FRAME,        1000000.f },	//tfxAmountPreset
+	{ 0.f,      tfxMAX_FRAME,        10000.f },		//tfxVelocityPreset
+	{ -10000.f, tfxMAX_FRAME,        10000.f },		//tfxWeightPreset
+	{ 0.f,      tfxMAX_FRAME,        20000.f },		//tfxWeightVariationPreset
+	{ 0.f,      tfxMAX_FRAME,        10000.f },		//tfxNoiseResolutionPreset
+	{ -2000.f,  tfxMAX_FRAME,        2000.f },		//tfxSpinPreset
+	{ 0.f,      tfxMAX_FRAME,        2000.f },		//tfxSpinVariationPreset
+	{ 0.f,      tfxMAX_FRAME,        22.5f },		//tfxDirectionVariationPreset
+	{ 0.f,      1.f,                 200.f },		//tfxFrameratePreset
+	{ 0.f,      1.f,                 20.f },		//tfxVelocityTurbulancePreset
+	{ 0.f,      1.f,                 255.f },		//tfxColorPreset
+	{ -20.f,    1.f,                 20.f },		//tfxSpinOvertimePreset
+	{ -20.f,    1.f,                 20.f },		//tfxVelocityOvertimePreset
+	{ -20.f,    1.f,                 20.f },		//tfxWeightOvertimePreset
+	{ -1080.f,  1.f,                 1080.f },		//tfxFixedRibbonAnglePreset
+	{ 0.f,      1.f,                 1.f },			//tfxOpacityOvertimePreset
+	{ 0.f,      1.f,                 20.f },		//tfxPercentOvertime
+	{ 0.f,      1.f,                 20.f },		//tfxIntensityOvertimePreset
+	{ 0.f,      1.f,                 10.f },		//tfxGradientMapperOvertimePreset
+	{ -4320.f,  1.f,                 4320.f },		//tfxPathDirectionOvertimePreset
+	{ -1000.f,  1.f,                 1000.f },		//tfxPathTranslationOvertimePreset
+	{ -1000.f,  1.f,                 1000.f },		//tfxUVOvertimePreset
+	{ 0.f,      1.f,                 1.f },			//tfxPathPositionPreset
+	{ -100.f,   1.f,                 100.f },		//tfxAccelerationOvertimePreset
+	{ -1.f,     1.f,                 1.f },			//tfxMorphPreset
+	{ 0.f,      1.f,                 1.f },			//tfxRibbonNoiseEnvelopePreset
+	{ 0.f,      1.f,                 20.f },		//tfxRibbonNoiseAmountPreset
+	{ -1000.f,  1.f,                 1000.f },		//tfxRibbonNoiseScrollPreset
+	{ 0.f,      1.f,                 1.f },			//tfxRibbonLagAmountPreset
+	{ 0.f,      1.f,                 1.f },			//tfxRibbonLagProfilePreset
+	{ -1000.f,  1.f,                 1000.f },		//tfxRibbonClipOffsetPreset
+	{ -1080.f,  1.f,                 1080.f },		//tfxHueOvertimePreset
+	{ -1080.f,  tfxMAX_FRAME,        1080.f },		//tfxGlobalHuePreset
+	{ 0.f,      tfxLOD_MAX_DISTANCE, 1.f },			//tfxLODAmountPreset
+	{ 0.f,      tfxLOD_MAX_DISTANCE, 10.f },		//tfxLODSizePreset
+};
+static_assert(sizeof(tfx__graph_preset_bounds) / sizeof(tfx__graph_preset_bounds[0]) == tfxLODSizePreset + 1, "tfx__graph_preset_bounds must stay in step with tfx_graph_preset");
+
 tfx_vec2_t tfx__get_min_graph_values(tfx_graph_preset preset) {
-	switch (preset) {
-	case tfx_graph_preset::tfxGlobalPercentPreset:
-	case tfx_graph_preset::tfxLODAmountPreset:
-	case tfx_graph_preset::tfxLODSizePreset:
-		return { 0.f, 0.f };
-	case tfx_graph_preset::tfxGlobalOpacityPreset:
-		return { 0.f, 1.f };
-	case tfx_graph_preset::tfxGlobalPercentPresetSigned:
-		return { 0.f, -20.f };
-	case tfx_graph_preset::tfxAnglePreset:
-		return { 0.f, -1080.f };
-	case tfx_graph_preset::tfxArcPreset:
-		return { 0.f, 0.f };
-	case tfx_graph_preset::tfxEmissionRangePreset:
-		return { 0.f, 0.f };
-	case tfx_graph_preset::tfxDimensionsPreset:
-		return { 0.f, 0.f };
-	case tfx_graph_preset::tfxTranslationPreset:
-		return { 0.f, -4000.f };
-	case tfx_graph_preset::tfxLifePreset:
-		return { 0.f, 0.f };
-	case tfx_graph_preset::tfxAmountPreset:
-		return { 0.f, 0.f };
-	case tfx_graph_preset::tfxVelocityPreset:
-		return { 0.f, 0.f };
-	case tfx_graph_preset::tfxWeightPreset:
-		return { 0.f, -10000.f };
-	case tfx_graph_preset::tfxWeightVariationPreset:
-		return { 0.f, 0.f };
-	case tfx_graph_preset::tfxSpinPreset:
-		return { 0.f, -2000.f };
-	case tfx_graph_preset::tfxSpinVariationPreset:
-		return { 0.f, 0.f };
-	case tfx_graph_preset::tfxDirectionVariationPreset:
-		return { 0.f, 0.f };
-	case tfx_graph_preset::tfxWeightOvertimePreset:
-		return { 0.f, -20.f };
-	case tfx_graph_preset::tfxFixedRibbonAnglePreset:
-	case tfx_graph_preset::tfxHueOvertimePreset:
-	case tfx_graph_preset::tfxGlobalHuePreset:
-		return { 0.f, -1080.f };
-	case tfx_graph_preset::tfxSpinOvertimePreset:
-		return { 0.f, -20.f };
-	case tfx_graph_preset::tfxVelocityOvertimePreset:
-		return { 0.f, -20.f };
-	case tfx_graph_preset::tfxAccelerationOvertimePreset:
-		return { 0.f, -100.f };
-	case tfx_graph_preset::tfxPercentOvertime:
-		return { 0.f, 0.f };
-	case tfx_graph_preset::tfxFrameratePreset:
-		return { 0.f, 0.f };
-	case tfx_graph_preset::tfxVelocityTurbulancePreset:
-		return { 0.f, 0.f };
-	case tfx_graph_preset::tfxOpacityOvertimePreset:
-		return { 0.f, 0.f };
-	case tfx_graph_preset::tfxColorPreset:
-		return { 0.f, 0.f };
-	case tfx_graph_preset::tfxIntensityOvertimePreset:
-	case tfx_graph_preset::tfxGradientMapperOvertimePreset:
-		return { 0.f, 0.f };
-	case tfx_graph_preset::tfxPathDirectionOvertimePreset:
-		return { 0.f, -4320.f };
-	case tfx_graph_preset::tfxPathTranslationOvertimePreset:
-		return { 0.f, -1000.f };
-	case tfx_graph_preset::tfxNoiseResolutionPreset:
-		return { 0.f, 0.f };
-	case tfx_graph_preset::tfxUVOvertimePreset:
-		return { 0.f, -1000.f };
-	case tfx_graph_preset::tfxPathPositionPreset:
-		return { 0.f, 0.f };
-	case tfx_graph_preset::tfxMorphPreset:
-		return { 0.f, -1.f };
-	case tfx_graph_preset::tfxRibbonNoiseEnvelopePreset:
-	case tfx_graph_preset::tfxRibbonNoiseAmountPreset:
-		return { 0.f, 0.f };
-	case tfx_graph_preset::tfxRibbonNoiseScrollPreset:
-	case tfx_graph_preset::tfxRibbonClipOffsetPreset:
-		return { 0.f, -1000.f };
-	case tfx_graph_preset::tfxRibbonLagAmountPreset:
-	case tfx_graph_preset::tfxRibbonLagProfilePreset:
-		return { 0.f, 0.f };
+	if ((tfxU32)preset <= (tfxU32)tfxLODSizePreset) {
+		return { 0.f, tfx__graph_preset_bounds[preset].min_y };
 	}
 	return { 0.f, 0.f };
 }
 
 tfx_vec2_t tfx__get_max_graph_values(tfx_graph_preset preset) {
-	switch (preset) {
-	case tfx_graph_preset::tfxGlobalPercentPreset:
-		return { tfxMAX_FRAME, 20.f };
-	case tfx_graph_preset::tfxGlobalOpacityPreset:
-		return { tfxMAX_FRAME, 1.f };
-	case tfx_graph_preset::tfxLODAmountPreset:
-		return { tfxLOD_MAX_DISTANCE, 1.f };
-	case tfx_graph_preset::tfxLODSizePreset:
-		return { tfxLOD_MAX_DISTANCE, 10.f };
-	case tfx_graph_preset::tfxGlobalPercentPresetSigned:
-		return { tfxMAX_FRAME, 20.f };
-	case tfx_graph_preset::tfxAnglePreset:
-		return { tfxMAX_FRAME, 1080.f };
-	case tfx_graph_preset::tfxArcPreset:
-		return { tfxMAX_FRAME, 360.f };
-	case tfx_graph_preset::tfxEmissionRangePreset:
-		return { tfxMAX_FRAME, 360.f };
-	case tfx_graph_preset::tfxDimensionsPreset:
-		return { tfxMAX_FRAME, 4000.f };
-	case tfx_graph_preset::tfxTranslationPreset:
-		return { tfxMAX_FRAME, 4000.f };
-	case tfx_graph_preset::tfxLifePreset:
-		return { tfxMAX_FRAME, 100000.f };
-	case tfx_graph_preset::tfxAmountPreset:
-		return { tfxMAX_FRAME, 1000000.f };
-	case tfx_graph_preset::tfxVelocityPreset:
-		return { tfxMAX_FRAME, 10000.f };
-	case tfx_graph_preset::tfxWeightPreset:
-		return { tfxMAX_FRAME, 10000.f };
-	case tfx_graph_preset::tfxWeightVariationPreset:
-		return { tfxMAX_FRAME, 20000.f };
-	case tfx_graph_preset::tfxSpinPreset:
-		return { tfxMAX_FRAME, 2000.f };
-	case tfx_graph_preset::tfxSpinVariationPreset:
-		return { tfxMAX_FRAME, 2000.f };
-	case tfx_graph_preset::tfxDirectionVariationPreset:
-		return { tfxMAX_FRAME, 22.5f };
-	case tfx_graph_preset::tfxNoiseResolutionPreset:
-		return { tfxMAX_FRAME, 10000.f };
-	case tfx_graph_preset::tfxWeightOvertimePreset:
-		return { 1.f, 20.f };
-	case tfx_graph_preset::tfxFixedRibbonAnglePreset:
-	case tfx_graph_preset::tfxHueOvertimePreset:
-		return { 1.f, 1080.f };
-	case tfx_graph_preset::tfxGlobalHuePreset:
-		return { tfxMAX_FRAME, 1080.f };
-	case tfx_graph_preset::tfxSpinOvertimePreset:
-		return { 1.f, 20.f };
-	case tfx_graph_preset::tfxVelocityOvertimePreset:
-		return { 1.f, 20.f };
-	case tfx_graph_preset::tfxAccelerationOvertimePreset:
-		return { 1.f, 100.f };
-	case tfx_graph_preset::tfxPercentOvertime:
-		return { 1.f, 20.f };
-	case tfx_graph_preset::tfxFrameratePreset:
-		return { 1.f, 200.f };
-	case tfx_graph_preset::tfxVelocityTurbulancePreset:
-		return { 1.f, 20.f };
-	case tfx_graph_preset::tfxOpacityOvertimePreset:
-		return { 1.f, 1.f };
-	case tfx_graph_preset::tfxColorPreset:
-		return { 1.f, 255.f };
-	case tfx_graph_preset::tfxIntensityOvertimePreset:
-		return { 1.f, 20.f };
-	case tfx_graph_preset::tfxGradientMapperOvertimePreset:
-		return { 1.f, 10.f };
-	case tfx_graph_preset::tfxPathDirectionOvertimePreset:
-		return { 1.f, 4320.f };
-	case tfx_graph_preset::tfxPathTranslationOvertimePreset:
-		return { 1.f, 1000.f };
-	case tfx_graph_preset::tfxUVOvertimePreset:
-		return { 1.f, 1000.f };
-	case tfx_graph_preset::tfxPathPositionPreset:
-		return { 1.f, 1.f };
-	case tfx_graph_preset::tfxMorphPreset:
-		return { 1.f, 1.f };
-	case tfx_graph_preset::tfxRibbonNoiseEnvelopePreset:
-		return { 1.f, 1.f };
-	case tfx_graph_preset::tfxRibbonNoiseAmountPreset:
-		return { 1.f, 20.f };
-	case tfx_graph_preset::tfxRibbonNoiseScrollPreset:
-	case tfx_graph_preset::tfxRibbonClipOffsetPreset:
-		return { 1.f, 1000.f };
-	case tfx_graph_preset::tfxRibbonLagAmountPreset:
-	case tfx_graph_preset::tfxRibbonLagProfilePreset:
-		return { 1.f, 1.f };
+	if ((tfxU32)preset <= (tfxU32)tfxLODSizePreset) {
+		const tfx_graph_preset_bounds_t &bounds = tfx__graph_preset_bounds[preset];
+		return { bounds.max_x, bounds.max_y };
 	}
 	return { tfxMAX_FRAME, 20.f };
 }
@@ -10391,8 +9867,8 @@ tfxAnimationID tfx_AddAnimationInstance(tfx_animation_manager animation_manager,
 	return tfx_AddAnimationInstanceByKey(animation_manager, path_hash, start_frame);
 }
 
-void tfx_UpdateAnimationManager(tfx_animation_manager animation_manager, float elapsed) {
-	TFX_ASSERT_HANDLE(animation_manager);		//Not a valid animation manager handle!
+template <bool advance_time>
+tfxINTERNAL inline void tfx__step_animation_manager(tfx_animation_manager animation_manager, float elapsed) {
 	TFX_ASSERT(animation_manager->instances_in_use[animation_manager->current_in_use_buffer].capacity > 0);    //You must call InitialiseAnimationManager before trying to update one
 	tfxU32 next_buffer = animation_manager->current_in_use_buffer ^ 1;
 	animation_manager->instances_in_use[next_buffer].clear();
@@ -10402,137 +9878,27 @@ void tfx_UpdateAnimationManager(tfx_animation_manager animation_manager, float e
 	tfxU32 running_sprite_count = 0;
 	tfxU32 running_ribbon_count = 0;
 	animation_manager->flags &= ~tfxAnimationManagerFlags_has_animated_shapes;
-	//Zero bucket ribbon counts for this frame
-	for (tfxU32 b = 0; b < animation_manager->animation_ribbon_buckets.current_size; b++) {
-		animation_manager->animation_ribbon_buckets[b].ribbon_count = 0;
-	}
-	for (auto i : animation_manager->instances_in_use[animation_manager->current_in_use_buffer]) {
-		tfx_animation_instance_t &instance = animation_manager->instances[i];
-		tfx_sprite_data_metrics_t &metrics = animation_manager->effect_animation_info.data[instance.info_index];
-		instance.current_time += elapsed;
-		float frame_time = (instance.current_time / instance.animation_length_in_time) * (float)instance.frame_count;
-		tfxU32 frame = tfxU32(frame_time);
-		frame++;
-		frame = frame >= metrics.frame_count ? 0 : frame;
-		if (instance.current_time >= instance.animation_length_in_time) {
-			if (instance.flags & tfxAnimationInstanceFlags_loop) {
-				instance.frame = 0;
-				instance.sprite_count = metrics.frame_meta[0].total_sprites;
-				instance.offset_into_sprite_data = metrics.frame_meta[0].index_offset;
-				instance.current_time -= instance.animation_length_in_time;
-				if (metrics.ribbon_frame_meta.current_size > 0) {
-					instance.ribbon_count = metrics.ribbon_frame_meta[0].ribbon_count;
-					instance.offset_into_ribbon_data = metrics.ribbon_frame_meta[0].index_offset;
-				} else {
-					instance.ribbon_count = 0;
-					instance.offset_into_ribbon_data = 0;
-				}
-				animation_manager->instances_in_use[next_buffer].push_back(i);
-				if (animation_manager->maybe_render_instance_callback) {
-					const tfx_vec3_t position = instance.position + metrics.frame_meta[0].bb_center_point * instance.scale;
-					const float radius = metrics.frame_meta[0].radius * fabsf(instance.scale);
-					if (!animation_manager->maybe_render_instance_callback(animation_manager, {position.x, position.y, position.z}, radius, animation_manager->user_data)) {
-						continue;
-					}
-				}
-				//Accumulate per-property ribbon counts into buckets for frame 0
-				if (metrics.ribbon_property_count > 0) {
-					for (tfxU32 p = 0; p < metrics.ribbon_property_count; p++) {
-						tfxU32 count = metrics.per_property_ribbon_counts[0 * metrics.ribbon_property_count + p];
-						tfxU32 bucket_index = animation_manager->ribbon_properties[metrics.ribbon_property_start + p].bucket_index;
-						animation_manager->animation_ribbon_buckets[bucket_index].ribbon_count += count;
-					}
-				}
-				running_sprite_count += instance.sprite_count;
-				running_ribbon_count += instance.ribbon_count;
-				animation_manager->offsets.push_back(running_sprite_count);
-				animation_manager->ribbon_offsets.push_back(running_ribbon_count);
-				animation_manager->flags |= metrics.flags & tfxAnimationManagerFlags_has_animated_shapes;
-				animation_manager->render_queue.push_back(instance);
-				tfx_UpdateAnimationManagerBufferMetrics(animation_manager);
-			}
-			else {
-				tfx__free_animation_instance(animation_manager, i);
-			}
-		}
-		else {
-			instance.frame = frame;
-			instance.sprite_count = metrics.frame_meta[frame].total_sprites;
-			instance.offset_into_sprite_data = metrics.frame_meta[frame].index_offset;
-			if (metrics.ribbon_frame_meta.current_size > 0) {
-				instance.ribbon_count = metrics.ribbon_frame_meta[frame].ribbon_count;
-				instance.offset_into_ribbon_data = metrics.ribbon_frame_meta[frame].index_offset;
-			} else {
-				instance.ribbon_count = 0;
-				instance.offset_into_ribbon_data = 0;
-			}
-			animation_manager->instances_in_use[next_buffer].push_back(i);
-			if (animation_manager->maybe_render_instance_callback) {
-				const tfx_vec3_t position = instance.position + metrics.frame_meta[frame].bb_center_point * instance.scale;
-				const float radius = metrics.frame_meta[frame].radius * fabsf(instance.scale);
-				if (!animation_manager->maybe_render_instance_callback(animation_manager, {position.x, position.y, position.z}, radius, animation_manager->user_data)) {
-					continue;
-				}
-			}
-			//Accumulate per-property ribbon counts into buckets for this frame
-			if (metrics.ribbon_property_count > 0) {
-				for (tfxU32 p = 0; p < metrics.ribbon_property_count; p++) {
-					tfxU32 count = metrics.per_property_ribbon_counts[frame * metrics.ribbon_property_count + p];
-					tfxU32 bucket_index = animation_manager->ribbon_properties[metrics.ribbon_property_start + p].bucket_index;
-					animation_manager->animation_ribbon_buckets[bucket_index].ribbon_count += count;
-				}
-			}
-			animation_manager->render_queue.push_back(instance);
-			running_sprite_count += instance.sprite_count;
-			running_ribbon_count += instance.ribbon_count;
-			animation_manager->flags |= metrics.flags & tfxAnimationManagerFlags_has_animated_shapes;
-			animation_manager->offsets.push_back(running_sprite_count);
-			animation_manager->ribbon_offsets.push_back(running_ribbon_count);
-			tfx_UpdateAnimationManagerBufferMetrics(animation_manager);
-		}
-	}
-	animation_manager->buffer_metrics.total_sprites_to_draw = running_sprite_count;
-	animation_manager->buffer_metrics.total_ribbons_to_draw = running_ribbon_count;
-	//Compute per-bucket offsets
-	{
-		tfxU32 running_ribbon = 0;
-		tfxU32 running_vertex = 0;
-		tfxU32 running_index = 0;
-		for (tfxU32 b = 0; b < animation_manager->animation_ribbon_buckets.current_size; b++) {
-			tfx_animation_ribbon_bucket_t &bucket = animation_manager->animation_ribbon_buckets[b];
-			bucket.ribbon_offset = running_ribbon;
-			bucket.vertex_offset = running_vertex;
-			bucket.index_offset = running_index;
-			tfx_ribbon_buffer_info_t info = tfx_GenerateRibbonBufferInfo(bucket.tessellation);
-			running_ribbon += bucket.ribbon_count;
-			running_vertex += bucket.ribbon_count * bucket.segment_count * info.vertices_per_segment;
-			running_index += bucket.ribbon_count * (bucket.segment_count - 1) * info.indices_per_segment;
-		}
-	}
-	animation_manager->current_in_use_buffer = animation_manager->current_in_use_buffer ^ 1;
-}
-
-void tfx_CycleAnimationManager(tfx_animation_manager animation_manager) {
-	TFX_ASSERT_HANDLE(animation_manager);		//Not a valid animation manager handle!
-	TFX_ASSERT(animation_manager->instances_in_use[animation_manager->current_in_use_buffer].capacity > 0);    //You must call InitialiseAnimationManager before trying to update one
-	tfxU32 next_buffer = animation_manager->current_in_use_buffer ^ 1;
-	animation_manager->instances_in_use[next_buffer].clear();
-	animation_manager->render_queue.clear();
-	animation_manager->offsets.clear();
-	animation_manager->ribbon_offsets.clear();
-	tfxU32 running_sprite_count = 0;
-	animation_manager->flags &= ~tfxAnimationManagerFlags_has_animated_shapes;
-	tfxU32 running_ribbon_count = 0;
 	//Zero bucket ribbon counts for this frame
 	for (tfx_animation_ribbon_bucket_t &bucket : animation_manager->animation_ribbon_buckets) {
 		bucket.ribbon_count = 0;
 	}
-	for (tfxU32 i : animation_manager->instances_in_use[animation_manager->current_in_use_buffer]) {
-		tfx_animation_instance_t &instance = animation_manager->instances[i];
+	for (tfxU32 instance_index : animation_manager->instances_in_use[animation_manager->current_in_use_buffer]) {
+		tfx_animation_instance_t &instance = animation_manager->instances[instance_index];
 		tfx_sprite_data_metrics_t &metrics = animation_manager->effect_animation_info.data[instance.info_index];
+		if (advance_time) {
+			instance.current_time += elapsed;
+		}
 		float frame_time = (instance.current_time / instance.animation_length_in_time) * (float)instance.frame_count;
 		tfxU32 frame = tfxU32(frame_time) + 1;
 		frame = frame >= metrics.frame_count ? 0 : frame;
+		if (advance_time && instance.current_time >= instance.animation_length_in_time) {
+			if (!(instance.flags & tfxAnimationInstanceFlags_loop)) {
+				tfx__free_animation_instance(animation_manager, instance_index);
+				continue;
+			}
+			frame = 0;
+			instance.current_time -= instance.animation_length_in_time;
+		}
 		instance.frame = frame;
 		instance.sprite_count = metrics.frame_meta[frame].total_sprites;
 		instance.offset_into_sprite_data = metrics.frame_meta[frame].index_offset;
@@ -10543,41 +9909,56 @@ void tfx_CycleAnimationManager(tfx_animation_manager animation_manager) {
 			instance.ribbon_count = 0;
 			instance.offset_into_ribbon_data = 0;
 		}
+		animation_manager->instances_in_use[next_buffer].push_back(instance_index);
+		if (advance_time && animation_manager->maybe_render_instance_callback) {
+			const tfx_vec3_t position = instance.position + metrics.frame_meta[frame].bb_center_point * instance.scale;
+			const float radius = metrics.frame_meta[frame].radius * fabsf(instance.scale);
+			if (!animation_manager->maybe_render_instance_callback(animation_manager, { position.x, position.y, position.z }, radius, animation_manager->user_data)) {
+				continue;
+			}
+		}
 		//Accumulate per-property ribbon counts into buckets for this frame
 		if (metrics.ribbon_property_count > 0) {
-			for (tfxU32 p = 0; p < metrics.ribbon_property_count; p++) {
-				tfxU32 count = metrics.per_property_ribbon_counts[frame * metrics.ribbon_property_count + p];
-				tfxU32 bucket_index = animation_manager->ribbon_properties[metrics.ribbon_property_start + p].bucket_index;
+			for (tfxU32 property_index = 0; property_index != metrics.ribbon_property_count; ++property_index) {
+				tfxU32 count = metrics.per_property_ribbon_counts[frame * metrics.ribbon_property_count + property_index];
+				tfxU32 bucket_index = animation_manager->ribbon_properties[metrics.ribbon_property_start + property_index].bucket_index;
 				animation_manager->animation_ribbon_buckets[bucket_index].ribbon_count += count;
 			}
 		}
-		animation_manager->instances_in_use[next_buffer].push_back(i);
-		animation_manager->render_queue.push_back(instance);
 		running_sprite_count += instance.sprite_count;
 		running_ribbon_count += instance.ribbon_count;
-		animation_manager->flags |= metrics.flags & tfxAnimationManagerFlags_has_animated_shapes;
 		animation_manager->offsets.push_back(running_sprite_count);
 		animation_manager->ribbon_offsets.push_back(running_ribbon_count);
-		tfx_UpdateAnimationManagerBufferMetrics(animation_manager);
+		animation_manager->flags |= metrics.flags & tfxAnimationManagerFlags_has_animated_shapes;
+		animation_manager->render_queue.push_back(instance);
 	}
+	tfx_UpdateAnimationManagerBufferMetrics(animation_manager);
 	animation_manager->buffer_metrics.total_sprites_to_draw = running_sprite_count;
 	animation_manager->buffer_metrics.total_ribbons_to_draw = running_ribbon_count;
 	//Compute per-bucket offsets
-	{
-		tfxU32 running_ribbon = 0;
-		tfxU32 running_vertex = 0;
-		tfxU32 running_index = 0;
-		for (tfx_animation_ribbon_bucket_t &bucket : animation_manager->animation_ribbon_buckets) {
-			bucket.ribbon_offset = running_ribbon;
-			bucket.vertex_offset = running_vertex;
-			bucket.index_offset = running_index;
-			tfx_ribbon_buffer_info_t info = tfx_GenerateRibbonBufferInfo(bucket.tessellation);
-			running_ribbon += bucket.ribbon_count;
-			running_vertex += bucket.ribbon_count * bucket.segment_count * info.vertices_per_segment;
-			running_index += bucket.ribbon_count * (bucket.segment_count - 1) * info.indices_per_segment;
-		}
+	tfxU32 running_ribbon = 0;
+	tfxU32 running_vertex = 0;
+	tfxU32 running_index = 0;
+	for (tfx_animation_ribbon_bucket_t &bucket : animation_manager->animation_ribbon_buckets) {
+		bucket.ribbon_offset = running_ribbon;
+		bucket.vertex_offset = running_vertex;
+		bucket.index_offset = running_index;
+		tfx_ribbon_buffer_info_t info = tfx_GenerateRibbonBufferInfo(bucket.tessellation);
+		running_ribbon += bucket.ribbon_count;
+		running_vertex += bucket.ribbon_count * bucket.segment_count * info.vertices_per_segment;
+		running_index += bucket.ribbon_count * (bucket.segment_count - 1) * info.indices_per_segment;
 	}
-	animation_manager->current_in_use_buffer = animation_manager->current_in_use_buffer ^ 1;
+	animation_manager->current_in_use_buffer = next_buffer;
+}
+
+void tfx_UpdateAnimationManager(tfx_animation_manager animation_manager, float elapsed) {
+	TFX_ASSERT_HANDLE(animation_manager);		//Not a valid animation manager handle!
+	tfx__step_animation_manager<true>(animation_manager, elapsed);
+}
+
+void tfx_CycleAnimationManager(tfx_animation_manager animation_manager) {
+	TFX_ASSERT_HANDLE(animation_manager);		//Not a valid animation manager handle!
+	tfx__step_animation_manager<false>(animation_manager, 0.f);
 }
 
 void tfx_ClearAllAnimationInstances(tfx_animation_manager animation_manager) {
@@ -10588,6 +9969,7 @@ void tfx_ClearAllAnimationInstances(tfx_animation_manager animation_manager) {
 	animation_manager->render_queue.clear();
 	animation_manager->instances.clear();
 	animation_manager->offsets.clear();
+	animation_manager->ribbon_offsets.clear();
 }
 
 void tfx_ResetAnimationManager(tfx_animation_manager animation_manager) {
@@ -10603,6 +9985,7 @@ void tfx_ResetAnimationManager(tfx_animation_manager animation_manager) {
 	animation_manager->ribbon_segment_data.clear();
 	animation_manager->ribbon_graph_data.clear();
 	animation_manager->ribbon_offsets.clear();
+	animation_manager->ribbon_property_metrics.clear();
 	animation_manager->emitter_properties.clear();
 	animation_manager->ribbon_properties.clear();
 	animation_manager->animation_ribbon_buckets.clear();
@@ -10674,326 +10057,9 @@ void tfx_UpdateAnimationManagerBufferMetrics(tfx_animation_manager animation_man
 	animation_manager->buffer_metrics.instances_size = animation_manager->render_queue.current_size;
 	animation_manager->buffer_metrics.offsets_size = animation_manager->offsets.current_size;
 	animation_manager->buffer_metrics.ribbon_offsets_size = animation_manager->ribbon_offsets.current_size;
-	animation_manager->buffer_metrics.instances_size_in_bytes = animation_manager->buffer_metrics.instances_size * sizeof(tfx_animation_instance_t) * animation_manager->buffer_metrics.instances_size;
-	animation_manager->buffer_metrics.offsets_size_in_bytes = animation_manager->buffer_metrics.offsets_size * sizeof(tfxU32) * animation_manager->buffer_metrics.instances_size;
-	animation_manager->buffer_metrics.ribbon_offsets_size_in_bytes = animation_manager->buffer_metrics.ribbon_offsets_size * sizeof(tfxU32) * animation_manager->buffer_metrics.instances_size;
-}
-
-typedef enum {
-	tfxTemplatePropTarget_effect            = 1 << tfxEffectType,
-	tfxTemplatePropTarget_emitter           = 1 << tfxEmitterType,
-	tfxTemplatePropTarget_ribbon            = 1 << tfxRibbonType,
-	tfxTemplatePropTarget_emitter_or_ribbon = tfxTemplatePropTarget_emitter | tfxTemplatePropTarget_ribbon,
-	tfxTemplatePropTarget_all               = tfxTemplatePropTarget_effect | tfxTemplatePropTarget_emitter | tfxTemplatePropTarget_ribbon,
-	tfxTemplatePropTarget_path              = 1 << 8,	//Requires state_properties.path_attributes != tfxINVALID
-} tfx_template_property_target_bits;
-
-typedef enum {
-	//Effect properties
-	tfxTemplateProp_sort_passes,
-	tfxTemplateProp_warmup_time,
-	tfxTemplateProp_lod_distance_1,
-	tfxTemplateProp_lod_distance_2,
-	tfxTemplateProp_lod_distance_3,
-	tfxTemplateProp_noise_base_offset_range,
-	tfxTemplateProp_global_uniform_size,
-	tfxTemplateProp_draw_order_by_age,
-	tfxTemplateProp_draw_order_by_depth,
-	tfxTemplateProp_guaranteed_draw_order,
-	tfxTemplateProp_user_spawn_locations,
-	tfxTemplateProp_lod,
-	//Shared across effects, emitters and ribbons
-	tfxTemplateProp_loop_length,
-	//Shared emitter and ribbon properties
-	tfxTemplateProp_delay_spawning,
-	tfxTemplateProp_emitter_handle_x,
-	tfxTemplateProp_emitter_handle_y,
-	tfxTemplateProp_emitter_handle_z,
-	tfxTemplateProp_color_interpolation_mode,
-	tfxTemplateProp_random_color,
-	tfxTemplateProp_exclude_from_global_hue,
-	tfxTemplateProp_relative_position,
-	tfxTemplateProp_single,
-	tfxTemplateProp_spawn_on_grid,
-	tfxTemplateProp_grid_spawn_clockwise,
-	tfxTemplateProp_fill_area,
-	tfxTemplateProp_grid_spawn_random,
-	tfxTemplateProp_uniform_distribution,
-	tfxTemplateProp_emitter_handle_auto_center,
-	tfxTemplateProp_image_reverse_animation,
-	tfxTemplateProp_image_play_once,
-	tfxTemplateProp_image_animate,
-	tfxTemplateProp_image_random_start_frame,
-	tfxTemplateProp_spawn_location_source,
-	tfxTemplateProp_use_color_hint,
-	tfxTemplateProp_spawn_amount,
-	tfxTemplateProp_spawn_amount_variation,
-	tfxTemplateProp_layer,
-	tfxTemplateProp_single_shot_limit,
-	tfxTemplateProp_single_decay_amount,
-	tfxTemplateProp_single_decay_time,
-	tfxTemplateProp_single_decay_shape,
-	tfxTemplateProp_grid_rows,
-	tfxTemplateProp_grid_columns,
-	tfxTemplateProp_grid_depth,
-	tfxTemplateProp_base_noise_step_x,
-	tfxTemplateProp_base_noise_step_y,
-	tfxTemplateProp_base_noise_step_z,
-	tfxTemplateProp_noise_offset_variation,
-	tfxTemplateProp_image_start_frame,
-	tfxTemplateProp_image_frame_rate,
-	//Particle emitter properties
-	tfxTemplateProp_relative_angle,
-	tfxTemplateProp_match_amount_to_grid_points,
-	tfxTemplateProp_wrap_single_sprite,
-	tfxTemplateProp_area_open_ends,
-	tfxTemplateProp_edge_traversal,
-	tfxTemplateProp_base_uniform_size,
-	tfxTemplateProp_lifetime_uniform_size,
-	tfxTemplateProp_use_spawn_ratio,
-	tfxTemplateProp_alt_velocity_lifetime_sampling,
-	tfxTemplateProp_alt_color_lifetime_sampling,
-	tfxTemplateProp_alt_size_lifetime_sampling,
-	tfxTemplateProp_use_path_as_trajectory,
-	tfxTemplateProp_orient_to_camera,
-	tfxTemplateProp_enable_global_forces,
-	tfxTemplateProp_emission_divisions,
-	tfxTemplateProp_roll_divisions,
-	tfxTemplateProp_vector_align_type,
-	tfxTemplateProp_angle_setting,
-	tfxTemplateProp_emission_direction,
-	tfxTemplateProp_noise_algorithm,
-	tfxTemplateProp_end_behaviour,
-	tfxTemplateProp_emission_distribution,
-	tfxTemplateProp_emission_layout,
-	tfxTemplateProp_roll_distribution,
-	tfxTemplateProp_drag_half_life,
-	tfxTemplateProp_noise_speed_bias,
-	tfxTemplateProp_spawn_impulse,
-	tfxTemplateProp_spawn_impulse_variation,
-	tfxTemplateProp_spawn_distance_spacing,
-	tfxTemplateProp_spawn_distance_max_rate,
-	tfxTemplateProp_drag_variation,
-	tfxTemplateProp_emission_jitter,
-	tfxTemplateProp_roll_jitter,
-	tfxTemplateProp_emission_steps_restart,
-	tfxTemplateProp_emission_ring,
-	tfxTemplateProp_roll_steps_restart,
-	tfxTemplateProp_angle_offset,
-	tfxTemplateProp_angle_offset_pitch,
-	tfxTemplateProp_angle_offset_yaw,
-	//GPU particle properties
-	tfxTemplateProp_billboard_option,
-	tfxTemplateProp_alpha_threshold,
-	tfxTemplateProp_lighting_roundness,
-	tfxTemplateProp_lighting_wrap,
-	tfxTemplateProp_image_handle_x,
-	tfxTemplateProp_image_handle_y,
-	//Ribbon properties
-	tfxTemplateProp_ribbon_path_morph,
-	tfxTemplateProp_ribbon_noise,
-	tfxTemplateProp_ribbon_lag,
-	tfxTemplateProp_ribbon_orient_to_surface_normal,
-	tfxTemplateProp_ribbon_segment_count,
-	tfxTemplateProp_ribbon_tessellation,
-	tfxTemplateProp_ribbon_shader_type,
-	tfxTemplateProp_ribbon_noise_algorithm,
-	tfxTemplateProp_ribbon_noise_octaves,
-	tfxTemplateProp_ribbon_noise_frequency,
-	tfxTemplateProp_ribbon_noise_speed,
-	tfxTemplateProp_ribbon_noise_phase_range,
-	tfxTemplateProp_ribbon_noise_lock_rate,
-	tfxTemplateProp_ribbon_lag_time,
-	tfxTemplateProp_ribbon_alpha_threshold,
-	tfxTemplateProp_ribbon_lighting_roundness,
-	tfxTemplateProp_ribbon_lighting_wrap,
-	tfxTemplateProp_ribbon_normal,
-	tfxTemplateProp_ribbon_fixed_angle_normal_x,
-	tfxTemplateProp_ribbon_fixed_angle_normal_y,
-	tfxTemplateProp_ribbon_fixed_angle_normal_z,
-	//Path settings
-	tfxTemplateProp_maximum_active_paths,
-	tfxTemplateProp_maximum_path_cycles,
-	tfxTemplateProp_path_rotation_divisions,
-	tfxTemplateProp_path_extrusion_type,
-	tfxTemplateProp_path_rotation_distribution,
-	tfxTemplateProp_path_rotation_range,
-	tfxTemplateProp_path_rotation_pitch,
-	tfxTemplateProp_path_rotation_yaw,
-	tfxTemplateProp_path_rotation_lifetime,
-	tfxTemplateProp_path_rotation_stagger,
-	tfxTemplateProp_path_rotation_jitter,
-	tfxTemplateProp_path_handle_x,
-	tfxTemplateProp_path_handle_y,
-	tfxTemplateProp_path_handle_z,
-	tfxTemplateProp_path_mode_origin,
-	tfxTemplateProp_path_mode_node,
-	tfxTemplateProp_path_rotation_range_yaw_only,
-	tfxTemplateProp_path_rotation_steps_restart,
-	tfxTemplateProp_path_reverse_direction,
-	tfxTemplateProp_max,
-} tfx_template_property_id;
-
-typedef struct tfx_template_property_info_s {
-	tfx_template_property_id id;
-	const char *name;
-	tfx_data_type type;
-	tfxU32 target_mask;
-} tfx_template_property_info_t;
-
-//Allow-list of properties tfx_SetTemplateProperty can modify, indexed directly by tfx_template_property_id
-static const tfx_template_property_info_t tfx__template_properties[] = {
-	//Effect properties
-	{ tfxTemplateProp_sort_passes,                     "sort_passes",                     tfxUInt,  tfxTemplatePropTarget_effect },
-	{ tfxTemplateProp_warmup_time,                     "warmup_time",                     tfxFloat, tfxTemplatePropTarget_effect },
-	{ tfxTemplateProp_lod_distance_1,                  "lod_distance_1",                  tfxFloat, tfxTemplatePropTarget_effect },
-	{ tfxTemplateProp_lod_distance_2,                  "lod_distance_2",                  tfxFloat, tfxTemplatePropTarget_effect },
-	{ tfxTemplateProp_lod_distance_3,                  "lod_distance_3",                  tfxFloat, tfxTemplatePropTarget_effect },
-	{ tfxTemplateProp_noise_base_offset_range,         "noise_base_offset_range",         tfxFloat, tfxTemplatePropTarget_effect },
-	{ tfxTemplateProp_global_uniform_size,             "global_uniform_size",             tfxBool,  tfxTemplatePropTarget_effect },
-	{ tfxTemplateProp_draw_order_by_age,               "draw_order_by_age",               tfxBool,  tfxTemplatePropTarget_effect },
-	{ tfxTemplateProp_draw_order_by_depth,             "draw_order_by_depth",             tfxBool,  tfxTemplatePropTarget_effect },
-	{ tfxTemplateProp_guaranteed_draw_order,           "guaranteed_draw_order",           tfxBool,  tfxTemplatePropTarget_effect },
-	{ tfxTemplateProp_user_spawn_locations,            "user_spawn_locations",            tfxBool,  tfxTemplatePropTarget_effect },
-	{ tfxTemplateProp_lod,                             "lod",                             tfxBool,  tfxTemplatePropTarget_effect },
-	//Shared across effects, emitters and ribbons
-	{ tfxTemplateProp_loop_length,                     "loop_length",                     tfxFloat, tfxTemplatePropTarget_all },
-	//Shared emitter and ribbon properties
-	{ tfxTemplateProp_delay_spawning,                  "delay_spawning",                  tfxFloat, tfxTemplatePropTarget_emitter_or_ribbon },
-	{ tfxTemplateProp_emitter_handle_x,                "emitter_handle_x",                tfxFloat, tfxTemplatePropTarget_emitter_or_ribbon },
-	{ tfxTemplateProp_emitter_handle_y,                "emitter_handle_y",                tfxFloat, tfxTemplatePropTarget_emitter_or_ribbon },
-	{ tfxTemplateProp_emitter_handle_z,                "emitter_handle_z",                tfxFloat, tfxTemplatePropTarget_emitter_or_ribbon },
-	{ tfxTemplateProp_color_interpolation_mode,        "color_interpolation_mode",        tfxSInt,  tfxTemplatePropTarget_emitter_or_ribbon },
-	{ tfxTemplateProp_random_color,                    "random_color",                    tfxBool,  tfxTemplatePropTarget_emitter_or_ribbon },
-	{ tfxTemplateProp_exclude_from_global_hue,         "exclude_from_global_hue",         tfxBool,  tfxTemplatePropTarget_emitter_or_ribbon },
-	{ tfxTemplateProp_relative_position,               "relative_position",               tfxBool,  tfxTemplatePropTarget_emitter_or_ribbon },
-	{ tfxTemplateProp_single,                          "single",                          tfxBool,  tfxTemplatePropTarget_emitter_or_ribbon },
-	{ tfxTemplateProp_spawn_on_grid,                   "spawn_on_grid",                   tfxBool,  tfxTemplatePropTarget_emitter_or_ribbon },
-	{ tfxTemplateProp_grid_spawn_clockwise,            "grid_spawn_clockwise",            tfxBool,  tfxTemplatePropTarget_emitter_or_ribbon },
-	{ tfxTemplateProp_fill_area,                       "fill_area",                       tfxBool,  tfxTemplatePropTarget_emitter_or_ribbon },
-	{ tfxTemplateProp_grid_spawn_random,               "grid_spawn_random",               tfxBool,  tfxTemplatePropTarget_emitter_or_ribbon },
-	{ tfxTemplateProp_uniform_distribution,            "uniform_distribution",            tfxBool,  tfxTemplatePropTarget_emitter_or_ribbon },
-	{ tfxTemplateProp_emitter_handle_auto_center,      "emitter_handle_auto_center",      tfxBool,  tfxTemplatePropTarget_emitter_or_ribbon },
-	{ tfxTemplateProp_image_reverse_animation,         "image_reverse_animation",         tfxBool,  tfxTemplatePropTarget_emitter_or_ribbon },
-	{ tfxTemplateProp_image_play_once,                 "image_play_once",                 tfxBool,  tfxTemplatePropTarget_emitter_or_ribbon },
-	{ tfxTemplateProp_image_animate,                   "image_animate",                   tfxBool,  tfxTemplatePropTarget_emitter_or_ribbon },
-	{ tfxTemplateProp_image_random_start_frame,        "image_random_start_frame",        tfxBool,  tfxTemplatePropTarget_emitter_or_ribbon },
-	{ tfxTemplateProp_spawn_location_source,           "spawn_location_source",           tfxBool,  tfxTemplatePropTarget_emitter_or_ribbon },
-	{ tfxTemplateProp_use_color_hint,                  "use_color_hint",                  tfxBool,  tfxTemplatePropTarget_emitter_or_ribbon },
-	{ tfxTemplateProp_spawn_amount,                    "spawn_amount",                    tfxUInt,  tfxTemplatePropTarget_emitter_or_ribbon },
-	{ tfxTemplateProp_spawn_amount_variation,          "spawn_amount_variation",          tfxUInt,  tfxTemplatePropTarget_emitter_or_ribbon },
-	{ tfxTemplateProp_layer,                           "layer",                           tfxUInt,  tfxTemplatePropTarget_emitter_or_ribbon },
-	{ tfxTemplateProp_single_shot_limit,               "single_shot_limit",               tfxUInt,  tfxTemplatePropTarget_emitter_or_ribbon },
-	{ tfxTemplateProp_single_decay_amount,             "single_decay_amount",             tfxUInt,  tfxTemplatePropTarget_emitter_or_ribbon },
-	{ tfxTemplateProp_single_decay_time,               "single_decay_time",               tfxFloat, tfxTemplatePropTarget_emitter_or_ribbon },
-	{ tfxTemplateProp_single_decay_shape,              "single_decay_shape",              tfxFloat, tfxTemplatePropTarget_emitter_or_ribbon },
-	{ tfxTemplateProp_grid_rows,                       "grid_rows",                       tfxFloat, tfxTemplatePropTarget_emitter_or_ribbon },
-	{ tfxTemplateProp_grid_columns,                    "grid_columns",                    tfxFloat, tfxTemplatePropTarget_emitter_or_ribbon },
-	{ tfxTemplateProp_grid_depth,                      "grid_depth",                      tfxFloat, tfxTemplatePropTarget_emitter_or_ribbon },
-	{ tfxTemplateProp_base_noise_step_x,               "base_noise_step_x",               tfxFloat, tfxTemplatePropTarget_emitter_or_ribbon },
-	{ tfxTemplateProp_base_noise_step_y,               "base_noise_step_y",               tfxFloat, tfxTemplatePropTarget_emitter_or_ribbon },
-	{ tfxTemplateProp_base_noise_step_z,               "base_noise_step_z",               tfxFloat, tfxTemplatePropTarget_emitter_or_ribbon },
-	{ tfxTemplateProp_noise_offset_variation,          "noise_offset_variation",          tfxFloat, tfxTemplatePropTarget_emitter_or_ribbon },
-	{ tfxTemplateProp_image_start_frame,               "image_start_frame",               tfxFloat, tfxTemplatePropTarget_emitter_or_ribbon },
-	{ tfxTemplateProp_image_frame_rate,                "image_frame_rate",                tfxFloat, tfxTemplatePropTarget_emitter_or_ribbon },
-	//Particle emitter properties
-	{ tfxTemplateProp_relative_angle,                  "relative_angle",                  tfxBool,  tfxTemplatePropTarget_emitter },
-	{ tfxTemplateProp_match_amount_to_grid_points,     "match_amount_to_grid_points",     tfxBool,  tfxTemplatePropTarget_emitter },
-	{ tfxTemplateProp_wrap_single_sprite,              "wrap_single_sprite",              tfxBool,  tfxTemplatePropTarget_emitter },
-	{ tfxTemplateProp_area_open_ends,                  "area_open_ends",                  tfxBool,  tfxTemplatePropTarget_emitter },
-	{ tfxTemplateProp_edge_traversal,                  "edge_traversal",                  tfxBool,  tfxTemplatePropTarget_emitter },
-	{ tfxTemplateProp_base_uniform_size,               "base_uniform_size",               tfxBool,  tfxTemplatePropTarget_emitter },
-	{ tfxTemplateProp_lifetime_uniform_size,           "lifetime_uniform_size",           tfxBool,  tfxTemplatePropTarget_emitter },
-	{ tfxTemplateProp_use_spawn_ratio,                 "use_spawn_ratio",                 tfxBool,  tfxTemplatePropTarget_emitter },
-	{ tfxTemplateProp_alt_velocity_lifetime_sampling,  "alt_velocity_lifetime_sampling",  tfxBool,  tfxTemplatePropTarget_emitter },
-	{ tfxTemplateProp_alt_color_lifetime_sampling,     "alt_color_lifetime_sampling",     tfxBool,  tfxTemplatePropTarget_emitter },
-	{ tfxTemplateProp_alt_size_lifetime_sampling,      "alt_size_lifetime_sampling",      tfxBool,  tfxTemplatePropTarget_emitter },
-	{ tfxTemplateProp_use_path_as_trajectory,          "use_path_as_trajectory",          tfxBool,  tfxTemplatePropTarget_emitter },
-	{ tfxTemplateProp_orient_to_camera,                "orient_to_camera",                tfxBool,  tfxTemplatePropTarget_emitter },
-	{ tfxTemplateProp_enable_global_forces,            "enable_global_forces",            tfxBool,  tfxTemplatePropTarget_emitter },
-	{ tfxTemplateProp_emission_divisions,              "emission_divisions",              tfxUInt,  tfxTemplatePropTarget_emitter },
-	{ tfxTemplateProp_roll_divisions,                  "roll_divisions",                  tfxUInt,  tfxTemplatePropTarget_emitter },
-	{ tfxTemplateProp_vector_align_type,               "vector_align_type",               tfxUInt,  tfxTemplatePropTarget_emitter },
-	{ tfxTemplateProp_angle_setting,                   "angle_setting",                   tfxUInt,  tfxTemplatePropTarget_emitter },
-	{ tfxTemplateProp_emission_direction,              "emission_direction",              tfxSInt,  tfxTemplatePropTarget_emitter },
-	{ tfxTemplateProp_noise_algorithm,                 "noise_algorithm",                 tfxSInt,  tfxTemplatePropTarget_emitter },
-	{ tfxTemplateProp_end_behaviour,                   "end_behaviour",                   tfxSInt,  tfxTemplatePropTarget_emitter },
-	{ tfxTemplateProp_emission_distribution,           "emission_distribution",           tfxSInt,  tfxTemplatePropTarget_emitter },
-	{ tfxTemplateProp_emission_layout,                 "emission_layout",                 tfxSInt,  tfxTemplatePropTarget_emitter },
-	{ tfxTemplateProp_roll_distribution,               "roll_distribution",               tfxSInt,  tfxTemplatePropTarget_emitter },
-	{ tfxTemplateProp_drag_half_life,                  "drag_half_life",                  tfxFloat, tfxTemplatePropTarget_emitter },
-	{ tfxTemplateProp_noise_speed_bias,                "noise_speed_bias",                tfxFloat, tfxTemplatePropTarget_emitter },
-	{ tfxTemplateProp_spawn_impulse,                   "spawn_impulse",                   tfxFloat, tfxTemplatePropTarget_emitter },
-	{ tfxTemplateProp_spawn_impulse_variation,         "spawn_impulse_variation",         tfxFloat, tfxTemplatePropTarget_emitter },
-	{ tfxTemplateProp_spawn_distance_spacing,          "spawn_distance_spacing",          tfxFloat, tfxTemplatePropTarget_emitter },
-	{ tfxTemplateProp_spawn_distance_max_rate,         "spawn_distance_max_rate",         tfxFloat, tfxTemplatePropTarget_emitter },
-	{ tfxTemplateProp_drag_variation,                  "drag_variation",                  tfxFloat, tfxTemplatePropTarget_emitter },
-	{ tfxTemplateProp_emission_jitter,                 "emission_jitter",                 tfxFloat, tfxTemplatePropTarget_emitter },
-	{ tfxTemplateProp_roll_jitter,                     "roll_jitter",                     tfxFloat, tfxTemplatePropTarget_emitter },
-	{ tfxTemplateProp_emission_steps_restart,          "emission_steps_restart",          tfxBool,  tfxTemplatePropTarget_emitter },
-	{ tfxTemplateProp_emission_ring,                   "emission_ring",                   tfxBool,  tfxTemplatePropTarget_emitter },
-	{ tfxTemplateProp_roll_steps_restart,              "roll_steps_restart",              tfxBool,  tfxTemplatePropTarget_emitter },
-	{ tfxTemplateProp_angle_offset,                    "angle_offset",                    tfxFloat, tfxTemplatePropTarget_emitter },
-	{ tfxTemplateProp_angle_offset_pitch,              "angle_offset_pitch",              tfxFloat, tfxTemplatePropTarget_emitter },
-	{ tfxTemplateProp_angle_offset_yaw,                "angle_offset_yaw",                tfxFloat, tfxTemplatePropTarget_emitter },
-	//GPU particle properties
-	{ tfxTemplateProp_billboard_option,                "billboard_option",                tfxUInt,  tfxTemplatePropTarget_emitter },
-	{ tfxTemplateProp_alpha_threshold,                 "alpha_threshold",                 tfxFloat, tfxTemplatePropTarget_emitter },
-	{ tfxTemplateProp_lighting_roundness,              "lighting_roundness",              tfxFloat, tfxTemplatePropTarget_emitter },
-	{ tfxTemplateProp_lighting_wrap,                   "lighting_wrap",                   tfxFloat, tfxTemplatePropTarget_emitter },
-	{ tfxTemplateProp_image_handle_x,                  "image_handle_x",                  tfxFloat, tfxTemplatePropTarget_emitter },
-	{ tfxTemplateProp_image_handle_y,                  "image_handle_y",                  tfxFloat, tfxTemplatePropTarget_emitter },
-	//Ribbon properties
-	{ tfxTemplateProp_ribbon_path_morph,               "ribbon_path_morph",               tfxBool,  tfxTemplatePropTarget_ribbon },
-	{ tfxTemplateProp_ribbon_noise,                    "ribbon_noise",                    tfxBool,  tfxTemplatePropTarget_ribbon },
-	{ tfxTemplateProp_ribbon_lag,                      "ribbon_lag",                      tfxBool,  tfxTemplatePropTarget_ribbon },
-	{ tfxTemplateProp_ribbon_orient_to_surface_normal, "ribbon_orient_to_surface_normal", tfxBool,  tfxTemplatePropTarget_ribbon },
-	{ tfxTemplateProp_ribbon_segment_count,            "ribbon_segment_count",            tfxUInt,  tfxTemplatePropTarget_ribbon },
-	{ tfxTemplateProp_ribbon_tessellation,             "ribbon_tessellation",             tfxUInt,  tfxTemplatePropTarget_ribbon },
-	{ tfxTemplateProp_ribbon_shader_type,              "ribbon_shader_type",              tfxUInt,  tfxTemplatePropTarget_ribbon },
-	{ tfxTemplateProp_ribbon_noise_algorithm,          "ribbon_noise_algorithm",          tfxUInt,  tfxTemplatePropTarget_ribbon },
-	{ tfxTemplateProp_ribbon_noise_octaves,            "ribbon_noise_octaves",            tfxUInt,  tfxTemplatePropTarget_ribbon },
-	{ tfxTemplateProp_ribbon_noise_frequency,          "ribbon_noise_frequency",          tfxFloat, tfxTemplatePropTarget_ribbon },
-	{ tfxTemplateProp_ribbon_noise_speed,              "ribbon_noise_speed",              tfxFloat, tfxTemplatePropTarget_ribbon },
-	{ tfxTemplateProp_ribbon_noise_phase_range,        "ribbon_noise_phase_range",        tfxFloat, tfxTemplatePropTarget_ribbon },
-	{ tfxTemplateProp_ribbon_noise_lock_rate,          "ribbon_noise_lock_rate",          tfxFloat, tfxTemplatePropTarget_ribbon },
-	{ tfxTemplateProp_ribbon_lag_time,                 "ribbon_lag_time",                 tfxFloat, tfxTemplatePropTarget_ribbon },
-	{ tfxTemplateProp_ribbon_alpha_threshold,          "ribbon_alpha_threshold",          tfxFloat, tfxTemplatePropTarget_ribbon },
-	{ tfxTemplateProp_ribbon_lighting_roundness,       "ribbon_lighting_roundness",       tfxFloat, tfxTemplatePropTarget_ribbon },
-	{ tfxTemplateProp_ribbon_lighting_wrap,            "ribbon_lighting_wrap",            tfxFloat, tfxTemplatePropTarget_ribbon },
-	{ tfxTemplateProp_ribbon_normal,                   "ribbon_normal",                   tfxUInt,  tfxTemplatePropTarget_ribbon },
-	{ tfxTemplateProp_ribbon_fixed_angle_normal_x,     "ribbon_fixed_angle_normal_x",     tfxFloat, tfxTemplatePropTarget_ribbon },
-	{ tfxTemplateProp_ribbon_fixed_angle_normal_y,     "ribbon_fixed_angle_normal_y",     tfxFloat, tfxTemplatePropTarget_ribbon },
-	{ tfxTemplateProp_ribbon_fixed_angle_normal_z,     "ribbon_fixed_angle_normal_z",     tfxFloat, tfxTemplatePropTarget_ribbon },
-	//Path settings
-	{ tfxTemplateProp_maximum_active_paths,            "maximum_active_paths",            tfxUInt,  tfxTemplatePropTarget_emitter_or_ribbon | tfxTemplatePropTarget_path },
-	{ tfxTemplateProp_maximum_path_cycles,             "maximum_path_cycles",             tfxUInt,  tfxTemplatePropTarget_emitter_or_ribbon | tfxTemplatePropTarget_path },
-	{ tfxTemplateProp_path_rotation_divisions,         "path_rotation_divisions",         tfxUInt,  tfxTemplatePropTarget_emitter_or_ribbon | tfxTemplatePropTarget_path },
-	{ tfxTemplateProp_path_extrusion_type,             "path_extrusion_type",             tfxSInt,  tfxTemplatePropTarget_emitter_or_ribbon | tfxTemplatePropTarget_path },
-	{ tfxTemplateProp_path_rotation_distribution,      "path_rotation_distribution",      tfxSInt,  tfxTemplatePropTarget_emitter_or_ribbon | tfxTemplatePropTarget_path },
-	{ tfxTemplateProp_path_rotation_range,             "path_rotation_range",             tfxFloat, tfxTemplatePropTarget_emitter_or_ribbon | tfxTemplatePropTarget_path },
-	{ tfxTemplateProp_path_rotation_pitch,             "path_rotation_pitch",             tfxFloat, tfxTemplatePropTarget_emitter_or_ribbon | tfxTemplatePropTarget_path },
-	{ tfxTemplateProp_path_rotation_yaw,               "path_rotation_yaw",               tfxFloat, tfxTemplatePropTarget_emitter_or_ribbon | tfxTemplatePropTarget_path },
-	{ tfxTemplateProp_path_rotation_lifetime,          "path_rotation_lifetime",          tfxFloat, tfxTemplatePropTarget_emitter_or_ribbon | tfxTemplatePropTarget_path },
-	{ tfxTemplateProp_path_rotation_stagger,           "path_rotation_stagger",           tfxFloat, tfxTemplatePropTarget_emitter_or_ribbon | tfxTemplatePropTarget_path },
-	{ tfxTemplateProp_path_rotation_jitter,            "path_rotation_jitter",            tfxFloat, tfxTemplatePropTarget_emitter_or_ribbon | tfxTemplatePropTarget_path },
-	{ tfxTemplateProp_path_handle_x,                   "path_handle_x",                   tfxFloat, tfxTemplatePropTarget_emitter_or_ribbon | tfxTemplatePropTarget_path },
-	{ tfxTemplateProp_path_handle_y,                   "path_handle_y",                   tfxFloat, tfxTemplatePropTarget_emitter_or_ribbon | tfxTemplatePropTarget_path },
-	{ tfxTemplateProp_path_handle_z,                   "path_handle_z",                   tfxFloat, tfxTemplatePropTarget_emitter_or_ribbon | tfxTemplatePropTarget_path },
-	{ tfxTemplateProp_path_mode_origin,                "path_mode_origin",                tfxBool,  tfxTemplatePropTarget_emitter_or_ribbon | tfxTemplatePropTarget_path },
-	{ tfxTemplateProp_path_mode_node,                  "path_mode_node",                  tfxBool,  tfxTemplatePropTarget_emitter_or_ribbon | tfxTemplatePropTarget_path },
-	{ tfxTemplateProp_path_rotation_range_yaw_only,    "path_rotation_range_yaw_only",    tfxBool,  tfxTemplatePropTarget_emitter_or_ribbon | tfxTemplatePropTarget_path },
-	{ tfxTemplateProp_path_rotation_steps_restart,     "path_rotation_steps_restart",     tfxBool,  tfxTemplatePropTarget_emitter_or_ribbon | tfxTemplatePropTarget_path },
-	{ tfxTemplateProp_path_reverse_direction,          "path_reverse_direction",          tfxBool,  tfxTemplatePropTarget_emitter_or_ribbon | tfxTemplatePropTarget_path },
-};
-static_assert(sizeof(tfx__template_properties) / sizeof(tfx__template_properties[0]) == tfxTemplateProp_max, "tfx__template_properties must stay in step with tfx_template_property_id");
-
-tfxINTERNAL inline void tfx__set_flag_bit(tfxU32 *flags, tfxU32 bit, bool enabled) {
-	if (enabled) {
-		*flags |= bit;
-	} else {
-		*flags &= ~bit;
-	}
+	animation_manager->buffer_metrics.instances_size_in_bytes = animation_manager->buffer_metrics.instances_size * sizeof(tfx_animation_instance_t);
+	animation_manager->buffer_metrics.offsets_size_in_bytes = animation_manager->buffer_metrics.offsets_size * sizeof(tfxU32);
+	animation_manager->buffer_metrics.ribbon_offsets_size_in_bytes = animation_manager->buffer_metrics.ribbon_offsets_size * sizeof(tfxU32);
 }
 
 tfxINTERNAL bool tfx__has_gpu_child_emitter(tfx_effect_descriptor effect) {
@@ -11005,13 +10071,19 @@ tfxINTERNAL bool tfx__has_gpu_child_emitter(tfx_effect_descriptor effect) {
 	return false;
 }
 
-tfxINTERNAL const tfx_template_property_info_t *tfx__find_template_property(const char *name) {
-	for (tfxU32 property_index = 0; property_index != tfxTemplateProp_max; ++property_index) {
-		if (strcmp(tfx__template_properties[property_index].name, name) == 0) {
-			return &tfx__template_properties[property_index];
-		}
+tfxINTERNAL const tfx_property_descriptor_t *tfx__find_template_property(const char *name, tfxU32 *out_index) {
+	tfxU32 *found = tfxStore->property_lookup.AtPtr(name);
+	if (!found) {
+		return nullptr;
 	}
-	return nullptr;
+	const tfx_property_descriptor_t *property_descriptor = &tfx__property_descriptors[*found];
+	if (!(property_descriptor->flags & tfxPropertyFlag_template)) {
+		return nullptr;
+	}
+	if (out_index) {
+		*out_index = *found;
+	}
+	return property_descriptor;
 }
 
 #ifndef TFX_DISABLE_TIPS
@@ -11029,528 +10101,38 @@ tfxINTERNAL const char *tfx__data_type_name(tfx_data_type type) {
 #endif
 
 tfxINTERNAL void tfx__apply_template_property_override(tfx_effect_descriptor descriptor, tfx_template_override_t *template_override) {
-	if (template_override->property_id >= tfxTemplateProp_max) {
+	if (template_override->property_id >= tfx__property_descriptor_count) {
 		return;
 	}
-	const tfx_template_property_info_t &info = tfx__template_properties[template_override->property_id];
-	if (descriptor->type > tfxFolder || !(info.target_mask & (1u << descriptor->type))) {
+	const tfx_property_descriptor_t *property_descriptor = &tfx__property_descriptors[template_override->property_id];
+	if (!(property_descriptor->flags & tfxPropertyFlag_template)) {
 		return;
 	}
-	if ((info.target_mask & tfxTemplatePropTarget_path) && descriptor->state_properties.path_attributes == tfxINVALID) {
+	if (descriptor->type > tfxFolder || !(property_descriptor->target_mask & (1u << descriptor->type))) {
 		return;
 	}
-	tfx_library library = descriptor->library;
-	tfx_common_state_properties_t &state_properties = descriptor->state_properties;
-	tfx_shared_properties_t *shared_properties = tfx__get_shared_emitter_properties(descriptor);
-	tfx_particle_emitter_properties_t *emitter_properties = descriptor->type == tfxEmitterType ? tfx__get_particle_emitter_properties(descriptor) : nullptr;
-	tfx_ribbon_emitter_properties_t *ribbon_properties = descriptor->type == tfxRibbonType ? tfx__get_ribbon_emitter_properties(descriptor) : nullptr;
-	tfx_emitter_path_t *path = state_properties.path_attributes != tfxINVALID ? &library->paths[state_properties.path_attributes] : nullptr;
-
-	switch ((tfx_template_property_id)template_override->property_id) {
-	//Effect properties
-	case tfxTemplateProp_sort_passes:
-		descriptor->sort_passes = tfxMin((tfxU32)5, template_override->count);
-		break;
-	case tfxTemplateProp_warmup_time:
-		descriptor->warmup_time = tfxMax(0.f, template_override->amount);
-		break;
-	case tfxTemplateProp_lod_distance_1:
-		descriptor->lod_distances[0] = tfx__Clamp(0.f, tfxLOD_MAX_DISTANCE, template_override->amount);
-		descriptor->lod_distances[1] = tfxMax(descriptor->lod_distances[1], descriptor->lod_distances[0]);
-		descriptor->lod_distances[2] = tfxMax(descriptor->lod_distances[2], descriptor->lod_distances[1]);
-		break;
-	case tfxTemplateProp_lod_distance_2:
-		descriptor->lod_distances[1] = tfx__Clamp(descriptor->lod_distances[0], tfxLOD_MAX_DISTANCE, template_override->amount);
-		descriptor->lod_distances[2] = tfxMax(descriptor->lod_distances[2], descriptor->lod_distances[1]);
-		break;
-	case tfxTemplateProp_lod_distance_3:
-		descriptor->lod_distances[2] = tfx__Clamp(descriptor->lod_distances[1], tfxLOD_MAX_DISTANCE, template_override->amount);
-		break;
-	case tfxTemplateProp_noise_base_offset_range:
-		descriptor->noise_base_offset_range = tfxMax(0.f, template_override->amount);
-		break;
-	case tfxTemplateProp_global_uniform_size:
-		tfx__set_flag_bit(&descriptor->effect_flags, tfxEffectPropertyFlags_global_uniform_size, template_override->enabled);
-		break;
-	case tfxTemplateProp_draw_order_by_age:
-		tfx__set_flag_bit(&descriptor->effect_flags, tfxEffectPropertyFlags_age_order, template_override->enabled);
-		if (template_override->enabled) {
-			descriptor->effect_flags &= ~tfxEffectPropertyFlags_depth_draw_order;
-		}
-		break;
-	case tfxTemplateProp_draw_order_by_depth:
-		tfx__set_flag_bit(&descriptor->effect_flags, tfxEffectPropertyFlags_depth_draw_order, template_override->enabled);
-		if (template_override->enabled) {
-			descriptor->effect_flags &= ~tfxEffectPropertyFlags_age_order;
-		}
-		break;
-	case tfxTemplateProp_guaranteed_draw_order:
-		tfx__set_flag_bit(&descriptor->effect_flags, tfxEffectPropertyFlags_guaranteed_order, template_override->enabled);
-		break;
-	case tfxTemplateProp_user_spawn_locations:
-		if (!template_override->enabled && tfx__has_gpu_child_emitter(descriptor)) {
-			break;
-		}
-		tfx__set_flag_bit(&descriptor->effect_flags, tfxEffectPropertyFlags_user_spawn_locations, template_override->enabled);
-		break;
-	case tfxTemplateProp_lod:
-		tfx__set_flag_bit(&descriptor->effect_flags, tfxEffectPropertyFlags_lod, template_override->enabled);
-		break;
-
-	//Shared across effects, emitters and ribbons
-	case tfxTemplateProp_loop_length:
-		state_properties.loop_length = tfxMax(0.f, template_override->amount);
-		break;
-
-	//Shared emitter and ribbon properties
-	case tfxTemplateProp_delay_spawning:
-		state_properties.delay_spawning = tfxMax(0.f, template_override->amount);
-		break;
-	case tfxTemplateProp_emitter_handle_x:
-		descriptor->emitter_handle.x = template_override->amount;
-		break;
-	case tfxTemplateProp_emitter_handle_y:
-		descriptor->emitter_handle.y = template_override->amount;
-		break;
-	case tfxTemplateProp_emitter_handle_z:
-		descriptor->emitter_handle.z = template_override->amount;
-		break;
-	case tfxTemplateProp_color_interpolation_mode:
-		if (state_properties.graph_list_index != tfxINVALID) {
-			tfx__unshare_template_color_ramp(descriptor);
-			tfx_graph_list_t *graph_list = &library->graphs[state_properties.graph_list_index];
-			graph_list->color_ramps.interpolation_mode = (tfx_color_interpolation_mode)template_override->int_value;
-			tfx__edit_color_ramp_bitmap(library, graph_list);
-			if (descriptor->type == tfxEmitterType) {
-				tfx__update_emitter_gpu_properties(descriptor);
-			}
-		}
-		break;
-	case tfxTemplateProp_random_color:
-		tfx__set_flag_bit(&state_properties.shared_flags, tfxSharedEmitterPropertyFlags_random_color, template_override->enabled);
-		break;
-	case tfxTemplateProp_exclude_from_global_hue:
-		tfx__set_flag_bit(&state_properties.shared_flags, tfxSharedEmitterPropertyFlags_exclude_from_hue_adjustments, template_override->enabled);
-		break;
-	case tfxTemplateProp_relative_position:
-		tfx__set_flag_bit(&state_properties.shared_flags, tfxSharedEmitterPropertyFlags_relative_position, template_override->enabled);
-		break;
-	case tfxTemplateProp_single:
-		tfx__set_flag_bit(&state_properties.shared_flags, tfxSharedEmitterPropertyFlags_single, template_override->enabled);
-		break;
-	case tfxTemplateProp_spawn_on_grid:
-		tfx__set_flag_bit(&state_properties.shared_flags, tfxSharedEmitterPropertyFlags_spawn_on_grid, template_override->enabled);
-		break;
-	case tfxTemplateProp_grid_spawn_clockwise:
-		tfx__set_flag_bit(&state_properties.shared_flags, tfxSharedEmitterPropertyFlags_grid_spawn_clockwise, template_override->enabled);
-		break;
-	case tfxTemplateProp_fill_area:
-		tfx__set_flag_bit(&state_properties.shared_flags, tfxSharedEmitterPropertyFlags_fill_area, template_override->enabled);
-		break;
-	case tfxTemplateProp_grid_spawn_random:
-		tfx__set_flag_bit(&state_properties.shared_flags, tfxSharedEmitterPropertyFlags_grid_spawn_random, template_override->enabled);
-		break;
-	case tfxTemplateProp_uniform_distribution:
-		tfx__set_flag_bit(&state_properties.shared_flags, tfxSharedEmitterPropertyFlags_uniform_distribution, template_override->enabled);
-		break;
-	case tfxTemplateProp_emitter_handle_auto_center:
-		tfx__set_flag_bit(&state_properties.shared_flags, tfxSharedEmitterPropertyFlags_emitter_handle_auto_center, template_override->enabled);
-		break;
-	case tfxTemplateProp_image_reverse_animation:
-		tfx__set_flag_bit(&state_properties.shared_flags, tfxSharedEmitterPropertyFlags_reverse_animation, template_override->enabled);
-		break;
-	case tfxTemplateProp_image_play_once:
-		tfx__set_flag_bit(&state_properties.shared_flags, tfxSharedEmitterPropertyFlags_play_once, template_override->enabled);
-		break;
-	case tfxTemplateProp_image_animate:
-		tfx__set_flag_bit(&state_properties.shared_flags, tfxSharedEmitterPropertyFlags_animate, template_override->enabled);
-		break;
-	case tfxTemplateProp_image_random_start_frame:
-		tfx__set_flag_bit(&state_properties.shared_flags, tfxSharedEmitterPropertyFlags_random_start_frame, template_override->enabled);
-		break;
-	case tfxTemplateProp_spawn_location_source:
-		tfx__set_flag_bit(&state_properties.shared_flags, tfxSharedEmitterPropertyFlags_spawn_location_source, template_override->enabled);
-		break;
-	case tfxTemplateProp_use_color_hint:
-		tfx__set_flag_bit(&state_properties.shared_flags, tfxSharedEmitterPropertyFlags_use_color_hint, template_override->enabled);
-		break;
-	case tfxTemplateProp_spawn_amount:
-		if (shared_properties) shared_properties->spawn_amount = template_override->count;
-		break;
-	case tfxTemplateProp_spawn_amount_variation:
-		if (shared_properties) shared_properties->spawn_amount_variation = template_override->count;
-		break;
-	case tfxTemplateProp_layer:
-		if (shared_properties) shared_properties->layer = template_override->count >= tfxLAYERS ? tfxLAYERS - 1 : template_override->count;
-		break;
-	case tfxTemplateProp_single_shot_limit:
-		if (shared_properties) shared_properties->single_shot_limit = template_override->count;
-		break;
-	case tfxTemplateProp_single_decay_amount:
-		if (shared_properties) shared_properties->single_decay_amount = template_override->count;
-		break;
-	case tfxTemplateProp_single_decay_time:
-		if (shared_properties) shared_properties->single_decay_time = tfxMax(0.f, template_override->amount);
-		break;
-	case tfxTemplateProp_single_decay_shape:
-		if (shared_properties) shared_properties->single_decay_shape = tfxMax(0.f, template_override->amount);
-		break;
-	case tfxTemplateProp_grid_rows:
-		if (shared_properties) {
-			shared_properties->grid_points.x = shared_properties->emission_type == tfxIcosphere ? tfx__Clamp(0.f, 5.f, template_override->amount) : tfxMax(1.f, template_override->amount);
-		}
-		break;
-	case tfxTemplateProp_grid_columns:
-		if (shared_properties) shared_properties->grid_points.y = tfxMax(1.f, template_override->amount);
-		break;
-	case tfxTemplateProp_grid_depth:
-		if (shared_properties) shared_properties->grid_points.z = tfxMax(1.f, template_override->amount);
-		break;
-	case tfxTemplateProp_base_noise_step_x:
-		if (shared_properties) shared_properties->base_noise_step.x = template_override->amount;
-		break;
-	case tfxTemplateProp_base_noise_step_y:
-		if (shared_properties) shared_properties->base_noise_step.y = template_override->amount;
-		break;
-	case tfxTemplateProp_base_noise_step_z:
-		if (shared_properties) shared_properties->base_noise_step.z = template_override->amount;
-		break;
-	case tfxTemplateProp_noise_offset_variation:
-		if (shared_properties) shared_properties->noise_offset_variation = tfxMax(0.f, template_override->amount);
-		break;
-	case tfxTemplateProp_image_start_frame:
-		if (shared_properties) {
-			float max_frame = state_properties.end_frame;
-			//During tfx_RefreshLibrary replay, shape references haven't updated state_properties.end_frame yet
-			if (library->particle_shapes.ValidKey(shared_properties->image_hash)) {
-				float frames = library->particle_shapes.At(shared_properties->image_hash).animation_frames;
-				max_frame = frames > 0.f ? frames - 1.f : 0.f;
-			} else if (library->particle_shapes.Size() > 0) {
-				float frames = library->particle_shapes.data[0].animation_frames;
-				max_frame = frames > 0.f ? frames - 1.f : 0.f;
-			}
-			shared_properties->start_frame = tfx__Clamp(0.f, max_frame, template_override->amount);
-		}
-		break;
-	case tfxTemplateProp_image_frame_rate:
-		if (shared_properties) shared_properties->frame_rate = template_override->amount;
-		break;
-
-	//Particle emitter properties
-	case tfxTemplateProp_relative_angle:
-		tfx__set_flag_bit(&state_properties.property_flags, tfxEmitterPropertyFlags_relative_angle, template_override->enabled);
-		break;
-	case tfxTemplateProp_match_amount_to_grid_points:
-		tfx__set_flag_bit(&state_properties.property_flags, tfxEmitterPropertyFlags_match_amount_to_grid_points, template_override->enabled);
-		break;
-	case tfxTemplateProp_wrap_single_sprite:
-		tfx__set_flag_bit(&state_properties.property_flags, tfxEmitterPropertyFlags_wrap_single_sprite, template_override->enabled);
-		break;
-	case tfxTemplateProp_area_open_ends:
-		tfx__set_flag_bit(&state_properties.property_flags, tfxEmitterPropertyFlags_area_open_ends, template_override->enabled);
-		break;
-	case tfxTemplateProp_edge_traversal:
-		tfx__set_flag_bit(&state_properties.property_flags, tfxEmitterPropertyFlags_edge_traversal, template_override->enabled);
-		break;
-	case tfxTemplateProp_base_uniform_size:
-		tfx__set_flag_bit(&state_properties.property_flags, tfxEmitterPropertyFlags_base_uniform_size, template_override->enabled);
-		break;
-	case tfxTemplateProp_lifetime_uniform_size:
-		tfx__set_flag_bit(&state_properties.property_flags, tfxEmitterPropertyFlags_lifetime_uniform_size, template_override->enabled);
-		break;
-	case tfxTemplateProp_use_spawn_ratio:
-		tfx__set_flag_bit(&state_properties.property_flags, tfxEmitterPropertyFlags_use_spawn_ratio, template_override->enabled);
-		break;
-	case tfxTemplateProp_alt_velocity_lifetime_sampling:
-		tfx__set_flag_bit(&state_properties.property_flags, tfxEmitterPropertyFlags_alt_velocity_lifetime_sampling, template_override->enabled);
-		break;
-	case tfxTemplateProp_alt_color_lifetime_sampling:
-		tfx__set_flag_bit(&state_properties.property_flags, tfxEmitterPropertyFlags_alt_color_lifetime_sampling, template_override->enabled);
-		break;
-	case tfxTemplateProp_alt_size_lifetime_sampling:
-		tfx__set_flag_bit(&state_properties.property_flags, tfxEmitterPropertyFlags_alt_size_lifetime_sampling, template_override->enabled);
-		break;
-	case tfxTemplateProp_use_path_as_trajectory:
-		tfx__set_flag_bit(&state_properties.property_flags, tfxEmitterPropertyFlags_use_path_as_trajectory, template_override->enabled);
-		break;
-	case tfxTemplateProp_orient_to_camera:
-		tfx__set_flag_bit(&state_properties.property_flags, tfxEmitterPropertyFlags_orient_to_camera, template_override->enabled);
-		break;
-	case tfxTemplateProp_enable_global_forces:
-		tfx__set_flag_bit(&state_properties.property_flags, tfxEmitterPropertyFlags_enable_global_forces, template_override->enabled);
-		break;
-	case tfxTemplateProp_emission_divisions:
-		if (emitter_properties) emitter_properties->emission_steps.divisions = tfx__Max(template_override->count, (tfxU32)1);
-		break;
-	case tfxTemplateProp_roll_divisions:
-		if (emitter_properties) emitter_properties->roll_steps.divisions = tfx__Max(template_override->count, (tfxU32)1);
-		break;
-	case tfxTemplateProp_vector_align_type:
-		if (emitter_properties && template_override->count < tfxVectorAlignType_max) {
-			emitter_properties->vector_align_type = (tfx_vector_align_type)template_override->count;
-		}
-		break;
-	case tfxTemplateProp_angle_setting:
-		if (emitter_properties) emitter_properties->angle_settings = (tfxAngleSettingFlags)(template_override->count & 0xFFu);
-		break;
-	case tfxTemplateProp_emission_direction:
-		if (emitter_properties && template_override->int_value >= 0 && template_override->int_value < tfxMaxEmissionDirection) {
-			emitter_properties->emission_direction = (tfx_emission_direction)template_override->int_value;
-		}
-		break;
-	case tfxTemplateProp_noise_algorithm:
-		if (emitter_properties && template_override->int_value >= 0 && template_override->int_value <= tfxValueNoise) {
-			emitter_properties->noise_algorithm = (tfx_noise_type)template_override->int_value;
-		}
-		break;
-	case tfxTemplateProp_end_behaviour:
-		if (emitter_properties && template_override->int_value >= 0 && template_override->int_value <= tfxLetFree) {
-			emitter_properties->end_behaviour = (tfx_line_traversal_end_behaviour)template_override->int_value;
-		}
-		break;
-	case tfxTemplateProp_emission_distribution:
-		if (emitter_properties && template_override->int_value >= 0 && template_override->int_value < tfxAngleStepDistribution_max) {
-			emitter_properties->emission_steps.distribution = (tfx_angle_step_distribution)template_override->int_value;
-		}
-		break;
-	case tfxTemplateProp_emission_layout:
-		if (emitter_properties && template_override->int_value >= 0 && template_override->int_value < tfxEmissionStepLayout_max) {
-			tfx__set_emission_step_layout(&emitter_properties->emission_steps, (tfx_emission_step_layout)template_override->int_value);
-		}
-		break;
-	case tfxTemplateProp_roll_distribution:
-		if (emitter_properties && template_override->int_value >= 0 && template_override->int_value < tfxAngleStepDistribution_max) {
-			emitter_properties->roll_steps.distribution = (tfx_angle_step_distribution)template_override->int_value;
-		}
-		break;
-	case tfxTemplateProp_drag_half_life:
-		if (emitter_properties) emitter_properties->drag_half_life = tfxMax(0.f, template_override->amount);
-		break;
-	case tfxTemplateProp_noise_speed_bias:
-		if (emitter_properties) emitter_properties->noise_speed_bias = tfx__Clamp(-1.f, 1.f, template_override->amount);
-		break;
-	case tfxTemplateProp_spawn_impulse:
-		if (emitter_properties) emitter_properties->spawn_impulse = template_override->amount;
-		break;
-	case tfxTemplateProp_spawn_impulse_variation:
-		if (emitter_properties) emitter_properties->spawn_impulse_variation = template_override->amount;
-		break;
-	case tfxTemplateProp_spawn_distance_spacing:
-		if (emitter_properties) emitter_properties->spawn_distance_spacing = tfxMax(0.f, template_override->amount);
-		break;
-	case tfxTemplateProp_spawn_distance_max_rate:
-		if (emitter_properties) emitter_properties->spawn_distance_max_rate = tfxMax(0.f, template_override->amount);
-		break;
-	case tfxTemplateProp_drag_variation:
-		if (emitter_properties) emitter_properties->drag_variation = tfxMax(0.f, template_override->amount);
-		break;
-	case tfxTemplateProp_emission_jitter:
-		if (emitter_properties) emitter_properties->emission_steps.jitter = tfx__Clamp(0.f, 1.f, template_override->amount);
-		break;
-	case tfxTemplateProp_roll_jitter:
-		if (emitter_properties) emitter_properties->roll_steps.jitter = tfx__Clamp(0.f, 1.f, template_override->amount);
-		break;
-	case tfxTemplateProp_emission_steps_restart:
-		if (emitter_properties) tfx__set_flag_bit(&emitter_properties->emission_steps.flags, tfxAngleStepFlags_restart_each_spawn, template_override->enabled);
-		break;
-	case tfxTemplateProp_emission_ring:
-		if (emitter_properties) {
-			tfx__set_flag_bit(&emitter_properties->emission_steps.flags, tfxAngleStepFlags_ring, template_override->enabled);
-			if (template_override->enabled) {
-				emitter_properties->emission_steps.flags &= ~tfxAngleStepFlags_cap;
-			}
-		}
-		break;
-	case tfxTemplateProp_roll_steps_restart:
-		if (emitter_properties) tfx__set_flag_bit(&emitter_properties->roll_steps.flags, tfxAngleStepFlags_restart_each_spawn, template_override->enabled);
-		break;
-	case tfxTemplateProp_angle_offset:
-		state_properties.angle_offsets.roll = template_override->amount;
-		break;
-	case tfxTemplateProp_angle_offset_pitch:
-		state_properties.angle_offsets.pitch = template_override->amount;
-		break;
-	case tfxTemplateProp_angle_offset_yaw:
-		state_properties.angle_offsets.yaw = template_override->amount;
-		break;
-
-	//GPU particle properties: unshare before writing so the library original and sibling templates stay intact
-	case tfxTemplateProp_billboard_option:
-	case tfxTemplateProp_alpha_threshold:
-	case tfxTemplateProp_lighting_roundness:
-	case tfxTemplateProp_lighting_wrap:
-	case tfxTemplateProp_image_handle_x:
-	case tfxTemplateProp_image_handle_y: {
-		tfx__unshare_template_color_ramp(descriptor);
-		tfx_gpu_particle_properties_t *gpu_properties = tfx__get_gpu_particle_properties(descriptor);
-		if (template_override->property_id == tfxTemplateProp_billboard_option) {
-			gpu_properties->flags = (gpu_properties->flags & ~0x3u) | (template_override->count & 0x3u);
-		} else if (template_override->property_id == tfxTemplateProp_alpha_threshold) {
-			gpu_properties->alpha_threshold = tfx__Clamp(0.f, 1.f, template_override->amount);
-		} else if (template_override->property_id == tfxTemplateProp_lighting_roundness) {
-			gpu_properties->lighting = tfx__set_lighting_unorm8(gpu_properties->lighting, tfxLIGHTING_ROUNDNESS_SHIFT, template_override->amount);
-		} else if (template_override->property_id == tfxTemplateProp_lighting_wrap) {
-			gpu_properties->lighting = tfx__set_lighting_unorm8(gpu_properties->lighting, tfxLIGHTING_WRAP_SHIFT, template_override->amount);
-		} else if (template_override->property_id == tfxTemplateProp_image_handle_x) {
-			gpu_properties->image_handle.x = template_override->amount;
-		} else if (template_override->property_id == tfxTemplateProp_image_handle_y) {
-			gpu_properties->image_handle.y = template_override->amount;
-		}
-		library->particle_properties_version++;
-		break;
+	if ((property_descriptor->target_mask & tfxTemplatePropertyTarget_path) && descriptor->state_properties.path_attributes == tfxINVALID) {
+		return;
 	}
 
-	//Ribbon properties
-	case tfxTemplateProp_ribbon_path_morph:
-		if (template_override->enabled && state_properties.morph_path_attributes == tfxINVALID) {
-			break;
-		}
-		tfx__set_flag_bit(&descriptor->ribbon_flags, tfxRibbonPropertyFlags_enable_morph, template_override->enabled);
-		break;
-	case tfxTemplateProp_ribbon_noise:
-		tfx__set_flag_bit(&descriptor->ribbon_flags, tfxRibbonPropertyFlags_enable_noise, template_override->enabled);
-		break;
-	case tfxTemplateProp_ribbon_lag:
-		tfx__set_flag_bit(&descriptor->ribbon_flags, tfxRibbonPropertyFlags_enable_lag, template_override->enabled);
-		break;
-	case tfxTemplateProp_ribbon_orient_to_surface_normal:
-		tfx__set_flag_bit(&descriptor->ribbon_flags, tfxRibbonPropertyFlags_orient_to_surface_normal, template_override->enabled);
-		break;
-	case tfxTemplateProp_ribbon_segment_count:
-		if (ribbon_properties) ribbon_properties->bucket_info.segment_count = tfx__Clamp((tfxU32)tfxMIN_SEGMENT_COUNT, (tfxU32)tfxMAX_SEGMENT_COUNT, template_override->count);
-		break;
-	case tfxTemplateProp_ribbon_tessellation:
-		if (ribbon_properties) ribbon_properties->bucket_info.tessellation = tfx__Clamp((tfxU32)1, (tfxU32)tfxRIBBON_MAX_TESSELLATION, template_override->count);
-		break;
-	case tfxTemplateProp_ribbon_shader_type:
-		if (ribbon_properties && template_override->count <= tfxRibbonShader_half_pipe) {
-			ribbon_properties->angle_type = (tfxRibbonBucketComputeShaderType)template_override->count;
-		}
-		break;
-	case tfxTemplateProp_ribbon_noise_algorithm:
-		if (ribbon_properties && template_override->count <= tfxValueNoise) {
-			ribbon_properties->noise_algorithm = (tfx_noise_type)template_override->count;
-		}
-		break;
-	case tfxTemplateProp_ribbon_noise_octaves:
-		if (ribbon_properties) ribbon_properties->noise_octaves = tfx__Clamp((tfxU32)1, (tfxU32)15, template_override->count);
-		break;
-	case tfxTemplateProp_ribbon_noise_frequency:
-		if (ribbon_properties) ribbon_properties->noise_frequency = template_override->amount;
-		break;
-	case tfxTemplateProp_ribbon_noise_speed:
-		if (ribbon_properties) ribbon_properties->noise_speed = template_override->amount;
-		break;
-	case tfxTemplateProp_ribbon_noise_phase_range:
-		if (ribbon_properties) ribbon_properties->noise_phase_range = template_override->amount;
-		break;
-	case tfxTemplateProp_ribbon_noise_lock_rate:
-		if (ribbon_properties) ribbon_properties->noise_lock_rate = template_override->amount;
-		break;
-	case tfxTemplateProp_ribbon_lag_time:
-		if (ribbon_properties) ribbon_properties->lag_time = tfxMax(0.f, template_override->amount);
-		break;
-	case tfxTemplateProp_ribbon_alpha_threshold:
-		if (ribbon_properties) ribbon_properties->alpha_threshold = tfx__Clamp(0.f, 1.f, template_override->amount);
-		break;
-	case tfxTemplateProp_ribbon_lighting_roundness:
-		if (ribbon_properties) ribbon_properties->lighting = tfx__set_lighting_unorm8(ribbon_properties->lighting, tfxLIGHTING_ROUNDNESS_SHIFT, template_override->amount);
-		break;
-	case tfxTemplateProp_ribbon_lighting_wrap:
-		if (ribbon_properties) ribbon_properties->lighting = tfx__set_lighting_unorm8(ribbon_properties->lighting, tfxLIGHTING_WRAP_SHIFT, template_override->amount);
-		break;
-	case tfxTemplateProp_ribbon_normal:
-		if (ribbon_properties && template_override->count < tfxRibbonNormal_max) {
-			ribbon_properties->lighting = (ribbon_properties->lighting & ~0xFFu) | template_override->count;
-		}
-		break;
-	case tfxTemplateProp_ribbon_fixed_angle_normal_x:
-		if (ribbon_properties) ribbon_properties->fixed_angle_normal.x = template_override->amount;
-		break;
-	case tfxTemplateProp_ribbon_fixed_angle_normal_y:
-		if (ribbon_properties) ribbon_properties->fixed_angle_normal.y = template_override->amount;
-		break;
-	case tfxTemplateProp_ribbon_fixed_angle_normal_z:
-		if (ribbon_properties) ribbon_properties->fixed_angle_normal.z = template_override->amount;
-		break;
+	bool skip_write = false;
+	if (strcmp(property_descriptor->name, "user_spawn_locations") == 0 && !template_override->enabled && tfx__has_gpu_child_emitter(descriptor)) {
+		skip_write = true;
+	} else if (strcmp(property_descriptor->name, "ribbon_path_morph") == 0 && template_override->enabled && descriptor->state_properties.morph_path_attributes == tfxINVALID) {
+		skip_write = true;
+	}
 
-	//Path settings
-	case tfxTemplateProp_maximum_active_paths:
-		if (path) path->settings.maximum_active_paths = template_override->count;
-		break;
-	case tfxTemplateProp_maximum_path_cycles:
-		if (path) path->settings.maximum_paths = template_override->count;
-		break;
-	case tfxTemplateProp_path_rotation_divisions:
-		if (path) path->settings.rotation_steps.divisions = tfx__Max(template_override->count, (tfxU32)1);
-		break;
-	case tfxTemplateProp_path_extrusion_type:
-		if (path && template_override->int_value >= 0 && template_override->int_value <= tfxExtrusionLinear) {
-			path->settings.extrusion_type = (tfx_path_extrusion_type)template_override->int_value;
+	if (!skip_write) {
+		tfx_property_value_t value = {};
+		value.type = property_descriptor->type;
+		switch (property_descriptor->type) {
+			case tfxBool:  value.bool_value = template_override->enabled; break;
+			case tfxFloat: value.float_value = template_override->amount; break;
+			case tfxUInt:  value.uint_value = template_override->count; break;
+			case tfxSInt:  value.int_value = template_override->int_value; break;
+			default:       return;
 		}
-		break;
-	case tfxTemplateProp_path_rotation_distribution:
-		if (path && template_override->int_value >= 0 && template_override->int_value < tfxAngleStepDistribution_max) {
-			path->settings.rotation_steps.distribution = (tfx_angle_step_distribution)template_override->int_value;
-		}
-		break;
-	case tfxTemplateProp_path_rotation_range:
-		if (path) path->settings.rotation_range = template_override->amount;
-		break;
-	case tfxTemplateProp_path_rotation_pitch:
-		if (path) path->settings.rotation_pitch = template_override->amount;
-		break;
-	case tfxTemplateProp_path_rotation_yaw:
-		if (path) path->settings.rotation_yaw = template_override->amount;
-		break;
-	case tfxTemplateProp_path_rotation_lifetime:
-		if (path) path->settings.rotation_cycle_length = template_override->amount;
-		break;
-	case tfxTemplateProp_path_rotation_stagger:
-		if (path) path->settings.rotation_stagger = template_override->amount;
-		break;
-	case tfxTemplateProp_path_rotation_jitter:
-		if (path) path->settings.rotation_steps.jitter = tfx__Clamp(0.f, 1.f, template_override->amount);
-		break;
-	case tfxTemplateProp_path_handle_x:
-	case tfxTemplateProp_path_handle_y:
-	case tfxTemplateProp_path_handle_z:
-		if (path) {
-			if (template_override->property_id == tfxTemplateProp_path_handle_x) path->settings.offset.x = template_override->amount;
-			else if (template_override->property_id == tfxTemplateProp_path_handle_y) path->settings.offset.y = template_override->amount;
-			else path->settings.offset.z = template_override->amount;
-			tfx__build_path_nodes(path);
-			//Bumped so ribbon buckets don't reuse cached static path segments sampled with the old offset
-			path->generation++;
-		}
-		break;
-	case tfxTemplateProp_path_mode_origin:
-		if (path) {
-			tfx__set_flag_bit(&path->settings.flags, tfxPathFlags_mode_origin, template_override->enabled);
-			if (template_override->enabled) path->settings.flags &= ~tfxPathFlags_mode_node;
-		}
-		break;
-	case tfxTemplateProp_path_mode_node:
-		if (path) {
-			tfx__set_flag_bit(&path->settings.flags, tfxPathFlags_mode_node, template_override->enabled);
-			if (template_override->enabled) path->settings.flags &= ~tfxPathFlags_mode_origin;
-		}
-		break;
-	case tfxTemplateProp_path_rotation_range_yaw_only:
-		if (path) tfx__set_flag_bit(&path->settings.flags, tfxPathFlags_rotation_range_yaw_only, template_override->enabled);
-		break;
-	case tfxTemplateProp_path_rotation_steps_restart:
-		if (path) tfx__set_flag_bit(&path->settings.rotation_steps.flags, tfxAngleStepFlags_restart_each_spawn, template_override->enabled);
-		break;
-	case tfxTemplateProp_path_reverse_direction:
-		if (path) {
-			tfx__set_flag_bit(&path->settings.flags, tfxPathFlags_reverse_direction, template_override->enabled);
-			tfx__build_path_nodes(path);
-			path->generation++;
-		}
-		break;
-	case tfxTemplateProp_max:
-		break;
+		tfx__write_property_field(descriptor, property_descriptor, &value, true, 0);
 	}
 
 	if (descriptor->type == tfxEmitterType) {
@@ -11686,30 +10268,20 @@ void tfx__set_template_override(tfx_effect_template effect_template, tfx_templat
 			effect_template->overrides.Remove(key);
 		}
 		user_data_keys.free();
-	} else if (template_override->type == tfx_template_override_property) {
+	} else if (template_override->type == tfx_template_override_property && template_override->property_id < tfx__property_descriptor_count) {
 		//Mutually exclusive or overlapping property pairs: clear the sibling's stored override so refresh replay stays order-independent
-		tfxU32 sibling_id = tfxTemplateProp_max;
-		if (template_override->property_id == tfxTemplateProp_draw_order_by_age && template_override->enabled) {
-			sibling_id = tfxTemplateProp_draw_order_by_depth;
-		} else if (template_override->property_id == tfxTemplateProp_draw_order_by_depth && template_override->enabled) {
-			sibling_id = tfxTemplateProp_draw_order_by_age;
-		} else if (template_override->property_id == tfxTemplateProp_path_mode_origin && template_override->enabled) {
-			sibling_id = tfxTemplateProp_path_mode_node;
-		} else if (template_override->property_id == tfxTemplateProp_path_mode_node && template_override->enabled) {
-			sibling_id = tfxTemplateProp_path_mode_origin;
-		} else if (template_override->property_id == tfxTemplateProp_emission_layout) {
-			sibling_id = tfxTemplateProp_emission_ring;
-		} else if (template_override->property_id == tfxTemplateProp_emission_ring) {
-			sibling_id = tfxTemplateProp_emission_layout;
-		}
-		if (sibling_id != tfxTemplateProp_max) {
-			tfx_template_override_t sibling = {};
-			sibling.type = tfx_template_override_property;
-			sibling.property_id = sibling_id;
-			sibling.path_hash = template_override->path_hash;
-			tfxKey sibling_key = tfx__template_override_key(effect_template, &sibling);
-			if (effect_template->overrides.ValidKey(sibling_key)) {
-				effect_template->overrides.Remove(sibling_key);
+		const tfx_property_descriptor_t *property_descriptor = &tfx__property_descriptors[template_override->property_id];
+		if (property_descriptor->exclusive_sibling && (property_descriptor->kind == tfxPropertyType_custom || template_override->enabled)) {
+			tfxU32 *sibling_index = tfxStore->property_lookup.AtPtr(property_descriptor->exclusive_sibling);
+			if (sibling_index) {
+				tfx_template_override_t sibling = {};
+				sibling.type = tfx_template_override_property;
+				sibling.property_id = *sibling_index;
+				sibling.path_hash = template_override->path_hash;
+				tfxKey sibling_key = tfx__template_override_key(effect_template, &sibling);
+				if (effect_template->overrides.ValidKey(sibling_key)) {
+					effect_template->overrides.Remove(sibling_key);
+				}
 			}
 		}
 	}
@@ -11808,7 +10380,7 @@ void tfx_SetTemplateSingleSpawnAmount(tfx_effect_template t, const char *emitter
 	}
 	tfx_template_override_t template_override = {};
 	template_override.type = tfx_template_override_property;
-	template_override.property_id = tfxTemplateProp_spawn_amount;
+	template_override.property_id = tfxStore->property_lookup.At("spawn_amount");
 	template_override.path_hash = path_key;
 	template_override.count = amount;
 	tfx__set_template_override(t, &template_override);
@@ -11898,14 +10470,6 @@ void tfx_ScaleTemplateEmitterGraph(tfx_effect_template t, const char *emitter_pa
 	tfx__set_template_override(t, &template_override);
 }
 
-tfxINTERNAL bool tfx__is_gpu_unsupported_flag(tfx_template_property_id id) {
-	return id == tfxTemplateProp_edge_traversal ||
-		id == tfxTemplateProp_use_path_as_trajectory ||
-		id == tfxTemplateProp_alt_velocity_lifetime_sampling ||
-		id == tfxTemplateProp_alt_color_lifetime_sampling ||
-		id == tfxTemplateProp_alt_size_lifetime_sampling;
-}
-
 bool tfx_SetTemplateProperty(tfx_effect_template t, const char *path, const char *property, tfx_property_value_t value) {
 	TFX_ASSERT_HANDLE(t);	//Not a valid effect template handle
 	TFX_ASSERT(property);	//Property name must not be null
@@ -11926,8 +10490,9 @@ bool tfx_SetTemplateProperty(tfx_effect_template t, const char *path, const char
 		return false;
 	}
 	tfx_effect_descriptor descriptor = t->paths.At(path_key);
-	const tfx_template_property_info_t *info = tfx__find_template_property(property);
-	if (!info) {
+	tfxU32 property_index = tfxINVALID;
+	const tfx_property_descriptor_t *property_descriptor = tfx__find_template_property(property, &property_index);
+	if (!property_descriptor) {
 #ifndef TFX_DISABLE_TIPS
 		if (tfxStore && tfxStore->data_types.names_and_types.ValidName(property)) {
 			tfx_data_type known_type = tfxStore->data_types.names_and_types.At(property);
@@ -11944,21 +10509,21 @@ bool tfx_SetTemplateProperty(tfx_effect_template t, const char *path, const char
 #endif
 		return false;
 	}
-	if (descriptor->type > tfxFolder || !(info->target_mask & (1u << descriptor->type))) {
+	if (descriptor->type > tfxFolder || !(property_descriptor->target_mask & (1u << descriptor->type))) {
 		tfxTIP("Property \"%s\" doesn't apply to \"%s\".", property, descriptor->name.c_str());
 		return false;
 	}
-	if ((info->target_mask & tfxTemplatePropTarget_path) && descriptor->state_properties.path_attributes == tfxINVALID) {
+	if ((property_descriptor->target_mask & tfxTemplatePropertyTarget_path) && descriptor->state_properties.path_attributes == tfxINVALID) {
 		tfxTIP("Property \"%s\" requires a path on \"%s\".", property, descriptor->name.c_str());
 		return false;
 	}
 
 	tfx_template_override_t template_override = {};
 	template_override.type = tfx_template_override_property;
-	template_override.property_id = (tfxU32)info->id;
+	template_override.property_id = property_index;
 	template_override.path_hash = path_key;
 
-	switch (info->type) {
+	switch (property_descriptor->type) {
 	case tfxBool:
 		if (value.type != tfxBool) {
 			tfxTIP("Property \"%s\" expects bool, not %s.", property, tfx__data_type_name(value.type));
@@ -12010,129 +10575,47 @@ bool tfx_SetTemplateProperty(tfx_effect_template t, const char *path, const char
 	}
 
 	//Validate discrete ranges and template invariants before recording the override
-	switch (info->id) {
-	case tfxTemplateProp_layer:
-		if (template_override.count >= tfxLAYERS) {
-			tfxTIP("Property \"layer\" must be less than %u (got %u).", (tfxU32)tfxLAYERS, template_override.count);
+	if (property_descriptor->bit_or_max && property_descriptor->kind != tfxPropertyType_flag_bit && property_descriptor->kind != tfxPropertyType_lighting_unorm8) {
+		if (property_descriptor->type == tfxUInt && template_override.count >= property_descriptor->bit_or_max) {
+			if (property_descriptor->flags & tfxPropertyFlag_inclusive_tip) {
+				tfxTIP("Property \"%s\" must be 0..%u (got %u).", property, property_descriptor->bit_or_max - 1, template_override.count);
+			} else {
+				tfxTIP("Property \"%s\" must be less than %u (got %u).", property, property_descriptor->bit_or_max, template_override.count);
+			}
 			return false;
 		}
-		break;
-	case tfxTemplateProp_billboard_option:
-		if (template_override.count >= tfxBillboarding_max) {
-			tfxTIP("Property \"billboard_option\" must be less than %u (got %u).", (tfxU32)tfxBillboarding_max, template_override.count);
+		if (property_descriptor->type == tfxSInt && (template_override.int_value < 0 || (tfxU32)template_override.int_value >= property_descriptor->bit_or_max)) {
+			tfxTIP("Property \"%s\" must be 0..%i (got %i).", property, (int)property_descriptor->bit_or_max - 1, template_override.int_value);
 			return false;
 		}
-		break;
-	case tfxTemplateProp_vector_align_type:
-		if (template_override.count >= tfxVectorAlignType_max) {
-			tfxTIP("Property \"vector_align_type\" must be less than %u (got %u).", (tfxU32)tfxVectorAlignType_max, template_override.count);
-			return false;
-		}
-		break;
-	case tfxTemplateProp_angle_setting:
-		if (template_override.count & ~0xFFu) {
-			tfxTIP("Property \"angle_setting\" contains unknown flag bits (0x%x).", template_override.count);
-			return false;
-		}
-		break;
-	case tfxTemplateProp_emission_direction:
-		if (template_override.int_value < 0 || template_override.int_value >= tfxMaxEmissionDirection) {
-			tfxTIP("Property \"emission_direction\" must be 0..%i (got %i).", (int)tfxMaxEmissionDirection - 1, template_override.int_value);
-			return false;
-		}
-		break;
-	case tfxTemplateProp_noise_algorithm:
-		if (template_override.int_value < 0 || template_override.int_value > tfxValueNoise) {
-			tfxTIP("Property \"noise_algorithm\" must be 0..%i (got %i).", (int)tfxValueNoise, template_override.int_value);
-			return false;
-		}
-		break;
-	case tfxTemplateProp_end_behaviour:
-		if (template_override.int_value < 0 || template_override.int_value > tfxLetFree) {
-			tfxTIP("Property \"end_behaviour\" must be 0..%i (got %i).", (int)tfxLetFree, template_override.int_value);
-			return false;
-		}
-		break;
-	case tfxTemplateProp_emission_distribution:
-	case tfxTemplateProp_roll_distribution:
-	case tfxTemplateProp_path_rotation_distribution:
-		if (template_override.int_value < 0 || template_override.int_value >= tfxAngleStepDistribution_max) {
-			tfxTIP("Property \"%s\" must be 0..%i (got %i).", property, (int)tfxAngleStepDistribution_max - 1, template_override.int_value);
-			return false;
-		}
-		break;
-	case tfxTemplateProp_emission_layout:
-		if (template_override.int_value < 0 || template_override.int_value >= tfxEmissionStepLayout_max) {
-			tfxTIP("Property \"emission_layout\" must be 0..%i (got %i).", (int)tfxEmissionStepLayout_max - 1, template_override.int_value);
-			return false;
-		}
-		break;
-	case tfxTemplateProp_color_interpolation_mode:
-		if (template_override.int_value < 0 || template_override.int_value >= tfxColorInterpolation_max) {
-			tfxTIP("Property \"color_interpolation_mode\" must be 0..%i (got %i).", (int)tfxColorInterpolation_max - 1, template_override.int_value);
-			return false;
-		}
-		break;
-	case tfxTemplateProp_ribbon_shader_type:
-		if (template_override.count > tfxRibbonShader_half_pipe) {
-			tfxTIP("Property \"ribbon_shader_type\" must be 0..%u (got %u).", (tfxU32)tfxRibbonShader_half_pipe, template_override.count);
-			return false;
-		}
-		break;
-	case tfxTemplateProp_ribbon_noise_algorithm:
-		if (template_override.count > tfxValueNoise) {
-			tfxTIP("Property \"ribbon_noise_algorithm\" must be 0..%u (got %u).", (tfxU32)tfxValueNoise, template_override.count);
-			return false;
-		}
-		break;
-	case tfxTemplateProp_ribbon_normal:
-		if (template_override.count >= tfxRibbonNormal_max) {
-			tfxTIP("Property \"ribbon_normal\" must be 0..%u (got %u).", (tfxU32)tfxRibbonNormal_max - 1, template_override.count);
-			return false;
-		}
-		break;
-	case tfxTemplateProp_path_extrusion_type:
-		if (template_override.int_value < 0 || template_override.int_value > tfxExtrusionLinear) {
-			tfxTIP("Property \"path_extrusion_type\" must be 0..%i (got %i).", (int)tfxExtrusionLinear, template_override.int_value);
-			return false;
-		}
-		break;
-	case tfxTemplateProp_user_spawn_locations:
-		if (!template_override.enabled && tfx__has_gpu_child_emitter(descriptor)) {
-			tfxTIP("Property \"user_spawn_locations\" cannot be disabled on \"%s\" while it has a Run on GPU emitter.", descriptor->name.c_str());
-			return false;
-		}
-		break;
-	case tfxTemplateProp_ribbon_path_morph:
-		if (template_override.enabled && descriptor->state_properties.morph_path_attributes == tfxINVALID) {
-			tfxTIP("Property \"ribbon_path_morph\" requires a morph path on \"%s\".", descriptor->name.c_str());
-			return false;
-		}
-		break;
-	case tfxTemplateProp_relative_position:
-		if (template_override.enabled && tfx__get_shared_emitter_properties(descriptor)->emission_type == tfxOtherEmitter) {
-			tfxTIP("Property \"relative_position\" cannot be enabled on Other Emitter \"%s\".", descriptor->name.c_str());
-			return false;
-		}
-		break;
-	case tfxTemplateProp_single_shot_limit:
-		if (descriptor->type == tfxEmitterType && (descriptor->state_properties.property_flags & tfxEmitterPropertyFlags_run_on_gpu) && (descriptor->state_properties.shared_flags & tfxSharedEmitterPropertyFlags_single) && template_override.count != 1) {
-			tfxTIP("Property \"single_shot_limit\" is fixed to 1 on Run on GPU single emitter \"%s\".", descriptor->name.c_str());
-			return false;
-		}
-		break;
-	case tfxTemplateProp_spawn_distance_max_rate:
-		if ((descriptor->state_properties.property_flags & tfxEmitterPropertyFlags_run_on_gpu) && template_override.amount <= 0.f) {
-			tfxTIP("Property \"spawn_distance_max_rate\" must be positive on Run on GPU emitter \"%s\".", descriptor->name.c_str());
-			return false;
-		}
-		break;
-	default:
-		if (descriptor->type == tfxEmitterType && (descriptor->state_properties.property_flags & tfxEmitterPropertyFlags_run_on_gpu) && tfx__is_gpu_unsupported_flag(info->id) && template_override.enabled) {
-			tfxTIP("Property \"%s\" cannot be enabled on Run on GPU emitter \"%s\".", property, descriptor->name.c_str());
-			return false;
-		}
-		break;
+	}
+	if (strcmp(property_descriptor->name, "angle_setting") == 0 && (template_override.count & ~0xFFu)) {
+		tfxTIP("Property \"angle_setting\" contains unknown flag bits (0x%x).", template_override.count);
+		return false;
+	}
+	if (strcmp(property_descriptor->name, "user_spawn_locations") == 0 && !template_override.enabled && tfx__has_gpu_child_emitter(descriptor)) {
+		tfxTIP("Property \"user_spawn_locations\" cannot be disabled on \"%s\" while it has a Run on GPU emitter.", descriptor->name.c_str());
+		return false;
+	}
+	if (strcmp(property_descriptor->name, "ribbon_path_morph") == 0 && template_override.enabled && descriptor->state_properties.morph_path_attributes == tfxINVALID) {
+		tfxTIP("Property \"ribbon_path_morph\" requires a morph path on \"%s\".", descriptor->name.c_str());
+		return false;
+	}
+	if (strcmp(property_descriptor->name, "relative_position") == 0 && template_override.enabled && tfx__get_shared_emitter_properties(descriptor)->emission_type == tfxOtherEmitter) {
+		tfxTIP("Property \"relative_position\" cannot be enabled on Other Emitter \"%s\".", descriptor->name.c_str());
+		return false;
+	}
+	if (strcmp(property_descriptor->name, "single_shot_limit") == 0 && descriptor->type == tfxEmitterType && (descriptor->state_properties.property_flags & tfxEmitterPropertyFlags_run_on_gpu) && (descriptor->state_properties.shared_flags & tfxSharedEmitterPropertyFlags_single) && template_override.count != 1) {
+		tfxTIP("Property \"single_shot_limit\" is fixed to 1 on Run on GPU single emitter \"%s\".", descriptor->name.c_str());
+		return false;
+	}
+	if (strcmp(property_descriptor->name, "spawn_distance_max_rate") == 0 && (descriptor->state_properties.property_flags & tfxEmitterPropertyFlags_run_on_gpu) && template_override.amount <= 0.f) {
+		tfxTIP("Property \"spawn_distance_max_rate\" must be positive on Run on GPU emitter \"%s\".", descriptor->name.c_str());
+		return false;
+	}
+	if ((property_descriptor->flags & tfxPropertyFlag_gpu_unsupported) && descriptor->type == tfxEmitterType && (descriptor->state_properties.property_flags & tfxEmitterPropertyFlags_run_on_gpu) && template_override.enabled) {
+		tfxTIP("Property \"%s\" cannot be enabled on Run on GPU emitter \"%s\".", property, descriptor->name.c_str());
+		return false;
 	}
 
 	tfx__set_template_override(t, &template_override);
@@ -12425,7 +10908,7 @@ void tfx_SetEffectTemplateWarmupTime(tfx_effect_template effect_template, float 
 	TFX_ASSERT(millisecs > 0.f);
 	tfx_template_override_t template_override = {};
 	template_override.type = tfx_template_override_property;
-	template_override.property_id = tfxTemplateProp_warmup_time;
+	template_override.property_id = tfxStore->property_lookup.At("warmup_time");
 	template_override.path_hash = effect_template->paths.MakeKey(effect_template->effect->name.c_str());
 	template_override.amount = millisecs;
 	tfx__set_template_override(effect_template, &template_override);
@@ -13681,6 +12164,63 @@ tfxINTERNAL void tfx__flag_ribbons_to_draw(tfx_stage pm) {
 	}
 }
 
+tfxINTERNAL inline void tfx__compact_effect_depth_indexes(tfx_stage stage, tfx_effect_instance_data_t &sprites) {
+	for (tfxU32 slot = 0; slot != sprites.layer_count; ++slot) {
+		tfx_effect_layer_t &effect_layer = sprites.layers.data[slot];
+		tfxU32 current_buffer_index = effect_layer.current_depth_buffer_index;
+		tfxU32 next_buffer_index = current_buffer_index ^ 1;
+		tfx_vector_t<tfx_depth_index_t> &current_depth_indexes = effect_layer.depth_indexes[current_buffer_index];
+		tfx_vector_t<tfx_depth_index_t> &next_depth_indexes = effect_layer.depth_indexes[next_buffer_index];
+		for (tfx_depth_index_t &depth : current_depth_indexes) {
+			if (depth.particle_id != tfxINVALID) {
+				tfxU32 bank_index = tfx__particle_bank(depth.particle_id);
+				tfxU32 particle_index = tfx__particle_index(depth.particle_id);
+				stage->particle_arrays[bank_index].depth_index[particle_index] = next_depth_indexes.current_size;
+				next_depth_indexes.push_back(depth);
+			}
+		}
+		current_depth_indexes.clear();
+		effect_layer.current_depth_buffer_index = next_buffer_index;
+	}
+}
+
+tfxINTERNAL inline void tfx__dispatch_ribbon_bucket_updates(tfx_stage stage, tfxU32 next_buffer, bool clear_next_buffer) {
+	tfx_ribbon_dispatch_t ribbon_dispatch{};
+	while (tfx__next_ribbon_bucket(stage, &ribbon_dispatch)) {
+		tfx_ribbon_bucket_t &bucket = *ribbon_dispatch.ribbon_data;
+		bucket.control_ribbon_queue.clear();
+		if (clear_next_buffer) {
+			bucket.ribbon_emitter_indexes[next_buffer].clear();
+		}
+		//A bucket with no emitters has nothing to update, which matters once buckets are kept per sort key
+		if (bucket.ribbon_emitter_indexes[stage->current_ebuff].current_size == 0) {
+			continue;
+		}
+		TFX_ASSERT(stage->ribbon_work.current_size != stage->ribbon_work.capacity);
+		tfx_ribbon_work_entry_t *ribbon_work_entry = &stage->ribbon_work.next();
+		ribbon_work_entry->random = stage->threaded_random;
+		ribbon_work_entry->pm = stage;
+		ribbon_work_entry->ribbon_bucket = &bucket;
+		tfx__add_work_queue_entry(&stage->work_queue, ribbon_work_entry, tfx__update_ribbon_bucket_emitters);
+	}
+}
+
+tfxINTERNAL inline void tfx__dispatch_ribbon_control_work(tfx_stage stage, tfx_work_queue_callback callback) {
+	tfx_ribbon_dispatch_t ribbon_dispatch{};
+	while (tfx__next_ribbon_bucket(stage, &ribbon_dispatch)) {
+		tfx_ribbon_bucket_t &bucket = *ribbon_dispatch.ribbon_data;
+		if (bucket.control_ribbon_queue.current_size == 0) {
+			continue;
+		}
+		TFX_ASSERT(stage->ribbon_control_work.current_size != stage->ribbon_control_work.capacity);
+		tfx_control_ribbon_work_entry_t &work_entry = stage->ribbon_control_work.next();
+		work_entry.pm = stage;
+		work_entry.ribbon_bucket = &bucket;
+		work_entry.ribbon_count = 0;
+		tfx__add_work_queue_entry(&stage->work_queue, &work_entry, callback);
+	}
+}
+
 tfxINTERNAL void tfx__update_stage_tick(tfx_stage pm, double elapsed_time, bool write_instances) {
 	tfxPROFILE;
 
@@ -13693,9 +12233,7 @@ tfxINTERNAL void tfx__update_stage_tick(tfx_stage pm, double elapsed_time, bool 
 	//A tick that writes no instances leaves both buffers alone so captured_index keeps pointing at the last written one
 	if (write_instances && (pm->flags & tfxStageFlags_double_buffer_sprites)) {
 		pm->current_sprite_buffer ^= 1;
-		tfx_buffer_t written_instances = pm->previous_instance_buffer;
-		pm->previous_instance_buffer = pm->instance_buffer;
-		pm->instance_buffer = written_instances;
+		tfx__swap_vector(pm->previous_instance_buffer, pm->instance_buffer);
 	} else if (!(pm->flags & tfxStageFlags_double_buffer_sprites)) {
 		pm->current_sprite_buffer = 0;
 	}
@@ -13706,7 +12244,6 @@ tfxINTERNAL void tfx__update_stage_tick(tfx_stage pm, double elapsed_time, bool 
 	memset(pm->layer_spawns, 0, sizeof(tfxU32) * tfxLAYERS);
 
 	pm->instance_buffer.clear();
-	pm->highest_depth_index = 0;
 
 	tfxU32 effects_start_size = pm->effects_in_use[pm->current_ebuff].current_size;
 
@@ -13813,23 +12350,7 @@ tfxINTERNAL void tfx__update_stage_tick(tfx_stage pm, double elapsed_time, bool 
 						}
 					}
 				}
-				for (tfxU32 slot = 0; slot != sprites.layer_count; ++slot) {
-					tfx_effect_layer_t &effect_layer = sprites.layers.data[slot];
-					tfxU32 current_buffer_index = effect_layer.current_depth_buffer_index;
-					tfxU32 next_buffer_index = current_buffer_index ^ 1;
-					tfx_vector_t<tfx_depth_index_t> &current_depth_indexes = effect_layer.depth_indexes[current_buffer_index];
-					tfx_vector_t<tfx_depth_index_t> &next_depth_indexes = effect_layer.depth_indexes[next_buffer_index];
-					for (auto &depth : current_depth_indexes) {
-						if (depth.particle_id != tfxINVALID) {
-							tfxU32 bank_index = tfx__particle_bank(depth.particle_id);
-							tfxU32 particle_index = tfx__particle_index(depth.particle_id);
-							pm->particle_arrays[bank_index].depth_index[particle_index] = next_depth_indexes.current_size;
-							next_depth_indexes.push_back(depth);
-						}
-					}
-					current_depth_indexes.clear();
-					effect_layer.current_depth_buffer_index = next_buffer_index;
-				}
+				tfx__compact_effect_depth_indexes(pm, sprites);
 			}
 
 			//Ribbon spawn phase — same dispatch shape as the normal frame's bucket walker, but
@@ -13837,20 +12358,7 @@ tfxINTERNAL void tfx__update_stage_tick(tfx_stage pm, double elapsed_time, bool 
 			//tfxEffectStateFlags_warming_up set so non-warming emitters in the same shared bucket are
 			//left untouched. We do NOT clear ribbon_emitter_indexes[next_buffer] here: ebuff is held
 			//constant during warmup so next_buffer is the post-warmup normal frame's responsibility.
-			tfx_ribbon_dispatch_t ribbon_dispatch{};
-			while (tfx__next_ribbon_bucket(pm, &ribbon_dispatch)) {
-				tfx_ribbon_bucket_t &bucket = *ribbon_dispatch.ribbon_data;
-				bucket.control_ribbon_queue.clear();
-				if (bucket.ribbon_emitter_indexes[pm->current_ebuff].current_size == 0) {
-					continue;
-				}
-				TFX_ASSERT(pm->ribbon_work.current_size != pm->ribbon_work.capacity);
-				tfx_ribbon_work_entry_t *ribbon_work_entry = &pm->ribbon_work.next();
-				ribbon_work_entry->random = pm->threaded_random;
-				ribbon_work_entry->pm = pm;
-				ribbon_work_entry->ribbon_bucket = &bucket;
-				tfx__add_work_queue_entry(&pm->work_queue, ribbon_work_entry, tfx__update_ribbon_bucket_emitters);
-			}
+			tfx__dispatch_ribbon_bucket_updates(pm, next_buffer, false);
 			tfx__complete_all_work(&pm->work_queue);
 			tfx_AdvanceRandom(&pm->threaded_random);
 			pm->ribbon_work.clear();
@@ -13862,18 +12370,7 @@ tfxINTERNAL void tfx__update_stage_tick(tfx_stage pm, double elapsed_time, bool 
 			//Pre-reserve so .next() can never reallocate while worker threads hold &work_entry pointers into
 			//this vector. ribbon_control_work is cleared each warmup tick so one entry per bucket is enough.
 			pm->ribbon_control_work.reserve(pm->ribbon_segment_buckets.Size());
-			while (tfx__next_ribbon_bucket(pm, &ribbon_dispatch)) {
-				tfx_ribbon_bucket_t &bucket = *ribbon_dispatch.ribbon_data;
-				if (bucket.control_ribbon_queue.current_size == 0) {
-					continue;
-				}
-				TFX_ASSERT(pm->ribbon_control_work.current_size != pm->ribbon_control_work.capacity);
-				tfx_control_ribbon_work_entry_t &work_entry = pm->ribbon_control_work.next();
-				work_entry.pm = pm;
-				work_entry.ribbon_bucket = &bucket;
-				work_entry.ribbon_count = 0;
-				tfx__add_work_queue_entry(&pm->work_queue, &work_entry, tfx__control_ribbons_ages);
-			}
+			tfx__dispatch_ribbon_control_work(pm, tfx__control_ribbons_ages);
 			tfx__complete_all_work(&pm->work_queue);
 			tfx__flag_ribbons_to_draw(pm);
 			pm->ribbon_control_work.clear();
@@ -13884,6 +12381,7 @@ tfxINTERNAL void tfx__update_stage_tick(tfx_stage pm, double elapsed_time, bool 
 			//survivors. Mirrors the depth_indexes compaction above and the post-frame swap in normal flow.
 			tfxU32 ebuff = pm->current_ebuff;
 			tfxU32 ebuff_next = pm->current_ebuff ^ 1;
+			tfx_ribbon_dispatch_t ribbon_dispatch{};
 			while (tfx__next_ribbon_bucket(pm, &ribbon_dispatch)) {
 				tfx_ribbon_bucket_t &bucket = *ribbon_dispatch.ribbon_data;
 				for (tfxU32 ribbon_emitter_index : bucket.control_ribbon_queue) {
@@ -13953,22 +12451,7 @@ tfxINTERNAL void tfx__update_stage_tick(tfx_stage pm, double elapsed_time, bool 
 
 	tfxBENCH_PHASE_BEGIN(ribbons);
 
-	tfx_ribbon_dispatch_t ribbon_dispatch{};
-	while (tfx__next_ribbon_bucket(pm, &ribbon_dispatch)) {
-		tfx_ribbon_bucket_t &bucket = *ribbon_dispatch.ribbon_data;
-		bucket.control_ribbon_queue.clear();
-		bucket.ribbon_emitter_indexes[next_buffer].clear();
-		//A bucket with no emitters has nothing to update, which matters once buckets are kept per sort key
-		if (bucket.ribbon_emitter_indexes[pm->current_ebuff].current_size == 0) {
-			continue;
-		}
-		TFX_ASSERT(pm->ribbon_work.current_size != pm->ribbon_work.capacity);
-		tfx_ribbon_work_entry_t *ribbon_work_entry = &pm->ribbon_work.next();
-		ribbon_work_entry->random = pm->threaded_random;
-		ribbon_work_entry->pm = pm;
-		ribbon_work_entry->ribbon_bucket = &bucket;
-		tfx__add_work_queue_entry(&pm->work_queue, ribbon_work_entry, tfx__update_ribbon_bucket_emitters);
-	}
+	tfx__dispatch_ribbon_bucket_updates(pm, next_buffer, true);
 
 	tfx__complete_all_work(&pm->work_queue);
 	tfx_AdvanceRandom(&pm->threaded_random);
@@ -14003,18 +12486,7 @@ tfxINTERNAL void tfx__update_stage_tick(tfx_stage pm, double elapsed_time, bool 
 		//vector. Both the control_ribbons phase here and the control_ribbons_ages phase below push one entry
 		//per bucket and the vector is only cleared after both complete, so reserve two entries per bucket.
 		pm->ribbon_control_work.reserve(pm->ribbon_segment_buckets.Size() * 2);
-		while (tfx__next_ribbon_bucket(pm, &ribbon_dispatch)) {
-			tfx_ribbon_bucket_t &bucket = *ribbon_dispatch.ribbon_data;
-			if (bucket.control_ribbon_queue.current_size == 0) {
-				continue;
-			}
-			TFX_ASSERT(pm->ribbon_control_work.current_size != pm->ribbon_control_work.capacity);
-			tfx_control_ribbon_work_entry_t &work_entry = pm->ribbon_control_work.next();
-			work_entry.pm = pm;
-			work_entry.ribbon_bucket = &bucket;
-			work_entry.ribbon_count = 0;
-			tfx__add_work_queue_entry(&pm->work_queue, &work_entry, tfx__control_ribbons);
-		}
+		tfx__dispatch_ribbon_control_work(pm, tfx__control_ribbons);
 	}
 
 	tfx__complete_all_work(&pm->work_queue);
@@ -14028,19 +12500,7 @@ tfxINTERNAL void tfx__update_stage_tick(tfx_stage pm, double elapsed_time, bool 
 			tfx__simulate_emitter_age(pm, index);
 		}
 
-		while (tfx__next_ribbon_bucket(pm, &ribbon_dispatch)) {
-			tfx_ribbon_bucket_t &bucket = *ribbon_dispatch.ribbon_data;
-			if (bucket.control_ribbon_queue.current_size == 0) {
-				continue;
-			}
-			TFX_ASSERT(pm->ribbon_control_work.current_size != pm->ribbon_control_work.capacity);
-			tfx_control_ribbon_work_entry_t &work_entry = pm->ribbon_control_work.next();
-			work_entry.pm = pm;
-			work_entry.ribbon_bucket = &bucket;
-			work_entry.ribbon_count = 0;
-			tfx__add_work_queue_entry(&pm->work_queue, &work_entry, tfx__control_ribbons_ages);
-		}
-
+		tfx__dispatch_ribbon_control_work(pm, tfx__control_ribbons_ages);
 	}
 	tfx__complete_all_work(&pm->work_queue);
 	pm->age_work.clear();
@@ -14074,21 +12534,7 @@ tfxINTERNAL void tfx__update_stage_tick(tfx_stage pm, double elapsed_time, bool 
 			if ((effect.effect_flags & guaranteed_order_flags) == guaranteed_order_flags) {
 				guaranteed_order_layers += sprites.layer_count;
 			}
-			for (tfxU32 slot = 0; slot != sprites.layer_count; ++slot) {
-				tfx_effect_layer_t &effect_layer = sprites.layers.data[slot];
-				tfx_vector_t<tfx_depth_index_t> &current_depth_indexes = effect_layer.depth_indexes[effect_layer.current_depth_buffer_index];
-				tfx_vector_t<tfx_depth_index_t> &next_depth_indexes = effect_layer.depth_indexes[effect_layer.current_depth_buffer_index ^ 1];
-				for (auto &depth : current_depth_indexes) {
-					if (depth.particle_id != tfxINVALID) {
-						tfxU32 bank = tfx__particle_bank(depth.particle_id);
-						tfxU32 index = tfx__particle_index(depth.particle_id);
-						pm->particle_arrays[bank].depth_index[index] = next_depth_indexes.current_size;
-						next_depth_indexes.push_back(depth);
-					}
-				}
-				current_depth_indexes.clear();
-				effect_layer.current_depth_buffer_index ^= 1;
-			}
+			tfx__compact_effect_depth_indexes(pm, sprites);
 		}
 	}
 
@@ -14346,13 +12792,6 @@ tfxINTERNAL void tfx__do_stage_update(tfx_stage pm, double step_length, tfxU32 s
 	}
 }
 
-void *tfx_GetSpriteImagePointer(tfx_stage pm, tfxU32 property_indexes) {
-	TFX_ASSERT_HANDLE(pm);		//Not a valid effect manager
-	TFX_DEPRECATED;
-	//return pm->library->emitter_properties[tfxEXTRACT_SPRITE_PROPERTY_INDEX(property_indexes)].image->ptr;
-	return 0;
-}
-
 void tfx_SoftExpireEffect(tfx_stage pm, tfxEffectID effect_index) {
 	TFX_ASSERT_HANDLE(pm);		//Not a valid effect manager
 	TFX_VALIDATE_EFFECT(pm, effect_index, );
@@ -14389,8 +12828,8 @@ void *tfx_GetEffectUserData(tfx_stage pm, tfxEffectID effect_index) {
 void tfx_GetCapturedInstanceTransform(tfx_stage pm, tfxU32 layer, tfxU32 index, float out_position[3]) {
 	TFX_ASSERT_HANDLE(pm);		//Not a valid effect manager
 	tfx__wait_for_stage_update(pm);
-	const tfx_buffer_t &captured_instances = pm->flags & tfxStageFlags_double_buffer_sprites ? pm->previous_instance_buffer : pm->instance_buffer;
-	tfx_float32x4_t position = static_cast<tfx_instance_t *>(captured_instances.data)[index & 0x0FFFFFFF].position;
+	const tfx_vector_t<tfx_instance_t> &captured_instances = pm->flags & tfxStageFlags_double_buffer_sprites ? pm->previous_instance_buffer : pm->instance_buffer;
+	tfx_float32x4_t position = captured_instances.data[index & 0x0FFFFFFF].position;
 	out_position[0] = position.x;
 	out_position[1] = position.y;
 	out_position[2] = position.z;
@@ -14785,63 +13224,91 @@ tfxINTERNAL inline void tfx__wide_user_spawn_location_transform(tfx_user_spawn_l
 	*z = tfxWideAdd(tfxWideMul(*z, overall_scale), location_z);
 }
 
-void tfx__control_particle_capture_spawn_locations(tfx_work_queue_t *queue, void *data) {
+template <bool capture_previous>
+tfxINTERNAL inline void tfx__control_particle_spawn_location_positions(tfx_work_queue_t *queue, void *data) {
 	tfxPROFILE;
-
 	tfx_control_work_entry_t *work_entry = static_cast<tfx_control_work_entry_t *>(data);
-	tfxU32 emitter_index = work_entry->emitter_index;
-	tfx_stage_t &pm = *work_entry->pm;
-	tfx_particle_emitter_state_t &emitter = pm.emitters[emitter_index];
-	tfx_particle_soa_t &bank = work_entry->pm->particle_arrays[emitter.particles_index];
+	tfx_stage_t &stage = *work_entry->pm;
+	tfx_particle_emitter_state_t &emitter = stage.emitters[work_entry->emitter_index];
 
-	const tfxWideFloat e_world_position_x = tfxWideSetSingle(emitter.captured_position.x);
-	const tfxWideFloat e_world_position_y = tfxWideSetSingle(emitter.captured_position.y);
-	const tfxWideFloat e_world_position_z = tfxWideSetSingle(emitter.captured_position.z);
+	if (!capture_previous && (!(emitter.state_properties.shared_flags & tfxSharedEmitterPropertyFlags_spawn_location_source)
+		|| emitter.spawn_locations_index == tfxINVALID)) {
+		return;
+	}
+	if (work_entry->start_index == work_entry->wide_end_index) {
+		return;
+	}
+
+	tfx_particle_soa_t &bank = stage.particle_arrays[emitter.particles_index];
+	tfx_spawn_points_soa_t &locations = stage.particle_location_arrays[emitter.spawn_locations_index];
+	const tfx_vec3_t &world_position = capture_previous ? emitter.captured_position : emitter.world_position;
+	const tfx_quaternion_t &rotation = capture_previous ? emitter.captured_rotation : emitter.rotation;
+
+	const tfxWideFloat e_world_position_x = tfxWideSetSingle(world_position.x);
+	const tfxWideFloat e_world_position_y = tfxWideSetSingle(world_position.y);
+	const tfxWideFloat e_world_position_z = tfxWideSetSingle(world_position.z);
 	const tfxSharedEmitterFlags shared_flags = emitter.state_properties.shared_flags;
 	const tfx_emission_type emission_type = work_entry->shared_properties->emission_type;
-	bool transform_relative = (shared_flags & tfxSharedEmitterPropertyFlags_relative_position && emission_type != tfxPath && emission_type != tfxOtherEmitter && emission_type != tfxSpawnOnRibbon) || emitter.state_flags & tfxEmitterStateFlags_src_ribbon_is_also_relative;
-	tfx_user_spawn_locations_t *user_location_list = tfx__relative_user_spawn_locations(&pm, emitter, emission_type);
+	const bool transform_relative = (shared_flags & tfxSharedEmitterPropertyFlags_relative_position
+		&& emission_type != tfxPath && emission_type != tfxOtherEmitter && emission_type != tfxSpawnOnRibbon)
+		|| emitter.state_flags & tfxEmitterStateFlags_src_ribbon_is_also_relative;
+	tfx_user_spawn_locations_t *user_location_list = tfx__relative_user_spawn_locations(&stage, emitter, emission_type);
 	tfx_vec3_t handle = emission_type == tfxPath ? tfx_vec3_t(0.f, 0.f, 0.f) : emitter.handle;
-	tfx_vec3_t location_handle = user_location_list ? handle + tfx__user_spawn_handle_offset(emitter, emitter.captured_rotation, work_entry->overall_scale) : handle;
+	if (user_location_list) {
+		handle += tfx__user_spawn_handle_offset(emitter, rotation, work_entry->overall_scale);
+	}
 	const tfxWideFloat e_handle_x = tfxWideSetSingle(handle.x);
 	const tfxWideFloat e_handle_y = tfxWideSetSingle(handle.y);
 	const tfxWideFloat e_handle_z = tfxWideSetSingle(handle.z);
-	const tfxWideFloat e_location_handle_x = tfxWideSetSingle(location_handle.x);
-	const tfxWideFloat e_location_handle_y = tfxWideSetSingle(location_handle.y);
-	const tfxWideFloat e_location_handle_z = tfxWideSetSingle(location_handle.z);
 	const tfxWideFloat e_scale = tfxWideSetSingle(work_entry->overall_scale);
-	
+
 	for (tfxU32 i = work_entry->start_index; i != work_entry->wide_end_index; i += tfxDataWidth) {
-		tfxU32 index = tfx__get_circular_index(&work_entry->pm->particle_array_buffers[emitter.particles_index], i) / tfxDataWidth * tfxDataWidth;
+		tfxU32 index = tfx__get_circular_index(&stage.particle_array_buffers[emitter.particles_index], i) / tfxDataWidth * tfxDataWidth;
+		tfxWideFloat life = capture_previous ? tfxWideSetSingle(0.f) : tfxWideLoad(&bank.life[index]);
 		tfxWideFloat position_x = tfxWideLoad(&bank.position_x[index]);
 		tfxWideFloat position_y = tfxWideLoad(&bank.position_y[index]);
 		tfxWideFloat position_z = tfxWideLoad(&bank.position_z[index]);
+		tfx__readbarrier;
 
 		if (user_location_list) {
 			tfxWideInt rotation_xy;
 			tfxWideInt rotation_zw;
-			tfx__wide_user_spawn_location_transform(user_location_list, bank.spawn_location, index, true, &emitter.captured_rotation, e_location_handle_x, e_location_handle_y, e_location_handle_z, e_scale, &position_x, &position_y, &position_z, nullptr, &rotation_xy, &rotation_zw);
+			tfx__wide_user_spawn_location_transform(user_location_list, bank.spawn_location, index, capture_previous, &rotation, e_handle_x, e_handle_y, e_handle_z, e_scale, &position_x, &position_y, &position_z, nullptr, &rotation_xy, &rotation_zw);
 		} else if (transform_relative) {
 			position_x = tfxWideAdd(position_x, e_handle_x);
 			position_y = tfxWideAdd(position_y, e_handle_y);
 			position_z = tfxWideAdd(position_z, e_handle_z);
-			tfx__wide_transform_quaternion_vec3(&emitter.captured_rotation, &position_x, &position_y, &position_z);
+			tfx__wide_transform_quaternion_vec3(&rotation, &position_x, &position_y, &position_z);
 			position_x = tfxWideAdd(tfxWideMul(position_x, e_scale), e_world_position_x);
 			position_y = tfxWideAdd(tfxWideMul(position_y, e_scale), e_world_position_y);
 			position_z = tfxWideAdd(tfxWideMul(position_z, e_scale), e_world_position_z);
-		}
-		else if (shared_flags & tfxSharedEmitterPropertyFlags_relative_position && emission_type == tfxPath) {
-			tfx__wide_transform_quaternion_vec3(&emitter.rotation, &position_x, &position_y, &position_z);
+		} else if (shared_flags & tfxSharedEmitterPropertyFlags_relative_position && emission_type == tfxPath) {
+			tfx__wide_transform_quaternion_vec3(&rotation, &position_x, &position_y, &position_z);
 			position_x = tfxWideAdd(tfxWideMul(position_x, e_scale), e_world_position_x);
 			position_y = tfxWideAdd(tfxWideMul(position_y, e_scale), e_world_position_y);
 			position_z = tfxWideAdd(tfxWideMul(position_z, e_scale), e_world_position_z);
 		}
 
-		tfx_spawn_points_soa_t &locations = work_entry->pm->particle_location_arrays[emitter.spawn_locations_index];
-		tfxWideStore(&locations.captured_position_x[index], position_x);
-		tfxWideStore(&locations.captured_position_y[index], position_y);
-		tfxWideStore(&locations.captured_position_z[index], position_z);
+		if (capture_previous) {
+			tfxWideStore(&locations.captured_position_x[index], position_x);
+			tfxWideStore(&locations.captured_position_y[index], position_y);
+			tfxWideStore(&locations.captured_position_z[index], position_z);
+		} else {
+			tfxWideStore(&locations.position_x[index], position_x);
+			tfxWideStore(&locations.position_y[index], position_y);
+			tfxWideStore(&locations.position_z[index], position_z);
+			tfxWideStore(&locations.age[index], tfxWideMin(life, tfxWIDEONE.m));
+			TFX_ASSERT(index + tfxDataWidth <= stage.particle_location_buffers[emitter.spawn_locations_index].capacity);
+		}
 	}
+}
+
+void tfx__control_particle_capture_spawn_locations(tfx_work_queue_t *queue, void *data) {
+	tfx__control_particle_spawn_location_positions<true>(queue, data);
+}
+
+void tfx__control_particle_transform_warmup(tfx_work_queue_t *queue, void *data) {
+	tfx__control_particle_spawn_location_positions<false>(queue, data);
 }
 
 //	bias -1	 speed_gain 0, swerve_gain 1   the medium steers, never speeds up or slows down
@@ -15292,14 +13759,12 @@ void tfx_setup_forces_policy::apply(tfx_control_work_entry_t *work_entry, tfx_po
 			}
 			work_entry->force_group_count[group_type] = resolved_count - work_entry->force_group_start[group_type];
 		}
-		work_entry->resolved_force_count = resolved_count;
 		//Wind and noise delays only need each lane's location time, so the frame can leave the positions alone
 		if (!(ctx.flags & (tfx_ctx_policy_flag_location_forces | tfx_ctx_policy_flag_location_noise))) {
 			work_entry->force_locations_in_place = true;
 		}
 	} else {
 		//Work entries are recycled without zeroing, so clear the emitter counts before tfx_apply_forces runs
-		work_entry->resolved_force_count = 0;
 		for (tfxU32 group_type = 0; group_type != tfxFORCE_TYPE_COUNT; ++group_type) {
 			work_entry->force_group_count[group_type] = 0;
 		}
@@ -15388,7 +13853,7 @@ void tfx_setup_transform_policy::apply(tfx_control_work_entry_t *work_entry, tfx
 	const tfxSharedEmitterFlags shared_flags = ctx.emitter->state_properties.shared_flags;
 	ctx.vector_align_type = work_entry->properties->vector_align_type;
 	ctx.emission_type = work_entry->shared_properties->emission_type;
-	ctx.sprites = tfxCastBuffer(tfx_instance_t, work_entry->sprite_instances);
+	ctx.sprites = work_entry->sprite_instances->data;
 
 TFX_DISABLE_COMPILER_WARNING("-Walign-mismatch")
 	ctx.flags |= tfx__is_ordered_effect_state(&work_entry->pm->effects[ctx.emitter->parent_index]) ? tfx_ctx_policy_flag_is_ordered : 0;
@@ -15643,7 +14108,7 @@ tfxINTERNAL void tfx__setup_instance_pass(tfx_control_work_entry_t *work_entry, 
 	pass->emitter = &emitter;
 	pass->bank = &pm.particle_arrays[emitter.particles_index];
 	pass->work_entry = work_entry;
-	pass->sprites = tfxCastBuffer(tfx_instance_t, work_entry->sprite_instances);
+	pass->sprites = work_entry->sprite_instances->data;
 
 	//----Transform
 	pass->world_position_x = tfxWideSetSingle(emitter.world_position.x);
@@ -16177,81 +14642,6 @@ void tfx__control_particle_instances(tfx_work_queue_t *queue, void *data) {
 	}
 }
 
-void tfx__control_particle_transform_warmup(tfx_work_queue_t *queue, void *data) {
-	tfxPROFILE;
-	tfx_control_work_entry_t *work_entry = static_cast<tfx_control_work_entry_t *>(data);
-	tfx_stage_t &pm = *work_entry->pm;
-	tfx_particle_emitter_state_t &emitter = pm.emitters[work_entry->emitter_index];
-
-	//The only bank-side state this function maintains is the spawn_locations ring used by other emitters
-	//that source from this one. If this emitter isn't a spawn-location source the entire transform is local
-	//to the sprite buffer (which we don't write during warmup), so there's nothing to do.
-	if (!(emitter.state_properties.shared_flags & tfxSharedEmitterPropertyFlags_spawn_location_source)
-		|| emitter.spawn_locations_index == tfxINVALID) {
-		return;
-	}
-
-	tfx_particle_soa_t &bank = pm.particle_arrays[emitter.particles_index];
-	tfx_spawn_points_soa_t &locations = pm.particle_location_arrays[emitter.spawn_locations_index];
-
-	const tfxWideFloat e_world_position_x = tfxWideSetSingle(emitter.world_position.x);
-	const tfxWideFloat e_world_position_y = tfxWideSetSingle(emitter.world_position.y);
-	const tfxWideFloat e_world_position_z = tfxWideSetSingle(emitter.world_position.z);
-	const tfxSharedEmitterFlags shared_flags = emitter.state_properties.shared_flags;
-	const tfx_emission_type emission_type = work_entry->shared_properties->emission_type;
-	const bool transform_relative = (shared_flags & tfxSharedEmitterPropertyFlags_relative_position
-		&& emission_type != tfxPath && emission_type != tfxOtherEmitter && emission_type != tfxSpawnOnRibbon)
-		|| emitter.state_flags & tfxEmitterStateFlags_src_ribbon_is_also_relative;
-	tfx_user_spawn_locations_t *user_location_list = tfx__relative_user_spawn_locations(&pm, emitter, emission_type);
-	tfx_vec3_t handle = emission_type == tfxPath ? tfx_vec3_t(0.f, 0.f, 0.f) : emitter.handle;
-	if (user_location_list) {
-		handle += tfx__user_spawn_handle_offset(emitter, emitter.rotation, work_entry->overall_scale);
-	}
-	const tfxWideFloat e_handle_x = tfxWideSetSingle(handle.x);
-	const tfxWideFloat e_handle_y = tfxWideSetSingle(handle.y);
-	const tfxWideFloat e_handle_z = tfxWideSetSingle(handle.z);
-	const tfxWideFloat e_scale = tfxWideSetSingle(work_entry->overall_scale);
-
-	for (tfxU32 i = work_entry->start_index; i != work_entry->wide_end_index; i += tfxDataWidth) {
-		tfxU32 index = tfx__get_circular_index(&pm.particle_array_buffers[emitter.particles_index], i) / tfxDataWidth * tfxDataWidth;
-		tfxWideFloat life = tfxWideLoad(&bank.life[index]);
-
-		tfxWideArray position_x;
-		tfxWideArray position_y;
-		tfxWideArray position_z;
-		position_x.m = tfxWideLoad(&bank.position_x[index]);
-		position_y.m = tfxWideLoad(&bank.position_y[index]);
-		position_z.m = tfxWideLoad(&bank.position_z[index]);
-		tfx__readbarrier;
-
-		if (user_location_list) {
-			tfxWideInt rotation_xy;
-			tfxWideInt rotation_zw;
-			tfx__wide_user_spawn_location_transform(user_location_list, bank.spawn_location, index, false, &emitter.rotation, e_handle_x, e_handle_y, e_handle_z, e_scale, &position_x.m, &position_y.m, &position_z.m, nullptr, &rotation_xy, &rotation_zw);
-		} else if (transform_relative) {
-			position_x.m = tfxWideAdd(position_x.m, e_handle_x);
-			position_y.m = tfxWideAdd(position_y.m, e_handle_y);
-			position_z.m = tfxWideAdd(position_z.m, e_handle_z);
-			tfx__wide_transform_quaternion_vec3(&emitter.rotation, &position_x.m, &position_y.m, &position_z.m);
-			position_x.m = tfxWideAdd(tfxWideMul(position_x.m, e_scale), e_world_position_x);
-			position_y.m = tfxWideAdd(tfxWideMul(position_y.m, e_scale), e_world_position_y);
-			position_z.m = tfxWideAdd(tfxWideMul(position_z.m, e_scale), e_world_position_z);
-		} else if (shared_flags & tfxSharedEmitterPropertyFlags_relative_position && emission_type == tfxPath) {
-			tfx__wide_transform_quaternion_vec3(&emitter.rotation, &position_x.m, &position_y.m, &position_z.m);
-			position_x.m = tfxWideAdd(tfxWideMul(position_x.m, e_scale), e_world_position_x);
-			position_y.m = tfxWideAdd(tfxWideMul(position_y.m, e_scale), e_world_position_y);
-			position_z.m = tfxWideAdd(tfxWideMul(position_z.m, e_scale), e_world_position_z);
-		}
-
-		tfxWideStore(&locations.position_x[index], position_x.m);
-		tfxWideStore(&locations.position_y[index], position_y.m);
-		tfxWideStore(&locations.position_z[index], position_z.m);
-		tfxWideStore(&locations.age[index], tfxWideMin(life, tfxWIDEONE.m));
-		TFX_ASSERT(index + tfxDataWidth <= pm.particle_location_buffers[emitter.spawn_locations_index].capacity);
-	}
-}
-
-
 void tfx__control_ribbons(tfx_work_queue_t *queue, void *data) {
 	tfxPROFILE;
 	tfx_control_ribbon_work_entry_t *work_entry = static_cast<tfx_control_ribbon_work_entry_t *>(data);
@@ -16565,9 +14955,6 @@ void tfx_ReconfigureStage(tfx_stage pm) {
 											(pm->flags & tfxStageFlags_double_buffer_sprites) |
 											(pm->flags & tfxStageFlags_recording_sprites);
 
-	tfxReconfigureBuffer(&pm->instance_buffer, sizeof(tfx_instance_t));
-	tfxReconfigureBuffer(&pm->previous_instance_buffer, sizeof(tfx_instance_t));
-
 	pm->flags |= current_flags;
 
 	pm->instance_buffer.clear();
@@ -16745,7 +15132,7 @@ tfx_instance_t *tfx_GetInstanceBuffer(tfx_stage pm) {
 	tfx__wait_for_stage_update(pm);
 	TFX_ASSERT(!(pm->flags & tfxStageFlags_instances_not_written));	//The last update step didn't write instances, see tfx_UpdateStageSubStep
 	tfx__tip_library_freed(pm);
-	return tfxCastBufferRef(tfx_instance_t, pm->instance_buffer);
+	return pm->instance_buffer.data;
 }
 
 tfx_instance_t *tfx_GetInstanceBufferByLayer(tfx_stage pm, tfxU32 layer) {
@@ -16754,7 +15141,7 @@ tfx_instance_t *tfx_GetInstanceBufferByLayer(tfx_stage pm, tfxU32 layer) {
 	tfx__wait_for_stage_update(pm);
 	TFX_ASSERT(!(pm->flags & tfxStageFlags_instances_not_written));	//The last update step didn't write instances, see tfx_UpdateStageSubStep
 	tfx__tip_library_freed(pm);
-	return tfxCastBufferRef(tfx_instance_t, pm->instance_buffer) + pm->layer_start[layer];
+	return pm->instance_buffer.data + pm->layer_start[layer];
 }
 
 tfxU32 tfx_GetInstanceCount(tfx_stage pm) {
@@ -16768,7 +15155,7 @@ tfx_instance_t *tfx_GetPreviousInstanceBuffer(tfx_stage pm) {
 	TFX_ASSERT_HANDLE(pm);		//Not a valid effect manager
 	TFX_ASSERT(pm->flags & tfxStageFlags_double_buffer_sprites);	//Only kept when the stage double buffers sprites
 	tfx__wait_for_stage_update(pm);
-	return tfxCastBufferRef(tfx_instance_t, pm->previous_instance_buffer);
+	return pm->previous_instance_buffer.data;
 }
 
 tfxU32 tfx_GetPreviousInstanceCount(tfx_stage pm) {
@@ -18571,7 +16958,7 @@ void tfx__update_emitter(tfx_work_queue_t *work_queue, void *data) {
 
 	tfx_vector_t<tfx_unique_sprite_id_t> &uid_buffer = pm->unique_sprite_ids[pm->current_sprite_buffer][layer];
 	bool is_recording = (pm->flags & tfxStageFlags_recording_sprites) > 0 && (pm->flags & tfxStageFlags_using_uids) > 0;
-	tfx_buffer_t &instance_buffer = !is_recording ? pm->instance_buffer : pm->instance_buffer_for_recording[pm->current_sprite_buffer][layer];
+	tfx_vector_t<tfx_instance_t> &instance_buffer = !is_recording ? pm->instance_buffer : pm->instance_buffer_for_recording[pm->current_sprite_buffer][layer];
 	tfxU32 &effect_instance_index_point = effect_layer.sprite_index_point;
 	tfxU32 &instance_index_point = effect_layer.sprite_index_point;
 	if (ordered_effect) {
@@ -21614,6 +20001,78 @@ void tfx__spawn_particle_other_emitter_single(tfx_work_queue_t *queue, void *dat
 	}
 }
 
+tfxINTERNAL inline void tfx__apply_spawn_transform(tfx_spawn_work_entry_t *entry, const tfx_particle_emitter_state_t &emitter, tfxU32 spawn_index, float tween, float &local_position_x, float &local_position_y, float &local_position_z) {
+	tfx_vec3_t lerp_position = tfx__spawn_anchor(entry, emitter, spawn_index, tween);
+	tfx_vec3_t position_plus_handle = tfx_vec3_t(local_position_x, local_position_y, local_position_z) * entry->user_spawn_shape_scale + emitter.handle;
+	tfx_vec3_t position = tfx__rotate_vector_quaternion(&entry->user_spawn_rotation, position_plus_handle);
+	local_position_x = lerp_position.x + position.x * entry->overall_scale;
+	local_position_y = lerp_position.y + position.y * entry->overall_scale;
+	local_position_z = lerp_position.z + position.z * entry->overall_scale;
+}
+
+tfxINTERNAL inline void tfx__step_area_grid(tfx_vec3_t &grid_coords, const tfx_vec3_t &grid_points, bool clockwise, bool hollow, bool open_ends) {
+	float step_x = 1.f;
+	if (hollow && ((grid_coords.z > 0.f && grid_coords.z < grid_points.z - 1.f) || open_ends)) {
+		if (grid_coords.y != 0.f && grid_coords.y != grid_points.y - 1.f) {
+			step_x = tfxMax(grid_points.x - 1.f, 1.f);
+		}
+	}
+	if (clockwise) {
+		grid_coords.x += step_x;
+		if (grid_coords.x >= grid_points.x) {
+			grid_coords.y++;
+			grid_coords.x = 0.f;
+			if (grid_coords.y >= grid_points.y) {
+				grid_coords.z++;
+				grid_coords.y = 0.f;
+				if (grid_coords.z >= grid_points.z) {
+					grid_coords.z = 0.f;
+				}
+			}
+		}
+	} else {
+		grid_coords.x -= step_x;
+		if (grid_coords.x < 0.f) {
+			grid_coords.y--;
+			grid_coords.x = grid_points.x - 1.f;
+			if (grid_coords.y < 0.f) {
+				grid_coords.z--;
+				grid_coords.y = grid_points.y - 1.f;
+				if (grid_coords.z < 0.f) {
+					grid_coords.z = grid_points.z - 1.f;
+				}
+			}
+		}
+	}
+}
+
+tfxINTERNAL inline void tfx__sample_cuboid_face(tfx_random_t *random, tfxU32 side, bool on_grid, const tfx_vec3_t &grid_points, const tfx_vec3_t &half_size, tfx_vec3_t &out_coordinates_or_position, tfx_vec3_t &out_normal) {
+	out_normal = tfx_vec3_t(0.f, 0.f, 0.f);
+	if (side >= 6) {
+		return;
+	}
+	const tfxU32 fixed_axis = side >> 1;
+	const bool positive = (side == 1 || side == 3 || side == 4);
+	float *out_axis[3] = { &out_coordinates_or_position.x, &out_coordinates_or_position.y, &out_coordinates_or_position.z };
+	float *normal_axis[3] = { &out_normal.x, &out_normal.y, &out_normal.z };
+	const float grid_axis[3] = { grid_points.x, grid_points.y, grid_points.z };
+	const float half_axis[3] = { half_size.x, half_size.y, half_size.z };
+	for (tfxU32 axis = 0; axis != 3; ++axis) {
+		if (axis == fixed_axis) {
+			if (on_grid) {
+				*out_axis[axis] = positive ? grid_axis[axis] - 1.f : 0.f;
+			} else {
+				*out_axis[axis] = positive ? half_axis[axis] : -half_axis[axis];
+			}
+			*normal_axis[axis] = positive ? 1.f : -1.f;
+		} else if (on_grid) {
+			*out_axis[axis] = (float)tfx_RandomRangeZeroToMaxUInt(random, (tfxU32)grid_axis[axis]);
+		} else {
+			*out_axis[axis] = tfx_RandomRangeFromTo(random, -half_axis[axis], half_axis[axis]);
+		}
+	}
+}
+
 void tfx__spawn_particle_line(tfx_work_queue_t *queue, void *data) {
 	tfxPROFILE;
 	tfx_spawn_work_entry_t *entry = static_cast<tfx_spawn_work_entry_t *>(data);
@@ -21666,12 +20125,7 @@ void tfx__spawn_particle_line(tfx_work_queue_t *queue, void *data) {
 
 		//----TForm and Emission
 		if (!(emitter.state_properties.shared_flags & tfxSharedEmitterPropertyFlags_relative_position) && !(emitter.state_properties.property_flags & tfxEmitterPropertyFlags_edge_traversal)) {
-			tfx_vec3_t lerp_position = tfx__spawn_anchor(entry, emitter, i, (float)tween);
-			tfx_vec3_t position_plus_handle = tfx_vec3_t(local_position_x, local_position_y, local_position_z) * entry->user_spawn_shape_scale + emitter.handle;
-			tfx_vec3_t pos = tfx__rotate_vector_quaternion(&entry->user_spawn_rotation, position_plus_handle);
-			local_position_x = lerp_position.x + pos.x * entry->overall_scale;
-			local_position_y = lerp_position.y + pos.y * entry->overall_scale;
-			local_position_z = lerp_position.z + pos.z * entry->overall_scale;
+			tfx__apply_spawn_transform(entry, emitter, i, (float)tween, local_position_x, local_position_y, local_position_z);
 		}
 
 		tween += entry->qty_step_size;
@@ -21781,12 +20235,7 @@ void tfx__spawn_particle_bitmap(tfx_work_queue_t *queue, void *data) {
 		}
 
 		if (!relative) {
-			tfx_vec3_t lerp_position = tfx__spawn_anchor(entry, emitter, i, (float)tween);
-			tfx_vec3_t position_plus_handle = tfx_vec3_t(local_position_x, local_position_y, local_position_z) * entry->user_spawn_shape_scale + emitter.handle;
-			tfx_vec3_t position = tfx__rotate_vector_quaternion(&entry->user_spawn_rotation, position_plus_handle);
-			local_position_x = lerp_position.x + position.x * entry->overall_scale;
-			local_position_y = lerp_position.y + position.y * entry->overall_scale;
-			local_position_z = lerp_position.z + position.z * entry->overall_scale;
+			tfx__apply_spawn_transform(entry, emitter, i, (float)tween, local_position_x, local_position_y, local_position_z);
 		}
 		tween += entry->qty_step_size;
 	}
@@ -21807,6 +20256,9 @@ void tfx__spawn_particle_area(tfx_work_queue_t *queue, void *data) {
 	const float grid_segment_size_x = emitter.emitter_size.x / tfxMax(grid_points.x - 1.f, 1.f);
 	const float grid_segment_size_y = emitter.emitter_size.y / tfxMax(grid_points.y - 1.f, 1.f);
 	const float grid_segment_size_z = emitter.emitter_size.z / tfxMax(grid_points.z - 1.f, 1.f);
+	const tfxSharedEmitterFlags shared_flags = emitter.state_properties.shared_flags;
+	const bool open_ends = (emitter.state_properties.property_flags & tfxEmitterPropertyFlags_area_open_ends) != 0;
+	const bool clockwise = (shared_flags & tfxSharedEmitterPropertyFlags_grid_spawn_clockwise) != 0;
 
 	tfx_vec3_t half_emitter_size = emitter.emitter_size * .5f;
 
@@ -21819,235 +20271,50 @@ void tfx__spawn_particle_area(tfx_work_queue_t *queue, void *data) {
 
 		local_position_x = local_position_y = local_position_z = 0;
 
-		tfx_vec3_t position;
-
-		if (emitter.state_properties.shared_flags & tfxSharedEmitterPropertyFlags_spawn_on_grid) {
-
-			if (emitter.state_properties.shared_flags & tfxSharedEmitterPropertyFlags_fill_area) {
-
-				if (emitter.state_properties.shared_flags & tfxSharedEmitterPropertyFlags_grid_spawn_random) {
+		if (shared_flags & tfxSharedEmitterPropertyFlags_spawn_on_grid) {
+			const bool fill_area = (shared_flags & tfxSharedEmitterPropertyFlags_fill_area) != 0;
+			if (shared_flags & tfxSharedEmitterPropertyFlags_grid_spawn_random) {
+				if (fill_area) {
 					emitter.grid_coords.x = (float)tfx_RandomRangeZeroToMaxUInt(&random, (tfxU32)grid_points.x);
 					emitter.grid_coords.y = (float)tfx_RandomRangeZeroToMaxUInt(&random, (tfxU32)grid_points.y);
 					emitter.grid_coords.z = (float)tfx_RandomRangeZeroToMaxUInt(&random, (tfxU32)grid_points.z);
-
-					local_position_x = emitter.grid_coords.x * grid_segment_size_x - half_emitter_size.x;
-					local_position_y = emitter.grid_coords.y * grid_segment_size_y - half_emitter_size.y;
-					local_position_z = emitter.grid_coords.z * grid_segment_size_z - half_emitter_size.z;
-				}
-				else {
-					if (!(emitter.state_properties.shared_flags & tfxSharedEmitterPropertyFlags_grid_spawn_clockwise)) {
-						emitter.grid_coords.x--;
-						if (emitter.grid_coords.x < 0.f) {
-							emitter.grid_coords.y--;
-							emitter.grid_coords.x = grid_points.x - 1;
-							if (emitter.grid_coords.y < 0.f) {
-								emitter.grid_coords.z--;
-								emitter.grid_coords.y = grid_points.y - 1;
-								if (emitter.grid_coords.z < 0.f)
-									emitter.grid_coords.z = grid_points.z - 1;
-							}
-						}
-					}
-
-					local_position_x = emitter.grid_coords.x * grid_segment_size_x - half_emitter_size.x;
-					local_position_y = emitter.grid_coords.y * grid_segment_size_y - half_emitter_size.y;
-					local_position_z = emitter.grid_coords.z * grid_segment_size_z - half_emitter_size.z;
-
-					if (emitter.state_properties.shared_flags & tfxSharedEmitterPropertyFlags_grid_spawn_clockwise) {
-						emitter.grid_coords.x++;
-						if (emitter.grid_coords.x == grid_points.x) {
-							emitter.grid_coords.y++;
-							emitter.grid_coords.x = 0.f;
-							if (emitter.grid_coords.y >= grid_points.y) {
-								emitter.grid_coords.z++;
-								emitter.grid_coords.y = 0.f;
-								if (emitter.grid_coords.z >= grid_points.z)
-									emitter.grid_coords.z = 0.f;
-							}
-						}
-					}
-				}
-
-			}
-			else {
-				if (emitter.state_properties.shared_flags & tfxSharedEmitterPropertyFlags_grid_spawn_random) {
-					//Spawn on one of 6 edges of the cuboid
-					tfxU32 side = tfx_RandomRangeZeroToMaxUInt(&random, (emitter.state_properties.property_flags & tfxEmitterPropertyFlags_area_open_ends) ? (tfxU32)4 : (tfxU32)6);
+				} else {
+					tfxU32 side = tfx_RandomRangeZeroToMaxUInt(&random, open_ends ? (tfxU32)4 : (tfxU32)6);
 					tfx_vec3_t velocity_normal;
-					if (side == 0) {
-						//left side
-						emitter.grid_coords.x = 0.f;
-						emitter.grid_coords.y = (float)tfx_RandomRangeZeroToMaxUInt(&random, (tfxU32)grid_points.y);
-						emitter.grid_coords.z = (float)tfx_RandomRangeZeroToMaxUInt(&random, (tfxU32)grid_points.z);
-						velocity_normal.x = -1.f;
-					}
-					else if (side == 1) {
-						//right side
-						emitter.grid_coords.x = grid_points.x - 1;
-						emitter.grid_coords.y = (float)tfx_RandomRangeZeroToMaxUInt(&random, (tfxU32)grid_points.y);
-						emitter.grid_coords.z = (float)tfx_RandomRangeZeroToMaxUInt(&random, (tfxU32)grid_points.z);
-						velocity_normal.x = 1.f;
-					}
-					else if (side == 2) {
-						//top side
-						emitter.grid_coords.x = (float)tfx_RandomRangeZeroToMaxUInt(&random, (tfxU32)grid_points.x);
-						emitter.grid_coords.y = 0.f;
-						emitter.grid_coords.z = (float)tfx_RandomRangeZeroToMaxUInt(&random, (tfxU32)grid_points.z);
-						velocity_normal.y = -1.f;
-					}
-					else if (side == 3) {
-						//bottom side
-						emitter.grid_coords.x = (float)tfx_RandomRangeZeroToMaxUInt(&random, (tfxU32)grid_points.x);
-						emitter.grid_coords.y = grid_points.y - 1;
-						emitter.grid_coords.z = (float)tfx_RandomRangeZeroToMaxUInt(&random, (tfxU32)grid_points.z);
-						velocity_normal.y = 1.f;
-					}
-					else if (side == 4) {
-						//End far
-						emitter.grid_coords.x = (float)tfx_RandomRangeZeroToMaxUInt(&random, (tfxU32)grid_points.x);
-						emitter.grid_coords.y = (float)tfx_RandomRangeZeroToMaxUInt(&random, (tfxU32)grid_points.y);
-						emitter.grid_coords.z = grid_points.z - 1;
-						velocity_normal.z = 1.f;
-					}
-					else if (side == 5) {
-						//End near
-						emitter.grid_coords.x = (float)tfx_RandomRangeZeroToMaxUInt(&random, (tfxU32)grid_points.x);
-						emitter.grid_coords.y = (float)tfx_RandomRangeZeroToMaxUInt(&random, (tfxU32)grid_points.y);
-						emitter.grid_coords.z = 0.f;
-						velocity_normal.z = -1.f;
-					}
+					tfx__sample_cuboid_face(&random, side, true, grid_points, half_emitter_size, emitter.grid_coords, velocity_normal);
 					velocity_normal_packed = tfx__pack10bit_unsigned(&velocity_normal);
-					local_position_x = emitter.grid_coords.x * grid_segment_size_x - half_emitter_size.x;
-					local_position_y = emitter.grid_coords.y * grid_segment_size_y - half_emitter_size.y;
-					local_position_z = emitter.grid_coords.z * grid_segment_size_z - half_emitter_size.z;
 				}
-				else {
+				local_position_x = emitter.grid_coords.x * grid_segment_size_x - half_emitter_size.x;
+				local_position_y = emitter.grid_coords.y * grid_segment_size_y - half_emitter_size.y;
+				local_position_z = emitter.grid_coords.z * grid_segment_size_z - half_emitter_size.z;
+			} else {
+				if (!clockwise) {
+					tfx__step_area_grid(emitter.grid_coords, grid_points, false, !fill_area, open_ends);
+				}
+				local_position_x = emitter.grid_coords.x * grid_segment_size_x - half_emitter_size.x;
+				local_position_y = emitter.grid_coords.y * grid_segment_size_y - half_emitter_size.y;
+				local_position_z = emitter.grid_coords.z * grid_segment_size_z - half_emitter_size.z;
+				if (!fill_area) {
 					tfx_vec3_t velocity_normal;
-					if (!(emitter.state_properties.shared_flags & tfxSharedEmitterPropertyFlags_grid_spawn_clockwise)) {
-						if ((emitter.grid_coords.z > 0 && emitter.grid_coords.z < grid_points.z - 1) || emitter.state_properties.property_flags & tfxEmitterPropertyFlags_area_open_ends) {
-							emitter.grid_coords.x -= emitter.grid_coords.y == 0 || emitter.grid_coords.y == grid_points.y - 1 ? 1.f : grid_points.x - 1;
-							if (emitter.grid_coords.x < 0.f) {
-								emitter.grid_coords.y--;
-								emitter.grid_coords.x = grid_points.x - 1;
-								if (emitter.grid_coords.y < 0.f) {
-									emitter.grid_coords.z--;
-									emitter.grid_coords.y = grid_points.y - 1;
-									if (emitter.grid_coords.z < 0.f)
-										emitter.grid_coords.z = grid_points.z - 1;
-								}
-							}
-						}
-						else {
-							emitter.grid_coords.x--;
-							if (emitter.grid_coords.x < 0.f) {
-								emitter.grid_coords.y--;
-								emitter.grid_coords.x = grid_points.x - 1;
-								if (emitter.grid_coords.y < 0.f) {
-									emitter.grid_coords.z--;
-									emitter.grid_coords.y = grid_points.y - 1;
-									if (emitter.grid_coords.z < 0.f)
-										emitter.grid_coords.z = grid_points.z - 1;
-								}
-							}
-						}
-					}
-
-					local_position_x = emitter.grid_coords.x * grid_segment_size_x - half_emitter_size.x;
-					local_position_y = emitter.grid_coords.y * grid_segment_size_y - half_emitter_size.y;
-					local_position_z = emitter.grid_coords.z * grid_segment_size_z - half_emitter_size.z;
-
 					velocity_normal.x = emitter.grid_coords.x == 0 ? -1.f : (emitter.grid_coords.x == grid_points.x - 1 ? 1.f : 0.f);
 					velocity_normal.y = emitter.grid_coords.y == 0 ? -1.f : (emitter.grid_coords.y == grid_points.y - 1 ? 1.f : 0.f);
 					velocity_normal.z = emitter.grid_coords.z == 0 ? -1.f : (emitter.grid_coords.z == grid_points.z - 1 ? 1.f : 0.f);
-
 					velocity_normal_packed = tfx__pack10bit_unsigned(&velocity_normal);
-
-					if (emitter.state_properties.shared_flags & tfxSharedEmitterPropertyFlags_grid_spawn_clockwise) {
-						if ((emitter.grid_coords.z > 0 && emitter.grid_coords.z < grid_points.z - 1) || emitter.state_properties.property_flags & tfxEmitterPropertyFlags_area_open_ends) {
-							emitter.grid_coords.x += emitter.grid_coords.y == 0 || emitter.grid_coords.y == grid_points.y - 1 ? 1.f : grid_points.x - 1;
-							if (emitter.grid_coords.x >= grid_points.x) {
-								emitter.grid_coords.y++;
-								emitter.grid_coords.x = 0.f;
-								if (emitter.grid_coords.y >= grid_points.y) {
-									emitter.grid_coords.z++;
-									emitter.grid_coords.y = 0.f;
-									if (emitter.grid_coords.z >= grid_points.z) {
-										emitter.grid_coords.z = 0.f;
-									}
-								}
-							}
-						}
-						else {
-							emitter.grid_coords.x++;
-							if (emitter.grid_coords.x == grid_points.x) {
-								emitter.grid_coords.y++;
-								emitter.grid_coords.x = 0.f;
-								if (emitter.grid_coords.y >= grid_points.y) {
-									emitter.grid_coords.z++;
-									emitter.grid_coords.y = 0.f;
-									if (emitter.grid_coords.z >= grid_points.z) {
-										emitter.grid_coords.z = 0.f;
-									}
-								}
-							}
-						}
-					}
 				}
-
+				if (clockwise) {
+					tfx__step_area_grid(emitter.grid_coords, grid_points, true, !fill_area, open_ends);
+				}
 			}
-		}
-		else {
-			if (emitter.state_properties.shared_flags & tfxSharedEmitterPropertyFlags_fill_area) {
+		} else {
+			tfx_vec3_t position;
+			if (shared_flags & tfxSharedEmitterPropertyFlags_fill_area) {
 				position.x = tfx_RandomRangeFromTo(&random, -half_emitter_size.x, half_emitter_size.x);
 				position.y = tfx_RandomRangeFromTo(&random, -half_emitter_size.y, half_emitter_size.y);
 				position.z = tfx_RandomRangeFromTo(&random, -half_emitter_size.z, half_emitter_size.z);
-			}
-			else {
+			} else {
 				tfx_vec3_t velocity_normal;
-				//Spawn on one of 6 edges of the cuboid
-				tfxU32 side = tfx_RandomRangeZeroToMaxUInt(&random, (emitter.state_properties.property_flags & tfxEmitterPropertyFlags_area_open_ends) ? (tfxU32)4 : (tfxU32)6);
-				if (side == 0) {
-					//left side
-					position.x = -half_emitter_size.x;
-					position.y = tfx_RandomRangeFromTo(&random, -half_emitter_size.y, half_emitter_size.y);
-					position.z = tfx_RandomRangeFromTo(&random, -half_emitter_size.z, half_emitter_size.z);
-					velocity_normal.x = -1.f;
-				}
-				else if (side == 1) {
-					//right side
-					position.x = half_emitter_size.x;
-					position.y = tfx_RandomRangeFromTo(&random, -half_emitter_size.y, half_emitter_size.y);
-					position.z = tfx_RandomRangeFromTo(&random, -half_emitter_size.z, half_emitter_size.z);
-					velocity_normal.x = 1.f;
-				}
-				else if (side == 2) {
-					//top side
-					position.x = tfx_RandomRangeFromTo(&random, -half_emitter_size.x, half_emitter_size.x);
-					position.y = -half_emitter_size.y;
-					position.z = tfx_RandomRangeFromTo(&random, -half_emitter_size.z, half_emitter_size.z);
-					velocity_normal.y = -1.f;
-				}
-				else if (side == 3) {
-					//bottom side
-					position.x = tfx_RandomRangeFromTo(&random, -half_emitter_size.x, half_emitter_size.x);
-					position.y = half_emitter_size.y;
-					position.z = tfx_RandomRangeFromTo(&random, -half_emitter_size.z, half_emitter_size.z);
-					velocity_normal.y = 1.f;
-				}
-				else if (side == 4) {
-					//End far
-					position.x = tfx_RandomRangeFromTo(&random, -half_emitter_size.x, half_emitter_size.x);
-					position.y = tfx_RandomRangeFromTo(&random, -half_emitter_size.y, half_emitter_size.y);
-					position.z = half_emitter_size.z;
-					velocity_normal.z = 1.f;
-				}
-				else if (side == 5) {
-					//End near
-					position.x = tfx_RandomRangeFromTo(&random, -half_emitter_size.x, half_emitter_size.x);
-					position.y = tfx_RandomRangeFromTo(&random, -half_emitter_size.y, half_emitter_size.y);
-					position.z = -half_emitter_size.z;
-					velocity_normal.z = -1.f;
-				}
+				tfxU32 side = tfx_RandomRangeZeroToMaxUInt(&random, open_ends ? (tfxU32)4 : (tfxU32)6);
+				tfx__sample_cuboid_face(&random, side, false, grid_points, half_emitter_size, position, velocity_normal);
 				velocity_normal_packed = tfx__pack10bit_unsigned(&velocity_normal);
 			}
 
@@ -22057,18 +20324,12 @@ void tfx__spawn_particle_area(tfx_work_queue_t *queue, void *data) {
 		}
 
 		//----TForm and Emission
-		if (!(emitter.state_properties.shared_flags & tfxSharedEmitterPropertyFlags_relative_position)) {
-			tfx_vec3_t lerp_position = tfx__spawn_anchor(entry, emitter, i, (float)tween);
-			tfx_vec3_t position_plus_handle = tfx_vec3_t(local_position_x, local_position_y, local_position_z) * entry->user_spawn_shape_scale + emitter.handle;
-			tfx_vec3_t pos = tfx__rotate_vector_quaternion(&entry->user_spawn_rotation, position_plus_handle);
-			local_position_x = lerp_position.x + pos.x * entry->overall_scale;
-			local_position_y = lerp_position.y + pos.y * entry->overall_scale;
-			local_position_z = lerp_position.z + pos.z * entry->overall_scale;
+		if (!(shared_flags & tfxSharedEmitterPropertyFlags_relative_position)) {
+			tfx__apply_spawn_transform(entry, emitter, i, (float)tween, local_position_x, local_position_y, local_position_z);
 		}
 
 		tween += entry->qty_step_size;
 	}
-
 }
 
 void tfx__spawn_particle_ellipsoid(tfx_work_queue_t *queue, void *data) {
@@ -22149,12 +20410,7 @@ void tfx__spawn_particle_ellipsoid(tfx_work_queue_t *queue, void *data) {
 
 		//----TForm and Emission
 		if (!(emitter.state_properties.shared_flags & tfxSharedEmitterPropertyFlags_relative_position)) {
-			tfx_vec3_t lerp_position = tfx__spawn_anchor(entry, emitter, i, (float)tween);
-			tfx_vec3_t position_plus_handle = tfx_vec3_t(local_position_x, local_position_y, local_position_z) * entry->user_spawn_shape_scale + emitter.handle;
-			tfx_vec3_t pos = tfx__rotate_vector_quaternion(&entry->user_spawn_rotation, position_plus_handle);
-			local_position_x = lerp_position.x + pos.x * entry->overall_scale;
-			local_position_y = lerp_position.y + pos.y * entry->overall_scale;
-			local_position_z = lerp_position.z + pos.z * entry->overall_scale;
+			tfx__apply_spawn_transform(entry, emitter, i, (float)tween, local_position_x, local_position_y, local_position_z);
 		}
 
 		tween += entry->qty_step_size;
@@ -22242,28 +20498,26 @@ void tfx__spawn_particle_disc(tfx_work_queue_t *queue, void *data) {
 
 		//----TForm and Emission
 		if (!(emitter.state_properties.shared_flags & tfxSharedEmitterPropertyFlags_relative_position)) {
-			tfx_vec3_t lerp_position = tfx__spawn_anchor(entry, emitter, i, (float)tween);
-			tfx_vec3_t position_plus_handle = tfx_vec3_t(local_position_x, local_position_y, local_position_z) * entry->user_spawn_shape_scale + emitter.handle;
-			tfx_vec3_t pos = tfx__rotate_vector_quaternion(&entry->user_spawn_rotation, position_plus_handle);
-			local_position_x = lerp_position.x + pos.x * entry->overall_scale;
-			local_position_y = lerp_position.y + pos.y * entry->overall_scale;
-			local_position_z = lerp_position.z + pos.z * entry->overall_scale;
+			tfx__apply_spawn_transform(entry, emitter, i, (float)tween, local_position_x, local_position_y, local_position_z);
 		}
 
 		tween += entry->qty_step_size;
 	}
 
 }
-void tfx__spawn_particle_icosphere(tfx_work_queue_t *queue, void *data) {
+template <bool random_point>
+tfxINTERNAL inline void tfx__spawn_particle_icosphere_points(tfx_work_queue_t *queue, void *data) {
 	tfxPROFILE;
 	tfx_spawn_work_entry_t *entry = static_cast<tfx_spawn_work_entry_t *>(data);
 	tfx_random_t random = entry->random;
 	double tween = entry->tween;
 	tfx_stage_t &pm = *entry->pm;
 	tfx_particle_emitter_state_t &emitter = pm.emitters[entry->emitter_index];
-	tfx_AlterRandomSeedU32(&random, 17 + emitter.seed_index);
+	tfx_AlterRandomSeedU32(&random, (random_point ? 18 : 17) + emitter.seed_index);
 	tfx_vec3_t half_emitter_size = emitter.emitter_size * .5f;
 	tfxU32 sub_division = tfx__Min((tfxU32)entry->shared_properties->grid_points.x, 5);
+	const tfx_vec3_t *points = tfxIcospherePoints[sub_division].data;
+	const tfxU32 point_count = tfxIcospherePoints[sub_division].current_size;
 
 	for (tfxU32 i = 0; i != entry->amount_to_spawn; ++i) {
 		tfxU32 index = tfx__get_circular_index(&pm.particle_array_buffers[emitter.particles_index], entry->spawn_start_index + i);
@@ -22271,28 +20525,34 @@ void tfx__spawn_particle_icosphere(tfx_work_queue_t *queue, void *data) {
 		float &local_position_y = entry->particle_data->position_y[index];
 		float &local_position_z = entry->particle_data->position_z[index];
 
-		local_position_x = local_position_y = local_position_z = 0;
-
-		if (emitter.grid_coords.x >= tfxIcospherePoints[sub_division].current_size) {
-			emitter.grid_coords.x = 0;
+		tfxU32 point_index;
+		if (random_point) {
+			point_index = tfx_RandomRangeZeroToMaxUInt(&random, point_count);
+		} else {
+			if (emitter.grid_coords.x >= point_count) {
+				emitter.grid_coords.x = 0.f;
+			}
+			point_index = (tfxU32)emitter.grid_coords.x;
+			emitter.grid_coords.x++;
 		}
-		local_position_x = tfxIcospherePoints[sub_division][(tfxU32)emitter.grid_coords.x].x * half_emitter_size.x;
-		local_position_y = tfxIcospherePoints[sub_division][(tfxU32)emitter.grid_coords.x].y * half_emitter_size.y;
-		local_position_z = tfxIcospherePoints[sub_division][(tfxU32)emitter.grid_coords.x].z * half_emitter_size.z;
-		emitter.grid_coords.x++;
+		local_position_x = points[point_index].x * half_emitter_size.x;
+		local_position_y = points[point_index].y * half_emitter_size.y;
+		local_position_z = points[point_index].z * half_emitter_size.z;
 
 		if (!(emitter.state_properties.shared_flags & tfxSharedEmitterPropertyFlags_relative_position)) {
-			tfx_vec3_t lerp_position = tfx__spawn_anchor(entry, emitter, i, (float)tween);
-			tfx_vec3_t position_plus_handle = tfx_vec3_t(local_position_x, local_position_y, local_position_z) * entry->user_spawn_shape_scale + emitter.handle;
-			tfx_vec3_t pos = tfx__rotate_vector_quaternion(&entry->user_spawn_rotation, position_plus_handle);
-			local_position_x = lerp_position.x + pos.x * entry->overall_scale;
-			local_position_y = lerp_position.y + pos.y * entry->overall_scale;
-			local_position_z = lerp_position.z + pos.z * entry->overall_scale;
+			tfx__apply_spawn_transform(entry, emitter, i, (float)tween, local_position_x, local_position_y, local_position_z);
 		}
 
 		tween += entry->qty_step_size;
 	}
+}
 
+void tfx__spawn_particle_icosphere(tfx_work_queue_t *queue, void *data) {
+	tfx__spawn_particle_icosphere_points<false>(queue, data);
+}
+
+void tfx__spawn_particle_icosphere_random(tfx_work_queue_t *queue, void *data) {
+	tfx__spawn_particle_icosphere_points<true>(queue, data);
 }
 
 void tfx__spawn_particle_path_start(tfx_work_queue_t *queue, void *data) {
@@ -22989,43 +21249,6 @@ void tfx__spawn_static_ribbons(tfxU32 ribbon_emitter_index, tfx_work_queue_t *qu
 	}
 }
 
-void tfx__spawn_particle_icosphere_random(tfx_work_queue_t *queue, void *data) {
-	tfxPROFILE;
-	tfx_spawn_work_entry_t *entry = static_cast<tfx_spawn_work_entry_t *>(data);
-	tfx_random_t random = entry->random;
-	double tween = entry->tween;
-	tfx_stage_t &pm = *entry->pm;
-	tfx_particle_emitter_state_t &emitter = pm.emitters[entry->emitter_index];
-	tfx_AlterRandomSeedU32(&random, 18 + emitter.seed_index);
-	tfxU32 sub_division = tfx__Min((tfxU32)entry->shared_properties->grid_points.x, 5);
-
-	for (tfxU32 i = 0; i != entry->amount_to_spawn; ++i) {
-		tfxU32 index = tfx__get_circular_index(&pm.particle_array_buffers[emitter.particles_index], entry->spawn_start_index + i);
-		float &local_position_x = entry->particle_data->position_x[index];
-		float &local_position_y = entry->particle_data->position_y[index];
-		float &local_position_z = entry->particle_data->position_z[index];
-
-		local_position_x = local_position_y = local_position_z = 0;
-
-		tfx_vec3_t half_emitter_size = emitter.emitter_size * .5f;
-		int ico_point = tfx_RandomRangeZeroToMaxUInt(&random, tfxIcospherePoints[sub_division].current_size);
-		local_position_x = tfxIcospherePoints[sub_division][ico_point].x * half_emitter_size.x;
-		local_position_y = tfxIcospherePoints[sub_division][ico_point].y * half_emitter_size.y;
-		local_position_z = tfxIcospherePoints[sub_division][ico_point].z * half_emitter_size.z;
-		if (!(emitter.state_properties.shared_flags & tfxSharedEmitterPropertyFlags_relative_position)) {
-			tfx_vec3_t lerp_position = tfx__spawn_anchor(entry, emitter, i, (float)tween);
-			tfx_vec3_t position_plus_handle = tfx_vec3_t(local_position_x, local_position_y, local_position_z) * entry->user_spawn_shape_scale + emitter.handle;
-			tfx_vec3_t pos = tfx__rotate_vector_quaternion(&entry->user_spawn_rotation, position_plus_handle);
-			local_position_x = lerp_position.x + pos.x * entry->overall_scale;
-			local_position_y = lerp_position.y + pos.y * entry->overall_scale;
-			local_position_z = lerp_position.z + pos.z * entry->overall_scale;
-		}
-
-		tween += entry->qty_step_size;
-	}
-
-}
-
 void tfx__spawn_particle_cylinder(tfx_work_queue_t *queue, void *data) {
 	tfxPROFILE;
 	tfx_spawn_work_entry_t *entry = static_cast<tfx_spawn_work_entry_t *>(data);
@@ -23112,12 +21335,7 @@ void tfx__spawn_particle_cylinder(tfx_work_queue_t *queue, void *data) {
 
 		//----TForm and Emission
 		if (!(emitter.state_properties.shared_flags & tfxSharedEmitterPropertyFlags_relative_position)) {
-			tfx_vec3_t lerp_position = tfx__spawn_anchor(entry, emitter, i, (float)tween);
-			tfx_vec3_t position_plus_handle = tfx_vec3_t(local_position_x, local_position_y, local_position_z) * entry->user_spawn_shape_scale + emitter.handle;
-			tfx_vec3_t pos = tfx__rotate_vector_quaternion(&entry->user_spawn_rotation, position_plus_handle);
-			local_position_x = lerp_position.x + pos.x * entry->overall_scale;
-			local_position_y = lerp_position.y + pos.y * entry->overall_scale;
-			local_position_z = lerp_position.z + pos.z * entry->overall_scale;
+			tfx__apply_spawn_transform(entry, emitter, i, (float)tween, local_position_x, local_position_y, local_position_z);
 		}
 
 		tween += entry->qty_step_size;
@@ -26021,9 +24239,11 @@ tfx_context tfx_InitialiseTimelineFXMemory(size_t memory_pool_size, const tfx_al
 	tfxStore->animation_managers.init();
 	tfxStore->tips_shown.init();
 	tfx__sync_init(&tfxStore->tips_mutex);
-	tfxStore->gpu_graph_data = tfxCreateBuffer(sizeof(tfx_gpu_graph_data_t), 16);
+	tfxStore->gpu_graph_data.init();
+	tfxStore->gpu_graph_data.set_alignment(16);
 	tfxStore->global_gpu_shapes = tfx_CreateGPUShapesList();
 	tfx__hash_initialise(&tfxStore->hasher, 0);
+	tfx__initialise_property_lookup();
 	return context;
 }
 
@@ -26332,6 +24552,7 @@ void tfx_EndTimelineFX() {
 	}
 	tfxStore->libraries.FreeAll();
 	tfxStore->graph_indexes.FreeAll();
+	tfxStore->property_lookup.FreeAll();
 	tfxStore->tips_shown.FreeAll();
 	tfx__sync_cleanup(&tfxStore->tips_mutex);
 	tfxStore->data_types.names_and_types.FreeAll();
@@ -26686,7 +24907,6 @@ tfx_stage_info_t tfx_CreateStageInfo(tfx_stage_setup setup) {
 }
 
 void tfx__init_common_stage(tfx_stage pm, tfxU32 max_particles, unsigned int effects_limit, bool double_buffered_sprites, bool dynamic_sprite_allocation, tfxU32 mt_batch_size) {
-	pm->lookup_mode = tfxFast;
 	pm->current_ebuff = 0;
 	pm->current_ribbon_count = 0;
 	pm->current_particle_count = 0;
@@ -26785,9 +25005,11 @@ tfx_stage tfx_CreateStage(tfx_stage_info_t info) {
 	tfx__init_gpu_pool(pm);
 
 	tfxU32 instance_capacity = tfxMax((info.max_particles / tfxDataWidth + 1) * tfxDataWidth, 8);
-	pm->instance_buffer = tfxCreateBuffer(sizeof(tfx_instance_t), 16);
+	pm->instance_buffer.init();
+	pm->instance_buffer.set_alignment(16);
 	pm->instance_buffer.reserve(instance_capacity);
-	pm->previous_instance_buffer = tfxCreateBuffer(sizeof(tfx_instance_t), 16);
+	pm->previous_instance_buffer.init();
+	pm->previous_instance_buffer.set_alignment(16);
 	if (info.double_buffer_sprites) {
 		pm->previous_instance_buffer.reserve(instance_capacity);
 	}
@@ -27438,7 +25660,7 @@ tfxAPI tfx_instance_t *tfx_GetEffectInstanceBuffer(tfx_stage pm, tfxEffectID eff
 	TFX_ASSERT(layer < tfxLAYERS);
 	const tfx_effect_layer_t *effect_layer = tfx__find_effect_layer(pm->effects[tfx__effect_slot(effect_index)].instance_data, layer);
 	*sprite_count = effect_layer ? effect_layer->sprite_index_point : 0;
-	return &tfxCastBufferRef(tfx_instance_t, pm->instance_buffer)[pm->layer_start[layer] + (effect_layer ? effect_layer->layer_offset : 0)];
+	return &pm->instance_buffer.data[pm->layer_start[layer] + (effect_layer ? effect_layer->layer_offset : 0)];
 }
 
 bool tfx_GetNextInstanceBuffer(tfx_stage pm, tfxU32 layer, tfx_instance_t **instances, tfx_effect_instance_data_t **instance_data, tfxU32 *instance_count) {
@@ -27457,7 +25679,7 @@ bool tfx_GetNextInstanceBuffer(tfx_stage pm, tfxU32 layer, tfx_instance_t **inst
 	tfx_effect_instance_data_t &data = pm->effects[effect_index.index].instance_data;
 	const tfx_effect_layer_t *effect_layer = tfx__find_effect_layer(data, layer);
 	*instance_count = effect_layer ? effect_layer->sprite_index_point : 0;
-	*instances = &tfxCastBufferRef(tfx_instance_t, pm->instance_buffer)[pm->layer_start[layer] + (effect_layer ? effect_layer->layer_offset : 0)];
+	*instances = &pm->instance_buffer.data[pm->layer_start[layer] + (effect_layer ? effect_layer->layer_offset : 0)];
 	*instance_data = &data;
 	return true;
 }

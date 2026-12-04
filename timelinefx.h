@@ -38,7 +38,6 @@
 #endif
 #define TFX_THREAD_SAFE
 //#define TFX_EXTRA_DEBUGGING
-#define SSE41		//Steam survey currently has this at 99.83% coverage 12 April 2025. I will probably make this the minimum requirement
 
 //The most layers a library can define. Define it lower to shrink a stage's per layer arrays, but never above 64
 #ifndef tfxLAYERS
@@ -149,12 +148,9 @@ All functions in the library will be marked this way for clarity and naturally t
 
 //type defs
 typedef uint16_t tfxU16;
-typedef unsigned short tfxHalf;
 typedef uint32_t tfxU32;
 typedef uint32_t tfxIndex;
 typedef unsigned char tfxU8;
-typedef unsigned int tfxEmitterID;
-typedef int32_t tfxS32;
 typedef uint64_t tfxU64;
 typedef int64_t tfxS64;
 typedef tfxU32 tfxEffectID;
@@ -164,24 +160,6 @@ typedef tfxU64 tfxSpawnLocationID;
 #define tfxINVALID_SPAWN_LOCATION 0xFFFFFFFFFFFFFFFFull
 typedef tfxU64 tfxKey;
 typedef tfxU32 tfxParticleID;
-typedef short tfxShort;
-typedef unsigned short tfxUShort;
-
-typedef struct tfx_float16x4_s {
-	union {
-		struct {
-			tfxU16 x : 16;
-			tfxU16 y : 16;
-			tfxU16 z : 16;
-			tfxU16 w : 16;
-		};
-		struct {
-			tfxU32 xy : 32;
-			tfxU32 zw : 32;
-		};
-		struct { tfxU64 packed; };
-	};
-} tfx_float16x4_t;
 
 //Two signed 16 bit values, which tfx_instance_t scales into its size and intensity fields
 typedef struct tfx_int16x2_s {
@@ -726,7 +704,6 @@ typedef struct tfx_ribbon_buffer_info_s {
 	tfxU32 indices_per_segment;  
 	tfxU32 total_segments; 
 	tfxU32 index_count; 
-	tfxKey pipeline_index;
 } tfx_ribbon_buffer_info_t;
 
 //Configures a stage on creation. The defaults below are what tfx_CreateStageInfo sets
@@ -1281,11 +1258,9 @@ typedef struct tfx_animation_buffer_metrics_s {
 	size_t instances_size_in_bytes;
 	tfxU32 total_sprites_to_draw;
 	//Ribbon Metrics
-	size_t ribbon_data_size;
 	tfxU32 ribbon_offsets_size;
 	tfxU32 ribbon_offsets_size_in_bytes;
 	tfxU32 total_ribbons_to_draw;
-	size_t ribbon_segment_data_size;
 }tfx_animation_buffer_metrics_t;
 
 //This can be sent as a push constant to the gpu
@@ -3250,16 +3225,6 @@ and don't interpolate, you don't need it.
 * @returns                     The interpolation factor, 0 to 1. 1 before the first update and after an update of 0
 */
 tfxAPI float tfx_GetStageInterpolation(tfx_stage stage, float alpha, float tick_length);
-
-/*
-Get the image pointer for a sprite. Use this when rendering particles in your renderer. The pointer that is returned will be the pointer that you set in your shape loader function
-used when loading an effect library. Generally you shouldn't need to use this function, simply copy the whole instance buffer in the stage to your staging buffer to be
-copied to the gpu in one go.
-* @param stage                 A pointer to an initialised tfx_stage_t. 
-* @param property_indexes    The value in the instance_data->property_indexs[i] when iterating over the instance_data in your render function
-  @returns                    void* pointer to the image
-*/
-tfxAPI void *tfx_GetSpriteImagePointer(tfx_stage stage, tfxU32 property_indexes);
 
 /*
 Get the total number of instances ready for rendering in the stage.

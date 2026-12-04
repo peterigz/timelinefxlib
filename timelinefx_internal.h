@@ -120,8 +120,6 @@ if (!tfx__valid_animation_id(animation_manager, animation_id)) { \
 } \
 } while (0)
 
-#define TFX_DEPRECATED assert(0 && "Function is deprecated");
-
 #define TFX_ASSERT_INIT(magic) TFX_ASSERT(magic == tfxSTRUCT_IDENTIFIER)
 #define TFX_ASSERT_HANDLE(handle) TFX_ASSERT(handle && (*((int*)handle) & 0xFFFF) == tfxSTRUCT_IDENTIFIER)
 #define TFX_VALID_IDENTIFIER(handle) (handle && (*((int*)handle) & 0xFFFF) == tfxSTRUCT_IDENTIFIER)
@@ -1631,20 +1629,15 @@ tfx_allocator *tfxGetAllocator();
 //--------------------------------------------------------------
 //Macros
 
-#define tfxTWO63 0x8000000000000000u 
-#define tfxTWO64f 1.8446744073709552E19		//tfxTWO63 * 2
+#define tfxTWO64f 1.8446744073709552E19		//2^64
 #define tfxPI 3.14159265359f
 #define tfxHALFPI 1.570796f
 #define tfxPI2 6.283185307f 
-#define tfxINVTWOPI 0.1591549f
-#define tfxTHREEHALFPI 4.7123889f
 #define tfxGOLDEN_ANGLE 2.39996323f			//pi * (3 - sqrt(5))
 #define tfxQUARTERPI 0.7853982f
 #define tfx720Radians 12.56638f
 #define tfx360Radians 6.28319f
-#define tfx180Radians 3.14159f
 #define tfx90Radians 1.5708f
-#define tfx270Radians 4.71239f
 #define tfxNL u8"\n"
 #define tfxOSCILLATOR_SIN(t, frequency, amplitude) 0.5f + sinf((t) * (frequency) * 6.28318f) * (amplitude)
 #define tfxOSCILLATOR_WIDE_SIN(t, frequency, amplitude) tfxWideAdd(tfxWIDEHALF.m, tfxWideMul(tfxWideSin(tfxWideMul(tfxWideMul(t, frequency), tfxWIDEPI2.m)), amplitude))
@@ -1669,7 +1662,6 @@ tfx_allocator *tfxGetAllocator();
 #define tfxSPAWN_LOCATION_SLOT_MASK ((1u << tfxSPAWN_LOCATION_SLOT_BITS) - 1)
 #define tfxEFFECT_SLOT_BITS 16
 #define tfxEFFECT_SLOT_MASK ((1u << tfxEFFECT_SLOT_BITS) - 1)
-#define tfxUNINIT_MAGIC 0xDEADBEEF
 #define tfxSTRUCT_IDENTIFIER 0x71F8
 #define tfxINIT_MAGIC(struct_type) (struct_type | tfxSTRUCT_IDENTIFIER);
 
@@ -1895,8 +1887,6 @@ tfxAPI tfxKey tfx_Hash(tfx_hasher_t *hasher, const void *input, tfxU64 length, t
 //Section: SIMD_defines
 //----------------------------------------------------------
 
-#define tfx128SetConst(value) {value, value, value, value}
-
 //Half float conversion on x86 needs the F16C instruction set. MSVC exposes the intrinsics from immintrin.h
 //regardless of the /arch setting, but gcc and clang refuse to compile them unless the target actually enables
 //F16C (-mf16c, or anything that implies it such as -march=native on a modern cpu). Rather than force every
@@ -1977,24 +1967,6 @@ tfxINTERNAL inline __m128 tfx__cvtph_ps_soft(__m128i halves) {
 	__m128i magnitude_bits = _mm_or_si128(_mm_castps_si128(magnitude), _mm_and_si128(infinity_or_nan, _mm_set1_epi32(0x7f800000)));
 	return _mm_castsi128_ps(_mm_or_si128(magnitude_bits, sign_bits));
 }
-
-#ifdef tfxUSEAVX
-tfxINTERNAL inline __m128i tfx__cvtps_ph256_scalar(__m256 floats) {
-	float unpacked[8];
-	tfxU16 halves[8];
-	_mm256_storeu_ps(unpacked, floats);
-	for (tfxU32 index = 0; index != 8; ++index) {
-		halves[index] = tfx__float_to_half_scalar(unpacked[index]);
-	}
-	return _mm_loadu_si128((const __m128i *)halves);
-}
-
-tfxINTERNAL inline __m256 tfx__cvtph_ps256_soft(__m128i halves) {
-	__m128 low_floats = tfx__cvtph_ps_soft(halves);
-	__m128 high_floats = tfx__cvtph_ps_soft(_mm_srli_si128(halves, 8));
-	return _mm256_set_m128(high_floats, low_floats);
-}
-#endif
 #endif
 
 //Define tfxUSEAVX if you want to compile and use AVX simd operations for updating particles, otherwise SSE will be
@@ -2008,26 +1980,9 @@ typedef __m256i tfxWideIntLoader;
 #define tfxWideLoad _mm256_load_ps
 #define tfxWideLoadi _mm256_load_si256
 #define tfx128Set _mm_set_ps
-#define tfx128Seti _mm_set_epi32
-#define tfxWideLoadHalfs(mem_address) _mm_load_si128((tfx128i*)mem_address)
-#define tfxWideStoreHalfs _mm_store_si128
-#define tfx128SetSingle _mm_set_ps1
-#define tfx128SetSinglei _mm_set1_epi32
-#define tfx128Load64bytes _mm_loadl_epi64 
-#define tfx128UnpackLo8 _mm_unpacklo_epi8
-#define tfx128UnpackLo16 _mm_unpacklo_epi16
-#define tfx128UnpackHi16 _mm_unpackhi_epi16
-#define tfx128SetZeroi _mm_setzero_si128()
-#define tfx128Packus32 _mm_packus_epi32
-#define tfx128Packus16 _mm_packus_epi16
-#define tfx128Convert32 _mm_cvtsi128_si32
 #define tfxWideSet _mm256_set_ps
 #define tfxWideSetSingle _mm256_set1_ps
-#define tfxWideSeti _mm256_set_epi32
 #define tfxWideSetSinglei _mm256_set1_epi32
-#define tfxWideSet128i _mm256_set_m128i
-#define tfxWideExtract128i _mm256_extractf128_si256
-#define tfxWideBlend _mm256_blend_ps
 #define tfxWideBlendv _mm256_blendv_ps
 #define tfxWideAdd _mm256_add_ps
 #define tfxWideSub _mm256_sub_ps
@@ -2045,7 +2000,6 @@ typedef __m256i tfxWideIntLoader;
 #define tfxWideMuli _mm256_mullo_epi32
 #define tfxWideSqrt _mm256_sqrt_ps
 #define tfxWideRSqrt _mm256_rsqrt_ps
-#define tfxWideMoveMaski _mm256_movemask_epi8
 #define tfxWideMoveMask _mm256_movemask_ps
 #define tfxWideShiftRight _mm256_srli_epi32
 #define tfxWideShiftLeft _mm256_slli_epi32
@@ -2053,7 +2007,6 @@ typedef __m256i tfxWideIntLoader;
 #define tfxWideGreater(v1, v2) _mm256_cmp_ps(v1, v2, _CMP_GT_OS)
 #define tfxWideGreateri _mm256_cmpgt_epi32
 #define tfxWideLess(v1, v2) _mm256_cmp_ps(v1, v2, _CMP_LT_OS)
-#define tfxWideLessi(v1, v2) _mm256_cmpgt_epi32(v2, v1)
 #define tfxWideLessEqual(v1, v2) _mm256_cmp_ps(v1, v2, _CMP_LE_OS)
 #define tfxWideEquals(v1, v2) _mm256_cmp_ps(v1, v2, _CMP_EQ_OS)
 #define tfxWideEqualsi _mm256_cmpeq_epi32 
@@ -2063,17 +2016,8 @@ typedef __m256i tfxWideIntLoader;
 #define tfxWideCast _mm256_castsi256_ps 
 #define tfxWideConverti _mm256_cvttps_epi32 
 #define tfxWideConvert _mm256_cvtepi32_ps 
-#ifdef tfxF16C
-#define tfxWideConvertHalfsToFloats _mm256_cvtph_ps
-#define tfxWideConvertFloatsToHalfs(floats) _mm256_cvtps_ph(floats, _MM_FROUND_TO_NEAREST_INT)
-#else
-#define tfxWideConvertHalfsToFloats tfx__cvtph_ps256_soft
-#define tfxWideConvertFloatsToHalfs(floats) tfx__cvtps_ph256_scalar(floats)
-#endif
 #define tfxWideMin _mm256_min_ps
 #define tfxWideMax _mm256_max_ps
-#define tfxWideMini _mm256_min_epi32
-#define tfxWideMaxi _mm256_max_epi32
 #define tfxWideOr _mm256_or_ps
 #define tfxWideOri _mm256_or_si256
 #define tfxWideXOri _mm256_xor_si256
@@ -2081,10 +2025,8 @@ typedef __m256i tfxWideIntLoader;
 #define tfxWideAnd _mm256_and_ps
 #define tfxWideAndi _mm256_and_si256
 #define tfxWideAndNot _mm256_andnot_ps
-#define tfxWideAndNoti _mm256_andnot_si256
 #define tfxWideSetZero _mm256_setzero_ps()
 #define tfxWideSetZeroi _mm256_setzero_si256()
-#define tfxWideEqualsi _mm256_cmpeq_epi32 
 #define tfxWideFloor _mm256_floor_ps
 #define tfxWideLookupSet(lookup, index) tfxWideSet(lookup[index.a[7]], lookup[index.a[6]], lookup[index.a[5]], lookup[index.a[4]], lookup[index.a[3]], lookup[index.a[2]], lookup[index.a[1]], lookup[index.a[0]] )
 #define tfxWideLookupSetOffset(lookup, index, offset) tfxWideSet(lookup[index.a[7] + offset], lookup[index.a[6] + offset], lookup[index.a[5] + offset], lookup[index.a[4] + offset], lookup[index.a[3] + offset], lookup[index.a[2] + offset], lookup[index.a[1] + offset], lookup[index.a[0] + offset] )
@@ -2116,14 +2058,8 @@ typedef __m128i tfxWideIntLoader;
 #define tfxWideLoadi _mm_load_si128
 #define tfxWideSet _mm_set_ps
 #define tfxWideSetSingle _mm_set_ps1
-#define tfx128Load _mm_load_ps
 #define tfx128Set _mm_set_ps
-#define tfx128Seti _mm_set_epi32
-#define tfx128SetSingle _mm_set_ps1
-#define tfx128SetSinglei _mm_set1_epi32
-#define tfxWideSeti _mm_set_epi32
 #define tfxWideSetSinglei _mm_set1_epi32
-#define tfxWideBlend _mm_blend_ps
 #define tfxWideBlendv(a, b, mask) _mm_blendv_ps(a, b, mask)
 #define tfxWideAdd _mm_add_ps
 #define tfxWideSub _mm_sub_ps
@@ -2136,23 +2072,11 @@ typedef __m128i tfxWideIntLoader;
 #define tfxWideMulAdd(a, b, c) tfxWideAdd(tfxWideMul(a, b), c)
 #define tfxWideMulSub(a, b, c) tfxWideSub(tfxWideMul(a, b), c)
 #endif
-//4 halfs are only 8 bytes, and a tfxDataWidth block of a tfxU16 array is only 8 byte aligned, so this
-//must be a 64 bit load - a full 16 byte aligned load would fault on every other block
-#define tfxWideLoadHalfs(mem_address) _mm_loadl_epi64((const tfx128i*)mem_address)
-#define tfxWideStoreHalfs _mm_storel_epi64
-#ifdef tfxF16C
-#define tfxWideConvertHalfsToFloats _mm_cvtph_ps
-#define tfxWideConvertFloatsToHalfs(floats) _mm_cvtps_ph(floats, _MM_FROUND_TO_NEAREST_INT)
-#else
-#define tfxWideConvertHalfsToFloats tfx__cvtph_ps_soft
-#define tfxWideConvertFloatsToHalfs(floats) tfx__cvtps_ph_scalar(floats)
-#endif
 #define tfxWideAddi _mm_add_epi32
 #define tfxWideSubi _mm_sub_epi32
 #define tfxWideMuli _mm_mullo_epi32
 #define tfxWideSqrt _mm_sqrt_ps
 #define tfxWideRSqrt _mm_rsqrt_ps
-#define tfxWideMoveMaski _mm_movemask_epi8
 #define tfxWideMoveMask _mm_movemask_ps
 #define tfxWideShiftRight _mm_srli_epi32
 #define tfxWideShiftLeft _mm_slli_epi32
@@ -2161,7 +2085,6 @@ typedef __m128i tfxWideIntLoader;
 #define tfxWideGreateri(v1, v2) _mm_cmpgt_epi32(v1, v2)
 #define tfxWideLessEqual(v1, v2) _mm_cmple_ps(v1, v2)
 #define tfxWideLess(v1, v2) _mm_cmplt_ps(v1, v2)
-#define tfxWideLessi(v1, v2) _mm_cmplt_epi32(v1, v2)
 #define tfxWideStore _mm_store_ps
 #define tfxWideStorei _mm_store_si128
 #define tfxWideCasti _mm_castps_si128 
@@ -2170,8 +2093,6 @@ typedef __m128i tfxWideIntLoader;
 #define tfxWideConvert _mm_cvtepi32_ps 
 #define tfxWideMin _mm_min_ps
 #define tfxWideMax _mm_max_ps
-#define tfxWideMini _mm_min_epi32
-#define tfxWideMaxi _mm_max_epi32
 #define tfxWideOr _mm_or_ps
 #define tfxWideXOr _mm_xor_ps
 #define tfxWideOri _mm_or_si128
@@ -2179,17 +2100,11 @@ typedef __m128i tfxWideIntLoader;
 #define tfxWideAnd _mm_and_ps
 #define tfxWideAndNot _mm_andnot_ps
 #define tfxWideAndi _mm_and_si128
-#define tfxWideAndNoti _mm_andnot_si128
 #define tfxWideSetZeroi _mm_setzero_si128()
 #define tfxWideSetZero _mm_setzero_ps()
 #define tfxWideEqualsi _mm_cmpeq_epi32
 #define tfxWideEquals _mm_cmpeq_ps
-#define tfxWideShufflei _mm_shuffle_epi32
-#ifdef SSE41
 #define tfxWideFloor _mm_floor_ps
-#else
-#define tfxWideFloor tfxFloor128
-#endif
 
 #define tfxWideSetConst(value) {{value, value, value, value}}
 
@@ -2216,20 +2131,9 @@ inline __attribute__((always_inline)) float32x4_t tfx__128_SET(float e3, float e
 	r = vld1q_f32(data);
 	return r;
 }
-inline __attribute__((always_inline)) int32x4_t tfx__128i_SET(int e3, int e2, int e1, int e0) {
-	int32x4_t r;
-	int data[4] __attribute__((aligned(16))) = { e0, e1, e2, e3 };
-	r = vld1q_s32(data);
-	return r;
-}
-#define tfx128Load vld1q_f32
 #define tfx128Set tfx__128_SET
-#define tfx128Seti tfx__128i_SET
-#define tfx128SetSingle vdupq_n_f32
-#define tfx128SetSinglei vdupq_n_s32
 #define tfxWideSet vld1q_f32
 #define tfxWideSetSingle vdupq_n_f32
-#define tfxWideSeti vld1q_s32
 #define tfxWideSetSinglei vdupq_n_s32
 #define tfxWideBlendv(a, b, mask) vbslq_f32(vreinterpretq_u32_f32(mask), b, a)
 #define tfxWideAdd vaddq_f32
@@ -2250,7 +2154,6 @@ inline __attribute__((always_inline)) int32x4_t tfx__128i_SET(int e3, int e2, in
 #define tfxWideGreateri vcgtq_s32
 #define tfxWideLessEqual(a, b) vreinterpretq_f32_u32(vcleq_f32(a, b))
 #define tfxWideLess(a, b) vreinterpretq_f32_u32(vcltq_f32(a, b))
-#define tfxWideLessi vcltq_s32
 #define tfxWideStore vst1q_f32
 #define tfxWideStorei vst1q_s32
 #define tfxWideCasti vreinterpretq_s32_f32
@@ -2259,15 +2162,12 @@ inline __attribute__((always_inline)) int32x4_t tfx__128i_SET(int e3, int e2, in
 #define tfxWideConvert vcvtq_f32_s32
 #define tfxWideMin vminq_f32
 #define tfxWideMax vmaxq_f32
-#define tfxWideMini vminq_s32
-#define tfxWideMaxi vmaxq_s32
 #define tfxWideOr(a, b) vreinterpretq_f32_s32(vorrq_s32(vreinterpretq_s32_f32(a), vreinterpretq_s32_f32(b)))
 #define tfxWideXOr(a, b) vreinterpretq_f32_s32(veorq_s32(vreinterpretq_s32_f32(a), vreinterpretq_s32_f32(b)))
 #define tfxWideOri vorrq_s32
 #define tfxWideXOri veorq_s32
 #define tfxWideAnd(a, b) vreinterpretq_f32_s32(vandq_s32(vreinterpretq_s32_f32(a), vreinterpretq_s32_f32(b)))
 #define tfxWideAndi vandq_s32
-#define tfxWideAndNoti vbicq_s32
 //#define tfxWideAndNot(a, b) vreinterpretq_f32_s32(vandq_s32(vmvnq_s32(vreinterpretq_s32_f32(a)), vreinterpretq_s32_f32(b)))
 #define tfxWideAndNot(a, b) vreinterpretq_f32_s32(vbicq_s32(vreinterpretq_s32_f32(b), vreinterpretq_s32_f32(a)))
 #define tfxWideSetZeroi vdupq_n_s32(0)
@@ -2279,10 +2179,6 @@ static inline int tfx__neon_movemask_ps(float32x4_t v) {
 	return (int)(vgetq_lane_u32(s, 0) | (vgetq_lane_u32(s, 1) << 1) | (vgetq_lane_u32(s, 2) << 2) | (vgetq_lane_u32(s, 3) << 3));
 }
 #define tfxWideMoveMask tfx__neon_movemask_ps
-
-#define tfxSIMD_AND(a,b) vreinterpretq_f32_s32(vandq_s32(vreinterpretq_s32_f32(a),vreinterpretq_s32_f32(b)))
-#define tfxSIMD_AND_NOT(a,b) vreinterpretq_f32_s32(vandq_s32(vmvnq_s32(vreinterpretq_s32_f32(a)),vreinterpretq_s32_f32(b)))
-#define tfxSIMD_XOR(a,b) vreinterpretq_f32_s32(veorq_s32(vreinterpretq_s32_f32(a),vreinterpretq_s32_f32(b)))
 
 #define tfxWideSetConst(value) {{value, value, value, value}}
 
@@ -2310,31 +2206,21 @@ const tfxWideArrayi tfxBASEINDEX = { { 0, 1, 2, 3 } };
 
 const tfxWideArrayi tfxWIDEONEi       = tfxWideSetConst(1);
 const tfxWideArray tfxWIDEMINUSONE    = tfxWideSetConst(-1.f);
-const tfxWideArrayi tfxWIDEMINUSONEi  = tfxWideSetConst(-1);
 const tfxWideArray tfxWIDEONE         = tfxWideSetConst(1.f);
 const tfxWideArray tfxWIDETWO         = tfxWideSetConst(2.f);
 const tfxWideArray tfxWIDEMINUSTWO    = tfxWideSetConst(-2.f);
 const tfxWideArray tfxWIDETHREE       = tfxWideSetConst(3.f);
 const tfxWideArray tfxWIDEFOUR        = tfxWideSetConst(4.f);
-const tfxWideArray tfxWIDEEIGHT       = tfxWideSetConst(8.f);
-const tfxWideArray tfxWIDESIXTEEN     = tfxWideSetConst(16.f);
 const tfxWideArray tfxWIDEHALF        = tfxWideSetConst(0.5f);
-const tfxWideArray tfxWIDE255         = tfxWideSetConst(255.f);
-const tfxWideArray tfxWIDE255r         = tfxWideSetConst(1.f / 255.f);
 const tfxWideArray tfxWIDEZERO        = tfxWideSetConst(0.f);
-const tfxWideArray tfxWIDETHIRTYTWO   = tfxWideSetConst(32.f);
 const tfxWideArray tfxMAXUINTf        = tfxWideSetConst((float)UINT32_MAX);
 const tfxWideArray tfxSIGNMASK        = tfxWideSetConst(-0.f);
-//const tfxWideArray tfxABSMASK		  = tfxWideSetConst(-NAN);
-const tfxWideArrayi tfxABSMASKi		  = tfxWideSetConst(0x7FFFFFFF);
 const tfxWideArray tfxWIDEPI          = tfxWideSetConst(3.14159265359f);
 const tfxWideArray tfxWIDEHALFPI      = tfxWideSetConst(1.570796f);
 const tfxWideArray tfxWIDEPI2         = tfxWideSetConst(6.283185307f);
 const tfxWideArray tfxWIDEINVTWOPI    = tfxWideSetConst(0.1591549f);
 const tfxWideArray tfxWIDETHREEHALFPI = tfxWideSetConst(4.7123889f);
 const tfxWideArray tfxWIDEQUARTERPI   = tfxWideSetConst(0.7853982f);
-const tfxWideArray tfxWIDEEPS		  = tfxWideSetConst(0.0001f);
-const tfxWideArray tfxWIDEEPS2		  = tfxWideSetConst(0.0002f);
 const tfxWideArray tfxWIDEEPSILON     = tfxWideSetConst(1e-12f);
 const tfxWideArray tfxWIDEEPSILON8    = tfxWideSetConst(1e-8f);
 const tfxWideArray tfxWIDENOISEOFFSET = tfxWideSetConst(100.f);
@@ -2356,34 +2242,9 @@ typedef __m128 tfx128;
 typedef __m128i tfx128i;
 
 typedef union {
-	int a[4];
-	__m128i m;
-} tfx128iArray;
-
-typedef union {
-	tfxU64 a[2];
-	__m128i m;
-} tfx128iArray64;
-
-typedef union {
 	float a[4];
 	__m128 m;
 } tfx128Array;
-
-//simd floor function thanks to Stephanie Rancourt: http://dss.stephanierct.com/DevBlog/?p=8
-tfxINTERNAL inline tfx128 tfxFloor128(const tfx128 x) {
-	//__m128i v0 = _mm_setzero_si128();
-	//__m128i v1 = _mm_cmpeq_epi32(v0, v0);
-	//__m128i ji = _mm_srli_epi32(v1, 25);
-	//__m128 j = *(__m128*)&_mm_slli_epi32(ji, 23); //create vector 1.0f
-	//Worth noting that we only need to floor small numbers for the noise algorithm so can get away with this function.
-	__m128 j = _mm_set1_ps(1.f); //create vector 1.0f I think this is faster now on more modern CPUs
-	__m128i i = _mm_cvttps_epi32(x);
-	__m128 fi = _mm_cvtepi32_ps(i);
-	__m128 igx = _mm_cmpgt_ps(fi, x);
-	j = _mm_and_ps(igx, j);
-	return _mm_sub_ps(fi, j);
-}
 
 tfxINTERNAL inline tfx_rgba16f_t tfxFloatToHalf128(const tfx128 floats) {
 #ifdef tfxF16C
@@ -2411,21 +2272,9 @@ typedef float32x4_t tfx128;
 typedef int32x4_t tfx128i;
 
 typedef union {
-	int a[4];
-	tfx128i m;
-} tfx128iArray;
-
-typedef union {
-	tfxU64 a[2];
-	tfx128i m;
-} tfx128iArray64;
-
-typedef union {
 	float a[4];
 	tfx128 m;
 } tfx128Array;
-
-#define tfxFloor128 vrndmq_f32
 
 tfxINTERNAL inline tfx_rgba16f_t tfxFloatToHalf128(const tfx128 floats) {
 	float16x4_t half = vcvt_f16_f32(floats);
@@ -2457,22 +2306,9 @@ tfxINTERNAL inline tfxWideFloat tfxWideFastSqrt(tfxWideFloat squared)
 	//WASM SIMD128 has native f32x4.sqrt but emulates _mm_rsqrt_ps as 1 / sqrt
 	return tfxWideSqrt(squared);
 #else
-	//    static int csr = 0;
-	//#if defined(tfxX86)
-		//if (!csr) csr = _mm_getcsr() | 0x8040; //DAZ,FTZ (divide by zero=0)
-		//_mm_setcsr(csr);
-	//#endif
 	return tfxWideMul(tfxWideRSqrt(squared), squared);
 #endif
 }
-
-/*
-possible arm function for andnot
-float32x4_t andnot_ps(float32x4_t a, float32x4_t b) {
-	uint32x4_t not_b = vreinterpretq_u32_f32(vmvnq_f32(b)); // Bitwise NOT of b
-	return vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(a), not_b)); // Bitwise AND of a and NOT(b)
-}
-*/
 
 tfxINTERNAL inline tfxWideFloat tfxWideAtan(tfxWideFloat x)
 {
@@ -2485,23 +2321,6 @@ tfxINTERNAL inline tfxWideFloat tfxWideAtan(tfxWideFloat x)
 		tfxWideMul(tfxWideMul(x, tfxWideSub(tfxWideAndNot(tfxSIGNMASK.m, x), tfxWIDEONE.m)),
 			(tfxWideAdd(a, tfxWideMul(b, tfxWideAndNot(tfxSIGNMASK.m, x))))));
 }
-
-/*
-float atan2(float y, float x)
-{
-	if (fabs(x) > fabs(y)) {
-		float atan = atanf(y / x);
-		if (x > 0.f)
-			return atan;
-		else
-			return y > 0.f ? atan + pi : atan - pi;
-	}
-	else {
-		float atan = atanf(x / y);
-		return y > 0.f ? halfpi - atan : (-halfpi) - atan;
-	}
-}
-*/
 
 tfxINTERNAL inline tfxWideFloat tfxWideAtan2(tfxWideFloat y, tfxWideFloat x)
 {
@@ -2914,12 +2733,6 @@ typedef enum {
 	tfxForceSpaceEmitter,
 } tfx_force_space;
 
-//tfx_graph_t data can be looked up in one of 2 ways, either by just using linear/bezier interpolation (slower), or look up the value in a pre-compiled look up table.
-typedef enum {
-	tfxPrecise,
-	tfxFast
-} tfx_lookup_mode;
-
 typedef enum {
 	tfxCalculateFrames,
 	tfxBakeSpriteData,
@@ -3290,7 +3103,6 @@ typedef enum {
 #define tfxRIBBON_DEFAULT_TESSELLATION 3
 
 //An emitter's lighting word, [wrap unorm8 << 16 | roundness unorm8 << 8 | tfx_ribbon_normal_mode], which the lit entry points read on a lit layer
-#define tfxLIGHTING_NORMAL_SHIFT 0
 #define tfxLIGHTING_ROUNDNESS_SHIFT 8
 #define tfxLIGHTING_WRAP_SHIFT 16
 #define tfxLIGHTING_DEFAULT_BILLBOARD ((128u << tfxLIGHTING_WRAP_SHIFT) | (255u << tfxLIGHTING_ROUNDNESS_SHIFT))
@@ -3363,30 +3175,6 @@ typedef enum {
 	tfxAnimationManagerFlags_initialised                        = 1 << 1,
 } tfx_animation_manager_flag_bits;
 
-typedef enum {
-	tfxPresetPath_vline  			                            = 0,
-	tfxPresetPath_hline,
-	tfxPresetPath_ring,
-	tfxPresetPath_flat_ring,
-	tfxPresetPath_spiral720,
-	tfxPresetPath_spiral_ball,
-	tfxPresetPath_whirlpool,
-	tfxPresetPath_triangle,
-	tfxPresetPath_loop,
-	tfxPresetPath_whispy_loop,
-	tfxPresetPath_whispy_loops,
-	tfxPresetPath_infinity_loop1,
-	tfxPresetPath_infinity_loop2,
-	tfxPresetPath_fly_path,
-	tfxPresetPath_meander,
-	tfxPresetPath_max_presets
-} tfx_preset_path;
-
-//Array_sizes
-typedef enum {
-	tfxArraySize_segment_bucket = tfxMAX_SEGMENT_COUNT / tfxMIN_SEGMENT_COUNT,
-} tfx_array_sizes;
-
 //-----------------------------------------------------------
 //Constants
 //-----------------------------------------------------------
@@ -3394,217 +3182,16 @@ typedef enum {
 const float tfxMIN_FLOAT = -2147483648.f;
 const float tfxMAX_FLOAT = 2147483647.f;
 const tfxU32 tfxMAX_UINT = 4294967295;
-const int tfxMAX_INT = INT_MAX;
-const int tfxMIN_INT = INT_MIN;
-const tfxS64 tfxMAX_64i = LLONG_MAX;
-const tfxS64 tfxMIN_64i = LLONG_MIN;
-const tfxU64 tfxMAX_64u = ULLONG_MAX;
-const tfxWideArray tfx180RadiansWide = tfxWideSetConst(3.14159f);
 const float tfxGAMMA = 1.f;
-#if defined(__x86_64__) || defined(_M_X64)
-typedef tfxU64 tfxAddress;
-#else
-typedef tfxU32 tfxAddress;
-#endif
 #define tfxSPRITE_SIZE_SSCALE	(64.f / 32767.f)
 
 #define tfxMAX_PATH_NODES 1024
-
-//These constants are the min an max levels for the emitter attribute graphs
-const float tfxLIFE_MAX = 100000.f;
-
-
-const float tfxANGLE_MAX = 1080.f;
-
-
-const float tfxEMISSION_RANGE_MAX = 180.f;
-
-const float tfxDIMENSIONS_MAX = 4000.f;
-
-const float tfxVELOCITY_MAX = 10000.f;
-
-
-const float tfxWEIGHT_MAX = 2500.f;
-
-
-const float tfxSPIN_MAX = 2000.f;
-
-
-const float tfxDIRECTION_OVERTIME_MAX = 4320.f;
-
-const float tfxFRAMERATE_MAX = 200.f;
-
-
-//-----------------------------------------------------------
-//Section: Preset_spline_paths
-//-----------------------------------------------------------
-#define tfx__array_size(array) sizeof(array) / sizeof(array[0])
-
-const float tfx__path_preset_vline[96] = {
-	0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.250000f, 0.000000f, 0.000000f, 0.500000f, 0.000000f, 0.000000f, 0.750000f, 0.000000f, 0.000000f, 1.000000f, 0.000000f, 0.000000f, 1.250000f, 0.000000f, 0.000000f, 1.500000f, 0.000000f, 0.000000f, 1.750000f, 0.000000f, 
-	0.000000f, 2.000000f, 0.000000f, 0.000000f, 2.250000f, 0.000000f, 0.000000f, 2.500000f, 0.000000f, 0.000000f, 2.750000f, 0.000000f, 0.000000f, 3.000000f, 0.000000f, 0.000000f, 3.250000f, 0.000000f, 0.000000f, 3.500000f, 0.000000f, 0.000000f, 3.750000f, 0.000000f, 
-	0.000000f, 4.000000f, 0.000000f, 0.000000f, 4.250000f, 0.000000f, 0.000000f, 4.500000f, 0.000000f, 0.000000f, 4.750000f, 0.000000f, 0.000000f, 5.000000f, 0.000000f, 0.000000f, 5.250000f, 0.000000f, 0.000000f, 5.500000f, 0.000000f, 0.000000f, 5.750000f, 0.000000f, 
-	0.000000f, 6.000000f, 0.000000f, 0.000000f, 6.250000f, 0.000000f, 0.000000f, 6.500000f, 0.000000f, 0.000000f, 6.750000f, 0.000000f, 0.000000f, 7.000000f, 0.000000f, 0.000000f, 7.250000f, 0.000000f, 0.000000f, 7.500000f, 0.000000f, 0.000000f, 7.750000f, 0.000000f
-};
-
-const float tfx__path_preset_hline[96] = {
-	0.000000f, 0.000000f, 0.000000f, 0.250000f, 0.000000f, 0.000000f, 0.500000f, 0.000000f, 0.000000f, 0.750000f, 0.000000f, 0.000000f, 1.000000f, 0.000000f, 0.000000f, 1.250000f, 0.000000f, 0.000000f, 1.500000f, 0.000000f, 0.000000f, 1.750000f, 0.000000f, 0.000000f, 
-	2.000000f, 0.000000f, 0.000000f, 2.250000f, 0.000000f, 0.000000f, 2.500000f, 0.000000f, 0.000000f, 2.750000f, 0.000000f, 0.000000f, 3.000000f, 0.000000f, 0.000000f, 3.250000f, 0.000000f, 0.000000f, 3.500000f, 0.000000f, 0.000000f, 3.750000f, 0.000000f, 0.000000f, 
-	4.000000f, 0.000000f, 0.000000f, 4.250000f, 0.000000f, 0.000000f, 4.500000f, 0.000000f, 0.000000f, 4.750000f, 0.000000f, 0.000000f, 5.000000f, 0.000000f, 0.000000f, 5.250000f, 0.000000f, 0.000000f, 5.500000f, 0.000000f, 0.000000f, 5.750000f, 0.000000f, 0.000000f, 
-	6.000000f, 0.000000f, 0.000000f, 6.250000f, 0.000000f, 0.000000f, 6.500000f, 0.000000f, 0.000000f, 6.750000f, 0.000000f, 0.000000f, 7.000000f, 0.000000f, 0.000000f, 7.250000f, 0.000000f, 0.000000f, 7.500000f, 0.000000f, 0.000000f, 7.750000f, 0.000000f, 0.000000f
-};
-
-const float tfx__path_preset_ring[102] = {
-	0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.496584f, 0.050498f, 0.000000f, 0.972837f, 0.199923f, 0.000000f, 1.409262f, 0.442159f, 0.000000f, 1.787992f, 0.767288f, 0.000000f, 2.093522f, 1.161999f, 0.000000f, 2.313342f, 1.610134f, 0.000000f, 2.438454f, 2.093344f, 
-	0.000000f, 2.463735f, 2.591848f, 0.000000f, 2.388151f, 3.085237f, 0.000000f, 2.214795f, 3.553311f, 0.000000f, 1.950766f, 3.976907f, 0.000000f, 1.606872f, 4.338683f, 0.000000f, 1.197192f, 4.623828f, 0.000000f, 0.738499f, 4.820669f, 0.000000f, 0.249572f, 4.921146f, 
-	0.000000f, -0.249572f, 4.921146f, 0.000000f, -0.738500f, 4.820669f, 0.000000f, -1.197192f, 4.623828f, 0.000000f, -1.606872f, 4.338683f, 0.000000f, -1.950766f, 3.976906f, 0.000000f, -2.214796f, 3.553310f, 0.000000f, -2.388151f, 3.085236f, 0.000000f, -2.463735f, 2.591847f, 
-	0.000000f, -2.438454f, 2.093344f, 0.000000f, -2.313342f, 1.610133f, 0.000000f, -2.093522f, 1.162000f, 0.000000f, -1.787992f, 0.767288f, 0.000000f, -1.409262f, 0.442159f, 0.000000f, -0.972837f, 0.199923f, 0.000000f, -0.496583f, 0.050498f, 0.000000f, 0.000000f, 0.000000f, 
-	0.000000f, 0.496584f, 0.050498f, 0.000000f, 0.972837f, 0.199923f
-}; 
-
- 
-const float tfx__path_preset_flat_ring[102] = {
-	-0.496584f, 0.497365f, 0.100989f, 0.000000f, 0.496584f, 0.050498f, 0.496584f, 0.497366f, 0.100988f, 0.972836f, 0.499680f, 0.250395f, 1.409254f, 0.503429f, 0.492603f, 1.788014f, 0.508467f, 0.817689f, 2.093529f, 0.514578f, 1.212354f, 2.313358f, 0.521515f, 1.660432f, 
-	2.438463f, 0.528997f, 2.143584f, 2.463756f, 0.536718f, 2.642038f, 2.388158f, 0.544355f, 3.135355f, 2.214803f, 0.551601f, 3.603376f, 1.950770f, 0.558159f, 4.026901f, 1.606868f, 0.563765f, 4.388653f, 1.197189f, 0.568178f, 4.673762f, 0.738498f, 0.571222f, 4.870571f, 
-	0.249572f, 0.572777f, 4.971040f, -0.249573f, 0.572777f, 4.971035f, -0.738498f, 0.571226f, 4.870591f, -1.197197f, 0.568175f, 4.673766f, -1.606884f, 0.563758f, 4.388648f, -1.950765f, 0.558157f, 4.026912f, -2.214801f, 0.551597f, 3.603371f, -2.388153f, 0.544351f, 3.135355f, 
-	-2.463733f, 0.536715f, 2.642040f, -2.438456f, 0.528996f, 2.143587f, -2.313348f, 0.521512f, 1.660436f, -2.093539f, 0.514572f, 1.212360f, -1.787986f, 0.508463f, 0.817693f, -1.409262f, 0.503430f, 0.492603f, -0.972837f, 0.499680f, 0.250396f, -0.496584f, 0.497365f, 0.100989f, 
-	0.000000f, 0.496584f, 0.050498f, 0.496584f, 0.497366f, 0.100988f
-};
-
-const float tfx__path_preset_spiral720[96] = {
-	2.000000f, 0.000000f, 0.000000f, 1.837916f, 0.258065f, 0.788712f, 1.377934f, 0.516129f, 1.449586f, 0.694610f, 0.774194f, 1.875504f, -0.101298f, 1.032258f, 1.997433f, -0.880788f, 1.290323f, 1.795609f, -1.517516f, 1.548387f, 1.302745f, -1.908279f, 1.806452f, 0.598726f, 
-	-1.989738f, 2.064516f, -0.202337f, -1.748693f, 2.322581f, -0.970605f, -1.224211f, 2.580645f, -1.581552f, -0.501304f, 2.838710f, -1.936155f, 0.302857f, 3.096774f, -1.976936f, 1.057930f, 3.354839f, -1.697288f, 1.641528f, 3.612903f, -1.142535f, 1.959060f, 3.870968f, -0.402595f, 
-	1.959059f, 4.129032f, 0.402599f, 1.641525f, 4.387096f, 1.142539f, 1.057926f, 4.645161f, 1.697290f, 0.302853f, 4.903226f, 1.976937f, -0.501307f, 5.161290f, 1.936154f, -1.224214f, 5.419354f, 1.581550f, -1.748694f, 5.677419f, 0.970602f, -1.989739f, 5.935484f, 0.202334f, 
-	-1.908278f, 6.193548f, -0.598729f, -1.517514f, 6.451612f, -1.302747f, -0.880785f, 6.709677f, -1.795611f, -0.101295f, 6.967742f, -1.997433f, 0.694614f, 7.225806f, -1.875503f, 1.377937f, 7.483871f, -1.449583f, 1.837917f, 7.741935f, -0.788708f, 2.000000f, 8.000000f, 0.000005f
-};
-
-const float tfx__path_preset_spiral_ball[192] = {
-	0.000000f, 0.000000f, 0.000000f, 0.164738f, 0.126984f, 0.112317f, 0.145505f, 0.253968f, 0.370740f, -0.132660f, 0.380952f, 0.581222f, -0.581006f, 0.507937f, 0.539094f, -0.976005f, 0.634921f, 0.147109f, -1.062261f, 0.761905f, -0.511558f, -0.684040f, 0.888889f, -1.184793f, 
-	0.116111f, 1.015873f, -1.549395f, 1.082089f, 1.142857f, -1.356896f, 1.828026f, 1.269841f, -0.563871f, 1.993077f, 1.396825f, 0.614784f, 1.404896f, 1.523810f, 1.761686f, 0.180488f, 1.650794f, 2.408464f, -1.285576f, 1.777778f, 2.226681f, -2.451258f, 1.904762f, 1.180464f, 
-	-2.831485f, 2.031746f, -0.426776f, -2.198516f, 2.158730f, -2.039921f, -0.695899f, 2.285714f, -3.048916f, 1.186532f, 2.412699f, -3.023249f, 2.776244f, 2.539683f, -1.892820f, 3.464102f, 2.666667f, -0.000009f, 2.940992f, 2.793651f, 2.005122f, 1.332053f, 2.920635f, 3.393983f, 
-	-0.828542f, 3.047619f, 3.630142f, -2.779509f, 3.174603f, 2.579029f, -3.807487f, 3.301588f, 0.573904f, -3.513527f, 3.428572f, -1.692004f, -1.969634f, 3.555556f, -3.411464f, 0.296578f, 3.682540f, -3.957861f, 2.486967f, 3.809524f, -3.118597f, 3.821096f, 3.936508f, -1.178679f, 
-	3.821111f, 4.063492f, 1.178628f, 2.487008f, 4.190476f, 3.118563f, 0.296631f, 4.317461f, 3.957857f, -1.969588f, 4.444445f, 3.411490f, -3.513505f, 4.571429f, 1.692051f, -3.807495f, 4.698413f, -0.573853f, -2.779543f, 4.825397f, -2.578992f, -0.828590f, 4.952381f, -3.630131f, 
-	1.332008f, 5.079365f, -3.394000f, 2.940965f, 5.206349f, -2.005161f, 3.464102f, 5.333333f, -0.000037f, 2.776269f, 5.460318f, 1.892783f, 1.186572f, 5.587302f, 3.023233f, -0.695859f, 5.714286f, 3.048925f, -2.198489f, 5.841270f, 2.039950f, -2.831479f, 5.968254f, 0.426814f, 
-	-2.451273f, 6.095239f, -1.180431f, -1.285605f, 6.222223f, -2.226664f, 0.180456f, 6.349207f, -2.408466f, 1.404872f, 6.476191f, -1.761705f, 1.993068f, 6.603175f, -0.614812f, 1.828034f, 6.730159f, 0.563844f, 1.082106f, 6.857143f, 1.356881f, 0.116130f, 6.984128f, 1.549393f, 
-	-0.684028f, 7.111112f, 1.184799f, -1.062256f, 7.238096f, 0.511567f, -0.976006f, 7.365080f, -0.147102f, -0.581009f, 7.492064f, -0.539091f, -0.132663f, 7.619048f, -0.581221f, 0.145504f, 7.746032f, -0.370741f, 0.164738f, 7.873016f, -0.112317f, -0.000000f, 8.000000f, 0.000000f
-};
-
-const float tfx__path_preset_triangle[153] = {
-	2.000023f, -0.031998f, 2.149641f, 2.000017f, -0.000016f, 1.749991f, 2.000014f, -0.000011f, 1.500001f, 2.000014f, -0.000012f, 1.249997f, 2.000011f, -0.000009f, 0.999994f, 2.000007f, -0.000006f, 0.750001f, 2.000005f, -0.000003f, 0.499995f, 2.000004f, 0.000001f, 0.250000f, 
-	2.000000f, 0.000000f, 0.000000f, 1.999997f, -0.000002f, -0.249999f, 1.999997f, 0.000003f, -0.499998f, 1.999990f, 0.000006f, -0.750004f, 1.999987f, 0.000009f, -0.999995f, 1.999988f, 0.000013f, -1.249999f, 1.999984f, 0.000011f, -1.500003f, 1.999980f, 0.000017f, -1.749989f, 
-	1.999976f, 0.000013f, -1.999991f, 1.999982f, 0.216520f, -1.875003f, 1.999985f, 0.433024f, -1.749983f, 1.999988f, 0.649529f, -1.624991f, 1.999986f, 0.866037f, -1.499987f, 1.999988f, 1.082540f, -1.374986f, 1.999995f, 1.299042f, -1.249981f, 1.999990f, 1.515547f, -1.124981f, 
-	1.999994f, 1.732054f, -0.999978f, 1.999997f, 1.948562f, -0.874979f, 1.999997f, 2.165062f, -0.749977f, 2.000000f, 2.381576f, -0.624980f, 2.000002f, 2.598070f, -0.499979f, 1.999998f, 2.814576f, -0.374981f, 2.000005f, 3.031076f, -0.249974f, 2.000004f, 3.247581f, -0.124973f, 
-	2.000012f, 3.464082f, 0.000031f, 2.000006f, 3.247582f, 0.125023f, 2.000008f, 3.031068f, 0.250023f, 2.000009f, 2.814576f, 0.375022f, 2.000010f, 2.598064f, 0.500018f, 2.000013f, 2.381555f, 0.625019f, 2.000011f, 2.165051f, 0.750016f, 2.000012f, 1.948545f, 0.875012f, 
-	2.000012f, 1.732035f, 1.000010f, 2.000012f, 1.515533f, 1.125007f, 2.000014f, 1.299023f, 1.250004f, 2.000015f, 1.082518f, 1.375001f, 2.000019f, 0.866011f, 1.500007f, 2.000020f, 0.649503f, 1.624998f, 2.000020f, 0.433000f, 1.749994f, 2.000018f, 0.224505f, 1.861108f, 
-	2.000019f, 0.024916f, 1.934911f, 2.000017f, -0.000016f, 1.749991f, 2.000014f, -0.000011f, 1.500001f
-};
-
-const float tfx__path_preset_whirpool[144] = {
-	0.400000f, 0.000000f, 0.000000f, 0.384224f, 0.170213f, 0.078118f, 0.339605f, 0.340426f, 0.144351f, 0.272871f, 0.510638f, 0.189204f, 0.193099f, 0.680851f, 0.206407f, 0.110451f, 0.851064f, 0.192974f, 0.035343f, 1.021277f, 0.148923f, -0.021956f, 1.191489f, 0.077072f, 
-	-0.051617f, 1.361702f, -0.016844f, -0.044814f, 1.531915f, -0.123710f, 0.005076f, 1.702128f, -0.230557f, 0.100556f, 1.872340f, -0.320578f, 0.237647f, 2.042553f, -0.374218f, 0.403721f, 2.212766f, -0.371743f, 0.576430f, 2.382979f, -0.297264f, 0.724632f, 2.553191f, -0.143712f, 
-	0.811930f, 2.723404f, 0.082297f, 0.802886f, 2.893617f, 0.357090f, 0.671199f, 3.063830f, 0.639517f, 0.408413f, 3.234042f, 0.874536f, 0.031124f, 3.404255f, 1.001168f, -0.415472f, 3.574468f, 0.964120f, -0.859555f, 3.744681f, 0.727343f, -1.211131f, 3.914893f, 0.286825f, 
-	-1.376618f, 4.085106f, -0.320462f, -1.277732f, 4.255319f, -1.014406f, -0.871450f, 4.425532f, -1.678399f, -0.166918f, 4.595745f, -2.175241f, 0.764995f, 4.765957f, -2.370820f, 1.793030f, 4.936170f, -2.162077f, 2.739625f, 5.106383f, -1.504222f, 3.407241f, 5.276596f, -0.431332f, 
-	3.613751f, 5.446808f, 0.935123f, 3.231270f, 5.617021f, 2.393770f, 2.221145f, 5.787234f, 3.688119f, 0.657393f, 5.957447f, 4.546606f, -1.268013f, 6.127659f, 4.732430f, -3.262012f, 6.297872f, 4.094887f, -4.969662f, 6.468085f, 2.612348f, -6.031480f, 6.638298f, 0.417148f, 
-	-6.150524f, 6.808510f, -2.205142f, -5.157697f, 6.978723f, -4.845751f, -3.062493f, 7.148936f, -7.030491f, -0.077440f, 7.319149f, -8.298226f, 3.392055f, 7.489361f, -8.287976f, 6.795220f, 7.659574f, -6.819407f, 9.516871f, 7.829787f, -3.950694f, 10.981000f, 8.000000f, 0.000001f
-};
-
-const float tfx__path_preset_loop[192] = {
-	0.000000f, 0.000000f, 0.000000f, 0.250000f, 0.000000f, 0.000000f, 0.500000f, 0.000000f, 0.000000f, 0.750000f, 0.000000f, 0.000000f, 1.000000f, 0.000000f, 0.000000f, 1.250000f, 0.000000f, 0.000000f, 1.500000f, 0.000000f, 0.000000f, 1.750000f, 0.000000f, 0.000000f, 
-	2.000000f, 0.000000f, 0.000000f, 2.250000f, 0.000000f, 0.000000f, 2.500000f, 0.000000f, 0.000000f, 2.750000f, 0.000000f, 0.000000f, 3.000000f, 0.000000f, 0.000000f, 3.250000f, 0.000000f, 0.000000f, 3.500000f, 0.000000f, 0.000000f, 3.750000f, 0.000000f, 0.000000f, 
-	4.000000f, 0.000000f, 0.000000f, 4.248292f, 0.025249f, 0.000000f, 4.486419f, 0.099962f, 0.000000f, 4.704631f, 0.221079f, 0.000000f, 4.893996f, 0.383644f, 0.000000f, 5.046761f, 0.581000f, 0.000000f, 5.156671f, 0.805067f, 0.000000f, 5.219227f, 1.046672f, 0.000000f, 
-	5.231868f, 1.295924f, 0.000000f, 5.194076f, 1.542618f, 0.000000f, 5.107398f, 1.776655f, 0.000000f, 4.975383f, 1.988454f, 0.000000f, 4.803436f, 2.169342f, 0.000000f, 4.598596f, 2.311914f, 0.000000f, 4.369250f, 2.410335f, 0.000000f, 4.124786f, 2.460573f, 0.000000f, 
-	3.875214f, 2.460573f, 0.000000f, 3.630750f, 2.410335f, 0.000000f, 3.401404f, 2.311914f, 0.000000f, 3.196564f, 2.169341f, 0.000000f, 3.024617f, 1.988453f, 0.000000f, 2.892602f, 1.776655f, 0.000000f, 2.805924f, 1.542618f, 0.000000f, 2.768132f, 1.295924f, 0.000000f, 
-	2.780773f, 1.046672f, 0.000000f, 2.843329f, 0.805066f, 0.000000f, 2.953239f, 0.581000f, 0.000000f, 3.106004f, 0.383644f, 0.000000f, 3.295369f, 0.221079f, 0.000000f, 3.513582f, 0.099962f, 0.000000f, 3.751708f, 0.025249f, 0.000000f, 4.000000f, 0.000000f, 0.000000f, 
-	4.248292f, -0.003906f, 0.000000f, 4.497859f, -0.003063f, 0.000000f, 4.747427f, -0.002220f, 0.000000f, 4.997021f, -0.001377f, 0.000000f, 5.246576f, -0.000533f, 0.000000f, 5.496140f, 0.000310f, 0.000000f, 5.745711f, 0.001153f, 0.000000f, 5.995277f, 0.001996f, 0.000000f, 
-	6.244858f, 0.002839f, 0.000000f, 6.494419f, 0.003682f, 0.000000f, 6.744004f, 0.004525f, 0.000000f, 6.993561f, 0.005368f, 0.000000f, 7.243145f, 0.006211f, 0.000000f, 7.492707f, 0.007054f, 0.000000f, 7.742268f, 0.007898f, 0.000000f, 7.991854f, 0.008740f, 0.000000f
-};
-
-const float tfx__path_preset_whispy_loop[288] = {
-	-17.304842f, 1.473904f, 0.000000f, -16.850300f, 1.496524f, 0.000000f, -16.396023f, 1.513536f, 0.000000f, -15.942352f, 1.520732f, 0.000000f, -15.489708f, 1.515554f, 0.000000f, -15.038718f, 1.496492f, 0.000000f, -14.590525f, 1.462688f, 0.000000f, -14.146774f, 1.414106f, 0.000000f, 
-	-13.708881f, 1.351725f, 0.000000f, -13.277054f, 1.277372f, 0.000000f, -12.849972f, 1.193340f, 0.000000f, -12.425500f, 1.101992f, 0.000000f, -12.001793f, 1.005327f, 0.000000f, -11.577856f, 0.904556f, 0.000000f, -11.153130f, 0.800006f, 0.000000f, -10.726491f, 0.691534f, 0.000000f, 
-	-10.295582f, 0.579239f, 0.000000f, -9.857334f, 0.464145f, 0.000000f, -9.409528f, 0.348644f, 0.000000f, -8.952070f, 0.236598f, 0.000000f, -8.486689f, 0.132937f, 0.000000f, -8.015314f, 0.042629f, 0.000000f, -7.539016f, -0.030528f, 0.000000f, -7.058889f, -0.084389f, 0.000000f, 
-	-6.578042f, -0.117661f, 0.000000f, -6.102313f, -0.128383f, 0.000000f, -5.638580f, -0.113012f, 0.000000f, -5.192001f, -0.066837f, 0.000000f, -4.764553f, 0.014874f, 0.000000f, -4.355896f, 0.136099f, 0.000000f, -3.965680f, 0.299964f, 0.000000f, -3.595729f, 0.508557f, 0.000000f, 
-	-3.251173f, 0.762077f, 0.000000f, -2.940368f, 1.057937f, 0.000000f, -2.673671f, 1.390961f, 0.000000f, -2.461322f, 1.754601f, 0.000000f, -2.311167f, 2.141892f, 0.000000f, -2.227362f, 2.545393f, 0.000000f, -2.210760f, 2.956773f, 0.000000f, -2.260533f, 3.366733f, 0.000000f, 
-	-2.375752f, 3.764924f, 0.000000f, -2.555672f, 4.139495f, 0.000000f, -2.798370f, 4.477067f, 0.000000f, -3.098571f, 4.763999f, 0.000000f, -3.446198f, 4.988232f, 0.000000f, -3.826763f, 5.140059f, 0.000000f, -4.223272f, 5.211694f, 0.000000f, -4.618288f, 5.197400f, 0.000000f, 
-	-4.995145f, 5.095395f, 0.000000f, -5.338679f, 4.910221f, 0.000000f, -5.636212f, 4.653164f, 0.000000f, -5.878634f, 4.339877f, 0.000000f, -6.060548f, 3.986773f, 0.000000f, -6.179080f, 3.608354f, 0.000000f, -6.232460f, 3.216405f, 0.000000f, -6.219676f, 2.820448f, 0.000000f, 
-	-6.141235f, 2.428468f, 0.000000f, -5.999877f, 2.047423f, 0.000000f, -5.800480f, 1.683519f, 0.000000f, -5.549352f, 1.342267f, 0.000000f, -5.253495f, 1.028161f, 0.000000f, -4.920047f, 0.744088f, 0.000000f, -4.555899f, 0.490928f, 0.000000f, -4.167542f, 0.267760f, 0.000000f, 
-	-3.761050f, 0.072621f, 0.000000f, -3.341917f, -0.096637f, 0.000000f, -2.914650f, -0.241756f, 0.000000f, -2.482347f, -0.363877f, 0.000000f, -2.046430f, -0.463680f, 0.000000f, -1.606515f, -0.541768f, 0.000000f, -1.160533f, -0.599191f, 0.000000f, -0.705566f, -0.637927f, 0.000000f, 
-	-0.239610f, -0.660939f, 0.000000f, 0.236498f, -0.671498f, 0.000000f, 0.718370f, -0.672033f, 0.000000f, 1.199346f, -0.663326f, 0.000000f, 1.673147f, -0.644822f, 0.000000f, 2.136246f, -0.615810f, 0.000000f, 2.588543f, -0.576493f, 0.000000f, 3.032221f, -0.528202f, 0.000000f, 
-	3.469941f, -0.472900f, 0.000000f, 3.903761f, -0.412569f, 0.000000f, 4.335147f, -0.348808f, 0.000000f, 4.765448f, -0.282610f, 0.000000f, 5.196054f, -0.214412f, 0.000000f, 5.628194f, -0.144536f, 0.000000f, 6.062728f, -0.073901f, 0.000000f, 6.500143f, -0.004499f, 0.000000f, 
-	6.940607f, 0.060715f, 0.000000f, 7.384008f, 0.118218f, 0.000000f, 7.830073f, 0.164109f, 0.000000f, 8.278580f, 0.194239f, 0.000000f, 8.729328f, 0.204941f, 0.000000f, 9.181557f, 0.194458f, 0.000000f, 9.633205f, 0.164099f, 0.000000f, 10.080896f, 0.118246f, 0.000000f
-};
-
-const float tfx__path_preset_whispy_loops[294] = {
-	-7.529158f, 1.681942f, 0.000000f, -7.142783f, 1.568462f, 0.000000f, -6.752921f, 1.464058f, 0.000000f, -6.357323f, 1.372115f, 0.000000f, -5.955426f, 1.289967f, 0.000000f, -5.548116f, 1.213203f, 0.000000f, -5.137207f, 1.139685f, 0.000000f, -4.724632f, 1.069985f, 0.000000f, 
-	-4.311468f, 1.005310f, 0.000000f, -3.897368f, 0.945646f, 0.000000f, -3.480921f, 0.889453f, 0.000000f, -3.060801f, 0.834207f, 0.000000f, -2.637120f, 0.776676f, 0.000000f, -2.212366f, 0.712569f, 0.000000f, -1.791649f, 0.635771f, 0.000000f, -1.382326f, 0.537690f, 0.000000f, 
-	-0.993393f, 0.407589f, 0.000000f, -0.635212f, 0.234615f, 0.000000f, -0.319977f, 0.011205f, 0.000000f, -0.062630f, -0.263470f, 0.000000f, 0.118950f, -0.581136f, 0.000000f, 0.206083f, -0.923580f, 0.000000f, 0.184580f, -1.263960f, 0.000000f, 0.051539f, -1.570868f, 0.000000f, 
-	-0.180424f, -1.814339f, 0.000000f, -0.484455f, -1.970956f, 0.000000f, -0.825052f, -2.025717f, 0.000000f, -1.164404f, -1.971745f, 0.000000f, -1.467618f, -1.810746f, 0.000000f, -1.707023f, -1.554492f, 0.000000f, -1.865399f, -1.224327f, 0.000000f, -1.937004f, -0.847059f, 0.000000f, 
-	-1.925545f, -0.449528f, 0.000000f, -1.839723f, -0.054994f, 0.000000f, -1.688502f, 0.317772f, 0.000000f, -1.478510f, 0.653783f, 0.000000f, -1.214314f, 0.941115f, 0.000000f, -0.900278f, 1.171363f, 0.000000f, -0.542412f, 1.341232f, 0.000000f, -0.149442f, 1.453624f, 0.000000f, 
-	0.267423f, 1.516608f, 0.000000f, 0.696457f, 1.540513f, 0.000000f, 1.128368f, 1.535012f, 0.000000f, 1.558161f, 1.507956f, 0.000000f, 1.984687f, 1.465991f, 0.000000f, 2.409075f, 1.415664f, 0.000000f, 2.833758f, 1.363911f, 0.000000f, 3.261790f, 1.317908f, 0.000000f, 
-	3.695247f, 1.284855f, 0.000000f, 4.133231f, 1.271930f, 0.000000f, 4.571299f, 1.286333f, 0.000000f, 5.002564f, 1.335258f, 0.000000f, 5.418790f, 1.425668f, 0.000000f, 5.810287f, 1.563913f, 0.000000f, 6.165227f, 1.755153f, 0.000000f, 6.469427f, 2.001976f, 0.000000f, 
-	6.707106f, 2.301856f, 0.000000f, 6.862802f, 2.644515f, 0.000000f, 6.924239f, 3.011183f, 0.000000f, 6.885045f, 3.376563f, 0.000000f, 6.746232f, 3.712410f, 0.000000f, 6.516541f, 3.991571f, 0.000000f, 6.212396f, 4.192028f, 0.000000f, 5.857466f, 4.299921f, 0.000000f, 
-	5.481092f, 4.309883f, 0.000000f, 5.115286f, 4.222881f, 0.000000f, 4.790731f, 4.044353f, 0.000000f, 4.532431f, 3.784601f, 0.000000f, 4.356110f, 3.459824f, 0.000000f, 4.267026f, 3.090841f, 0.000000f, 4.261900f, 2.699294f, 0.000000f, 4.332578f, 2.304014f, 0.000000f, 
-	4.469344f, 1.919820f, 0.000000f, 4.663035f, 1.558138f, 0.000000f, 4.906178f, 1.227414f, 0.000000f, 5.193066f, 0.932661f, 0.000000f, 5.518806f, 0.675352f, 0.000000f, 5.878119f, 0.454511f, 0.000000f, 6.264873f, 0.268129f, 0.000000f, 6.672329f, 0.113816f, 0.000000f, 
-	7.093729f, -0.011237f, 0.000000f, 7.523129f, -0.110162f, 0.000000f, 7.956268f, -0.185786f, 0.000000f, 8.390854f, -0.239843f, 0.000000f, 8.825981f, -0.272614f, 0.000000f, 9.261103f, -0.283194f, 0.000000f, 9.695192f, -0.270282f, 0.000000f, 10.126706f, -0.233271f, 0.000000f, 
-	10.554363f, -0.173190f, 0.000000f, 10.977834f, -0.092745f, 0.000000f, 11.397480f, 0.004512f, 0.000000f, 11.813650f, 0.114647f, 0.000000f, 12.226837f, 0.232563f, 0.000000f, 12.638742f, 0.350849f, 0.000000f, 13.052684f, 0.460319f, 0.000000f, 13.472228f, 0.553206f, 0.000000f, 
-	13.898808f, 0.627570f, 0.000000f, 14.330275f, 0.689663f, 0.000000f
-};
-
-const float tfx__path_preset_infinity_loop1[204] = {
-	0.000000f, 0.972837f, 0.199923f, 0.000000f, 0.474194f, 0.222251f, 0.000000f, 0.972837f, 0.199923f, 0.000000f, 1.465767f, 0.278430f, 0.000000f, 1.932805f, 0.454554f, 0.000000f, 2.354820f, 0.721089f, 0.000000f, 2.714549f, 1.067117f, 0.000000f, 2.997271f, 1.478482f, 
-	0.000000f, 3.191392f, 1.938331f, 0.000000f, 3.288966f, 2.427840f, 0.000000f, 3.286007f, 2.926978f, 0.000000f, 3.182640f, 3.415303f, 0.000000f, 2.983083f, 3.872824f, 0.000000f, 2.695518f, 4.280817f, 0.000000f, 2.331704f, 4.622559f, 0.000000f, 1.906557f, 4.884069f, 
-	0.000000f, 1.437469f, 5.054635f, 0.000000f, 0.943642f, 5.127299f, 0.000000f, 0.445299f, 5.099059f, 0.000000f, -0.037162f, 4.971093f, 0.000000f, -0.483981f, 4.748613f, 0.000000f, -0.876878f, 4.440752f, 0.000000f, -1.199755f, 4.060121f, 0.000000f, -1.439392f, 3.622257f, 
-	0.000000f, -1.585991f, 3.145127f, 0.000000f, -1.633552f, 2.648251f, 0.000000f, -1.580106f, 2.151973f, 0.000000f, -1.427860f, 1.676617f, 0.000000f, -1.183049f, 1.241638f, 0.000000f, -0.855691f, 0.864840f, 0.000000f, -0.459175f, 0.561658f, 0.000000f, -0.009749f, 0.344497f, 
-	0.000000f, 0.474194f, 0.222251f, 0.000000f, 0.972837f, 0.199923f, 0.000000f, 1.466098f, 0.128941f, 0.000000f, 1.936032f, -0.036906f, 0.000000f, 2.364573f, -0.291246f, 0.000000f, 2.735264f, -0.624307f, 0.000000f, 3.033877f, -1.023285f, 0.000000f, 3.248895f, -1.472852f, 
-	0.000000f, 3.372081f, -1.955724f, 0.000000f, 3.398690f, -2.453358f, 0.000000f, 3.327711f, -2.946620f, 0.000000f, 3.161860f, -3.416557f, 0.000000f, 2.907515f, -3.845119f, 0.000000f, 2.574457f, -4.215808f, 0.000000f, 2.175478f, -4.514409f, 0.000000f, 1.725917f, -4.729424f, 
-	0.000000f, 1.243040f, -4.852621f, 0.000000f, 0.745410f, -4.879203f, 0.000000f, 0.252149f, -4.808245f, 0.000000f, -0.217784f, -4.642383f, 0.000000f, -0.646332f, -4.388041f, 0.000000f, -1.017027f, -4.054993f, 0.000000f, -1.315619f, -3.656011f, 0.000000f, -1.530642f, -3.206446f, 
-	0.000000f, -1.653824f, -2.723568f, 0.000000f, -1.680438f, -2.225932f, 0.000000f, -1.609451f, -1.732673f, 0.000000f, -1.443605f, -1.262736f, 0.000000f, -1.189268f, -0.834186f, 0.000000f, -0.856214f, -0.463492f, 0.000000f, -0.457235f, -0.164897f, 0.000000f, -0.007671f, 0.050126f, 
-	0.000000f, 0.475207f, 0.173310f, 0.000000f, 0.972837f, 0.199923f, 0.000000f, 0.474194f, 0.222251f, 0.000000f, 0.972837f, 0.199923f
-};
-
-const float tfx__path_preset_infinity_loop2[198] = {
-	0.000000f, 0.144379f, -0.368948f, 0.000000f, 0.546153f, -0.013604f, 0.000000f, 0.964475f, 0.304307f, 0.000000f, 1.355363f, 0.692264f, 0.000000f, 1.711848f, 1.152925f, 0.000000f, 2.026991f, 1.680841f, 0.000000f, 2.294327f, 2.260695f, 0.000000f, 2.508458f, 2.867810f, 
-	0.000000f, 2.658038f, 3.482686f, 0.000000f, 2.731355f, 4.100725f, 0.000000f, 2.725789f, 4.706430f, 0.000000f, 2.641743f, 5.272020f, 0.000000f, 2.482731f, 5.777150f, 0.000000f, 2.255292f, 6.206300f, 0.000000f, 1.968747f, 6.548832f, 0.000000f, 1.634830f, 6.798283f, 
-	0.000000f, 1.267211f, 6.951271f, 0.000000f, 0.880942f, 7.006386f, 0.000000f, 0.491837f, 6.963348f, 0.000000f, 0.115825f, 6.822663f, 0.000000f, -0.231699f, 6.585835f, 0.000000f, -0.536508f, 6.256096f, 0.000000f, -0.786122f, 5.839472f, 0.000000f, -0.970319f, 5.345869f, 
-	0.000000f, -1.081555f, 4.789821f, 0.000000f, -1.115262f, 4.190497f, 0.000000f, -1.070034f, 3.570651f, 0.000000f, -0.947668f, 2.954389f, 0.000000f, -0.753076f, 2.363954f, 0.000000f, -0.494056f, 1.816068f, 0.000000f, -0.180945f, 1.318688f, 0.000000f, 0.173828f, 0.869130f, 
-	0.000000f, 0.556266f, 0.454306f, 0.000000f, 0.951382f, 0.053298f, 0.000000f, 1.343786f, -0.358178f, 0.000000f, 1.718285f, -0.802469f, 0.000000f, 2.060445f, -1.295167f, 0.000000f, 2.357123f, -1.841933f, 0.000000f, 2.596952f, -2.437589f, 0.000000f, 2.770757f, -3.067433f, 
-	0.000000f, 2.871894f, -3.710153f, 0.000000f, 2.896503f, -4.341445f, 0.000000f, 2.843656f, -4.937447f, 0.000000f, 2.715392f, -5.477365f, 0.000000f, 2.516648f, -5.944986f, 0.000000f, 2.255062f, -6.329090f, 0.000000f, 1.940688f, -6.622950f, 0.000000f, 1.585608f, -6.823258f, 
-	0.000000f, 1.203467f, -6.928858f, 0.000000f, 0.808951f, -6.939608f, 0.000000f, 0.417221f, -6.855692f, 0.000000f, 0.043330f, -6.677515f, 0.000000f, -0.298352f, -6.406212f, 0.000000f, -0.594696f, -6.044653f, 0.000000f, -0.834313f, -5.598682f, 0.000000f, -1.007993f, -5.078264f, 
-	0.000000f, -1.109053f, -4.498192f, 0.000000f, -1.135694f, -3.864655f, 0.000000f, -1.088147f, -3.201942f, 0.000000f, -0.967038f, -2.543253f, 0.000000f, -0.775831f, -1.911750f, 0.000000f, -0.520616f, -1.331681f, 0.000000f, -0.209799f, -0.818895f, 0.000000f, 0.144379f, -0.368948f, 
-	0.000000f, 0.546153f, -0.013604f, 0.000000f, 0.964475f, 0.304307f
-};
-
-const float tfx__path_preset_fly_path[276] = {
-	-13.453751f, -0.114839f, 0.810795f, -11.865257f, 0.000000f, 0.281245f, -10.098850f, 0.000000f, 0.000000f, -9.063751f, 0.000000f, 0.000000f, -8.028650f, 0.000000f, 0.000000f, -6.993552f, 0.000000f, 0.000000f, -5.958451f, 0.000000f, 0.000000f, -5.059327f, 0.124914f, 0.497396f, 
-	-4.160202f, 0.249828f, 0.994793f, -3.261076f, 0.374742f, 1.492190f, -2.361951f, 0.499656f, 1.989586f, -2.155735f, 0.367824f, 2.995332f, -1.949517f, 0.235992f, 4.001080f, -1.743299f, 0.104160f, 5.006827f, -1.537082f, -0.027672f, 6.012574f, -1.330865f, -0.159505f, 7.018320f, 
-	-1.124648f, -0.291337f, 8.024067f, -0.918430f, -0.423169f, 9.029815f, 0.065629f, -0.260775f, 9.306737f, 1.049687f, -0.098382f, 9.583660f, 2.033750f, 0.064013f, 9.860583f, 3.017809f, 0.226407f, 10.137506f, 4.001871f, 0.388801f, 10.414429f, 4.863249f, 0.141254f, 9.896571f, 
-	5.724630f, -0.106293f, 9.378711f, 6.586012f, -0.353840f, 8.860853f, 7.447392f, -0.601387f, 8.342998f, 8.308767f, -0.848934f, 7.825137f, 9.170145f, -1.096480f, 7.307280f, 9.054326f, -1.201880f, 6.284093f, 8.938505f, -1.307280f, 5.260907f, 8.822686f, -1.412680f, 4.237725f, 
-	8.706867f, -1.518079f, 3.214543f, 8.591048f, -1.623479f, 2.191361f, 8.475229f, -1.728878f, 1.168179f, 8.359410f, -1.834278f, 0.144998f, 8.243591f, -1.939677f, -0.878184f, 7.210654f, -1.944792f, -0.811549f, 6.177718f, -1.949906f, -0.744915f, 5.144782f, -1.955021f, -0.678280f, 
-	4.111845f, -1.960136f, -0.611645f, 3.427018f, -1.633621f, 0.092504f, 2.742191f, -1.307106f, 0.796652f, 2.057363f, -0.980592f, 1.500800f, 1.372537f, -0.654077f, 2.204949f, 0.687710f, -0.327562f, 2.909097f, 0.002882f, -0.001048f, 3.613246f, -0.681942f, 0.325466f, 4.317392f, 
-	-1.366772f, 0.651982f, 5.021543f, -2.051598f, 0.978495f, 5.725689f, -2.736426f, 1.305011f, 6.429838f, -3.726558f, 1.242576f, 6.725073f, -4.716691f, 1.180140f, 7.020308f, -5.706825f, 1.117707f, 7.315540f, -5.880612f, 1.125261f, 6.295168f, -6.054396f, 1.132815f, 5.274794f, 
-	-6.228182f, 1.140369f, 4.254415f, -6.401966f, 1.147923f, 3.234039f, -6.575748f, 1.155478f, 2.213663f, -6.749534f, 1.163033f, 1.193282f, -7.327647f, 0.776775f, 0.426466f, -7.905760f, 0.390515f, -0.340355f, -8.483875f, 0.004254f, -1.107171f, -9.061987f, -0.382006f, -1.873988f, 
-	-8.926970f, -0.285420f, -2.895683f, -8.791956f, -0.188834f, -3.917377f, -8.656939f, -0.092248f, -4.939072f, -8.521921f, 0.004338f, -5.960767f, -8.386904f, 0.100924f, -6.982462f, -9.402067f, 0.069902f, -6.782714f, -10.417231f, 0.038879f, -6.582964f, -11.432394f, 0.007856f, -6.383214f, 
-	-12.447557f, -0.023168f, -6.183463f, -13.462721f, -0.054190f, -5.983714f, -14.296976f, -0.082278f, -5.371631f, -15.131229f, -0.110365f, -4.759547f, -15.965483f, -0.138453f, -4.147460f, -16.799740f, -0.166540f, -3.535377f, -17.633997f, -0.194626f, -2.923287f, -18.468250f, -0.222714f, -2.311207f, 
-	-18.467600f, -0.210803f, -1.276187f, -18.466948f, -0.198893f, -0.241166f, -18.466297f, -0.186982f, 0.793854f, -18.465647f, -0.175071f, 1.828873f, -18.464996f, -0.163160f, 2.863894f, -17.505991f, -0.167634f, 2.474413f, -16.546984f, -0.172109f, 2.084929f, -15.587976f, -0.176584f, 1.695447f, 
-	-14.628969f, -0.181058f, 1.305965f, -13.453751f, -0.114839f, 0.810795f, -11.865257f, 0.000000f, 0.281245f, -10.098850f, 0.000000f, 0.000000f
-};
-
-const float tfx__path_preset_meander[99] = {
-	-1.130700f, 0.885696f, -0.573026f, -0.671597f, 1.094656f, -0.472017f, -0.286400f, 1.344134f, -0.269407f, 0.032087f, 1.618764f, 0.006753f, 0.319323f, 1.904248f, 0.315902f, 0.636071f, 2.184167f, 0.600827f, 1.006661f, 2.446089f, 0.831720f, 1.432142f, 2.665816f, 1.000588f, 
-	1.901490f, 2.827921f, 1.105987f, 2.396248f, 2.934872f, 1.156823f, 2.902027f, 2.996876f, 1.170794f, 3.411440f, 3.026704f, 1.169021f, 3.921411f, 3.038018f, 1.175556f, 4.428101f, 3.046695f, 1.221766f, 4.918196f, 3.070997f, 1.346873f, 5.363026f, 3.125611f, 1.580408f, 
-	5.747606f, 3.207853f, 1.902898f, 6.088867f, 3.304912f, 2.269241f, 6.413656f, 3.406392f, 2.648317f, 6.748459f, 3.503600f, 3.019661f, 7.107994f, 3.580318f, 3.370543f, 7.414164f, 3.636668f, 3.768565f, 7.636506f, 3.696107f, 4.224109f, 7.827977f, 3.757652f, 4.692949f, 
-	8.023890f, 3.829451f, 5.156253f, 8.224380f, 3.926459f, 5.613540f, 8.394526f, 4.062737f, 6.082202f, 8.514643f, 4.224124f, 6.542165f, 8.589557f, 4.406023f, 7.016800f, 8.625130f, 4.599983f, 7.492012f, 8.639706f, 4.805804f, 7.967689f, 8.698837f, 5.031759f, 8.419838f, 
-	8.850214f, 5.274874f, 8.810685f
-};
-
 
 //-----------------------------------------------------------
 //Section: String_Buffers
 //-----------------------------------------------------------
 
 int tfx_FormatString(char *buf, size_t buf_size, const char *fmt, va_list args);
-
-#ifdef __cplusplus
 
 //Very simple string builder for short stack based strings
 template<size_t N>
@@ -3678,64 +3265,31 @@ struct tfx_str_t {
 		Clear();
 		va_list args;
 		va_start(args, format);
-
-		va_list args_copy;
-		va_copy(args_copy, args);
-
-		int len = tfx_FormatString(NULL, 0, format, args);         // FIXME-OPT: could do a first pass write attempt, likely successful on first pass.
-		if (len <= 0)
-		{
-			va_end(args_copy);
-			return;
-		}
-
-		const int write_off = (current_size != 0) ? current_size : 1;
-		TFX_ASSERT(write_off + (tfxU32)len < capacity);	//Trying to write outside of buffer space, string too small!
-		tfx_FormatString(&data[write_off - 1], (size_t)len + 1, format, args_copy);
-		va_end(args_copy);
-
+		Appendv(format, args);
 		va_end(args);
-		current_size = len + 1;
 	}
 	void Appendf(const char *format, ...) {
 		va_list args;
 		va_start(args, format);
-
-		va_list args_copy;
-		va_copy(args_copy, args);
-
-		int len = tfx_FormatString(NULL, 0, format, args);         // FIXME-OPT: could do a first pass write attempt, likely successful on first pass.
-		if (len <= 0)
-		{
-			va_end(args_copy);
-			return;
-		}
-
-		const int write_off = (current_size != 0) ? current_size : 1;
-		TFX_ASSERT(write_off + (tfxU32)len < capacity);	//Trying to write outside of buffer space, string too small!
-		tfx_FormatString(&data[write_off - 1], (size_t)len + 1, format, args_copy);
-		va_end(args_copy);
-
+		Appendv(format, args);
 		va_end(args);
-		current_size += len;
 	}
 	void Appendv(const char *format, va_list args) {
 		va_list args_copy;
 		va_copy(args_copy, args);
 
-		int len = tfx_FormatString(NULL, 0, format, args);         // FIXME-OPT: could do a first pass write attempt, likely successful on first pass.
-		if (len <= 0)
-		{
+		int len = tfx_FormatString(NULL, 0, format, args);
+		if (len <= 0) {
 			va_end(args_copy);
 			return;
 		}
 
-		const int write_off = (current_size != 0) ? current_size : 1;
-		TFX_ASSERT(write_off + (tfxU32)len < capacity);	//Trying to write outside of buffer space, string too small!
-		tfx_FormatString(&data[write_off - 1], (size_t)len + 1, format, args_copy);
+		const tfxU32 write_offset = (current_size != 0) ? current_size : 1;
+		TFX_ASSERT(write_offset + (tfxU32)len < capacity);	//Trying to write outside of buffer space, string too small!
+		tfx_FormatString(&data[write_offset - 1], (size_t)len + 1, format, args_copy);
 
 		va_end(args_copy);
-		current_size += len;
+		current_size = write_offset + (tfxU32)len;
 	}
 	inline void Append(char c) { if (current_size) { pop(); } push_back(c); NullTerminate(); }
 	inline void Trim(char c = ' ') { if (!Length()) return; if (back() == 0) pop(); while (back() == c && current_size) { pop(); } NullTerminate(); }
@@ -3755,20 +3309,6 @@ struct tfx_str_t {
 //-----------------------------------------------------------
 //Containers_and_Memory
 //-----------------------------------------------------------
-
-#else
-
-typedef struct tfx_vector_s {
-	tfxU32 current_size;
-	tfxU32 capacity;
-	tfxU32 volatile locked;
-	tfxU32 alignment;
-	void *data;
-} tfx_vector_t;
-
-#endif
-
-#ifdef __cplusplus
 
 //Storage
 //Credit to ocornut https://github.com/ocornut for tfxvec although it's quite a lot different now.
@@ -3816,6 +3356,7 @@ struct tfx_vector_t {
 	inline const T &parent() const { TFX_ASSERT(current_size > 1); return data[current_size - 2]; }
 	inline void				copy(const tfx_vector_t<T> &src) { clear(); resize(src.current_size); if (current_size) memcpy((void *)data, (const void *)src.data, (size_t)current_size * sizeof(T)); }
 	inline tfxU32			_grow_capacity(tfxU32 sz) const { tfxU32 new_capacity = capacity ? (capacity + capacity / 2) : 8; return new_capacity > sz ? new_capacity : sz; }
+	inline void				add_space(tfxU32 extra_size) { if (current_size + extra_size > capacity) reserve(_grow_capacity(current_size + extra_size)); current_size += extra_size; }
 	inline void				resize(tfxU32 new_size) { if (new_size > capacity) reserve(_grow_capacity(new_size)); current_size = new_size; }
 	inline void				resize(tfxU32 new_size, const T &v) { if (new_size > capacity) reserve(_grow_capacity(new_size)); if (new_size > current_size) for (tfxU32 n = current_size; n < new_size; n++) memcpy((void *)&data[n], (const void *)&v, sizeof(v)); current_size = new_size; }
 	inline void				shrink(tfxU32 new_size) { TFX_ASSERT(new_size <= current_size); current_size = new_size; }
@@ -3891,15 +3432,22 @@ struct tfx_vector_t {
 	inline tfxU32			index_from_ptr(const T *it) const { TFX_ASSERT(it >= data && it < data + current_size); const ptrdiff_t off = it - data; return (tfxU32)off; }
 };
 
-#define tfxCastBuffer(type, buffer) static_cast<type*>(buffer->data)
-#define tfxCastBufferRef(type, buffer) static_cast<type*>(buffer.data)
-
-#else
-
-#define tfxCastBuffer(type, buffer) (type*)buffer->data
-#define tfxCastBufferRef(type, buffer) (type*)buffer.data
-
-#endif
+//Swap raw fields without triggering copy constructor or ~tfx_vector_t assert
+template <typename T>
+tfxINTERNAL inline void tfx__swap_vector(tfx_vector_t<T> &a, tfx_vector_t<T> &b) {
+	T *data = a.data;
+	tfxU32 current_size = a.current_size;
+	tfxU32 capacity = a.capacity;
+	tfxU32 alignment = a.alignment;
+	a.data = b.data;
+	a.current_size = b.current_size;
+	a.capacity = b.capacity;
+	a.alignment = b.alignment;
+	b.data = data;
+	b.current_size = current_size;
+	b.capacity = capacity;
+	b.alignment = alignment;
+}
 
 //Used in tfx_soa_buffer_t to store pointers to arrays inside a struct of arrays
 typedef struct tfx_soa_data_s {
@@ -3918,74 +3466,17 @@ typedef struct tfx_soa_buffer_s {
 	size_t struct_size;						//The size of the struct (each member unit size added up)
 	tfxU32 current_size;					//current size of each array
 	tfxU32 start_index;						//Start index if you're using the buffer as a ring buffer
-	tfxU32 last_bump;						//the amount the the start index was bumped by the last time tfx__bump_soa_buffer was called
 	tfxU32 capacity;						//capacity of each array
 	tfxU32 block_size;						//Keep the capacity to the nearest block size
 	tfxU32 buffer_amount;					//Specify an amount of extra space there should be in addition to the max capacity. This is so that in a ring buffer if you want to align to the nearest block_size amount you
 											//can avoid looping over data twice once at the beginning and again at the end
 	tfxU32 alignment;						//The alignment of the memory. If you're planning on using simd for the memory, then 16 will be necessary.
-#ifdef __cplusplus
 	tfx_vector_t<tfx_soa_data_t> array_ptrs;    //Container for all the pointers into the arena
-#else
-	tfx_vector_t array_ptrs;    //Container for all the pointers into the arena
-#endif
 	void *struct_of_arrays;					//Pointer to the struct of arrays. Important that this is a stable pointer! Set with tfx__finish_soa_buffer_setup
 	void *data;								//Pointer to the area in memory that contains all of the array data    
 }tfx_soa_buffer_t;
 
 #ifdef __cplusplus
-
-//This simple container struct was created for storing instance_data in the effect manager. I didn't want this templated because either 2d or 3d instance_data could be used so
-//I wanted to cast as needed when writing and using the sprite data. See simple cast macros above tfxCastBuffer and tfxCastBufferRef. However, now that 2d/3d effects are now unified
-//can probably just delete this and use a tfx_vector_t container instead.
-struct tfx_buffer_t {
-	tfxU32 current_size;
-	tfxU32 capacity;
-	tfxU32 struct_size;
-	tfxU32 alignment;
-	void *data;
-
-	inline				tfx_buffer_t() { struct_size = current_size = capacity = alignment = 0; data = nullptr; }
-	inline void         free() { if (data) { current_size = capacity = alignment = 0; tfxFREE(data); data = nullptr; } }
-	inline void         clear() { if (data) { current_size = 0; } }
-	inline void			reserve(tfxU32 new_capacity) {
-		TFX_ASSERT(struct_size);	//Must assign a value to struct size
-		if (new_capacity <= capacity) return;
-		void *new_data;
-		if (alignment != 0) {
-			new_data = tfxALLOCATE_ALIGNED((size_t)new_capacity * struct_size, alignment);
-		} else {
-			new_data = tfxREALLOCATE(data, (size_t)new_capacity * struct_size);
-		}
-		TFX_ASSERT(new_data);    //Unable to allocate memory. todo: better handling
-		if (data) {
-			memcpy(new_data, data, (size_t)current_size * struct_size);
-			tfxFREE(data);
-		}
-		data = new_data;
-		capacity = new_capacity;
-	}
-	inline tfxU32       _grow_capacity(tfxU32 size) const { tfxU32 new_capacity = capacity ? (capacity + capacity / 2) : 8; return new_capacity > size ? new_capacity : size; }
-	inline void         add_space(tfxU32 extra_size) { if (current_size + extra_size > capacity) reserve(_grow_capacity(current_size + extra_size)); current_size += extra_size; }
-	inline void         resize(tfxU32 new_size) { if (new_size > capacity) reserve(_grow_capacity(new_size)); current_size = new_size; }
-	inline tfxU32		size_in_bytes() { return current_size * struct_size; }
-	inline const tfxU32	size_in_bytes() const { return current_size * struct_size; }
-};
-
-tfxINTERNAL inline tfx_buffer_t tfxCreateBuffer(tfxU32 struct_size, tfxU32 alignment) {
-	tfx_buffer_t buffer;
-	buffer.struct_size = struct_size;
-	buffer.alignment = alignment;
-	return buffer;
-}
-
-tfxINTERNAL inline void tfxReconfigureBuffer(tfx_buffer_t *buffer, size_t new_struct_size) {
-	if ((tfxU32)new_struct_size == buffer->struct_size) return;
-	tfxU32 size_in_bytes = buffer->capacity * buffer->struct_size;
-	tfxU32 new_capacity = size_in_bytes / (tfxU32)new_struct_size;
-	buffer->capacity = new_capacity;
-	buffer->struct_size = (tfxU32)new_struct_size;
-}
 
 //Simple storage map for storing things by key/pair. The data will be in order that you add items, but the map will be in key order so just do a foreach on the data
 //and use At() to retrieve data items by name use [] overload to fetch by index if you have that.
@@ -4081,15 +3572,7 @@ struct tfx_storage_map_t {
 	//to re-align them
 	inline void Remove(const char *name) {
 		tfxKey key = tfx_Hash(&hasher, name, strlen(name), 0);
-		pair *it = LowerBound(key);
-		tfxU32 index = it->index;
-		T *list_it = &data[index];
-		map.erase(it);
-		data.erase(list_it);
-		for (auto &p : map) {
-			if (p.index < index) continue;
-			p.index--;
-		}
+		Remove(key);
 	}
 
 	//Remove an item from the data. Slow function, 2 memmoves and then the map has to be iterated and indexes reduced by one
@@ -4140,7 +3623,7 @@ struct tfx_storage_map_t {
 	}
 
 	inline T &AtInt(int name) {
-		int index = GetIntIndex(name);
+		int index = GetIndex((tfxKey)name);
 		TFX_ASSERT(index > -1);                        //Key was not found
 		return data[index];
 	}
@@ -4172,14 +3655,6 @@ struct tfx_storage_map_t {
 
 	int GetIndex(const char *name, tfxU32 length = 0) {
 		tfxKey key = tfx_Hash(&hasher, name, length ? length : strlen(name), 0);
-		pair *it = LowerBound(key);
-		if (it == map.end() || it->key != key)
-			return -1;
-		return it->index;
-	}
-
-	int GetIntIndex(int name) {
-		tfxKey key = name;
 		pair *it = LowerBound(key);
 		if (it == map.end() || it->key != key)
 			return -1;
@@ -4248,7 +3723,6 @@ inline void tfx__init_soa_buffer(tfx_soa_buffer_t *buffer) {
 	buffer->struct_size = 0;
 	buffer->current_size = 0;
 	buffer->start_index = 0;
-	buffer->last_bump = 0;
 	buffer->capacity = 0;
 	buffer->alignment = 4;
 	buffer->block_size = tfxDataWidth;
@@ -4318,53 +3792,51 @@ inline void tfx__finish_soa_buffer_setup(tfx_soa_buffer_t *buffer, void *struct_
 	}
 }
 
-//Call this function to increase the capacity of all the arrays in the buffer. Data that is already in the arrays is preserved if keep_data passed as true (default).
-inline bool tfx__grow_soa_arrays(tfx_soa_buffer_t *buffer, tfxU32 new_target_size, bool keep_data = true, bool exact = false) {
-	TFX_ASSERT(buffer->capacity);            //buffer must already have a capacity!
-	tfxU32 new_capacity = 0;
-	new_capacity = new_target_size > buffer->capacity ? new_target_size : buffer->capacity + buffer->capacity / 2;
-	new_capacity = exact ? new_capacity : (new_capacity / buffer->block_size + 1) * buffer->block_size;
+tfxINTERNAL inline void tfx__reallocate_soa_arrays(tfx_soa_buffer_t *buffer, tfxU32 new_capacity, bool keep_data, bool reset_start_index) {
 	void *new_data = tfxALLOCATE_ALIGNED(tfx__get_soa_capacity_requirement(buffer, new_capacity), buffer->alignment);
 	TFX_ASSERT(new_data);    //Unable to allocate memory. Todo: better handling
 	const bool wrapped = buffer->start_index + buffer->current_size > buffer->capacity;
+	const tfxU32 copy_rows = buffer->capacity < new_capacity ? buffer->capacity : new_capacity;
 	size_t running_offset = 0;
-	for (tfxU32 i = 0; i != buffer->array_ptrs.current_size; ++i) {
-		size_t capacity = buffer->capacity * buffer->array_ptrs[i].unit_size;
-		size_t start_index = buffer->start_index * buffer->array_ptrs[i].unit_size;
+	for (tfxU32 array_index = 0; array_index != buffer->array_ptrs.current_size; ++array_index) {
+		size_t unit_size = buffer->array_ptrs[array_index].unit_size;
+		size_t copy_bytes = copy_rows * unit_size;
+		size_t start_bytes = buffer->start_index * unit_size;
 		size_t copied_bytes = 0;
 		if (keep_data) {
 			//Wrapped when the last row is past the end, including the case where it sits exactly at index 0
 			if (wrapped) {
-				memcpy((char *)new_data + running_offset, (char *)buffer->array_ptrs[i].ptr + start_index, (size_t)(capacity - start_index));
-				memcpy((char *)new_data + (capacity - start_index) + running_offset, (char *)buffer->array_ptrs[i].ptr, (size_t)(start_index));
-				copied_bytes = capacity;
+				memcpy((char *)new_data + running_offset, (char *)buffer->array_ptrs[array_index].ptr + start_bytes, copy_bytes - start_bytes);
+				memcpy((char *)new_data + running_offset + (copy_bytes - start_bytes), (char *)buffer->array_ptrs[array_index].ptr, start_bytes);
+				copied_bytes = copy_bytes;
 			} else {
-				memcpy((char *)new_data + running_offset, (char *)buffer->array_ptrs[i].ptr + start_index, (size_t)(capacity - start_index));
-				copied_bytes = capacity - start_index;
+				memcpy((char *)new_data + running_offset, (char *)buffer->array_ptrs[array_index].ptr + start_bytes, copy_bytes - start_bytes);
+				copied_bytes = copy_bytes - start_bytes;
 			}
 		}
-		memset((char *)new_data + running_offset + copied_bytes, 0, buffer->array_ptrs[i].unit_size * new_capacity - copied_bytes);
-		running_offset += buffer->array_ptrs[i].unit_size * new_capacity;
+		memset((char *)new_data + running_offset + copied_bytes, 0, unit_size * new_capacity - copied_bytes);
+		buffer->array_ptrs[array_index].ptr = (char *)new_data + running_offset;
+		memcpy((char *)buffer->struct_of_arrays + buffer->array_ptrs[array_index].offset, &buffer->array_ptrs[array_index].ptr, sizeof(void *));
+		running_offset += unit_size * new_capacity;
 		size_t mod = running_offset % buffer->alignment;
 		running_offset += mod ? buffer->alignment - mod : 0;
 	}
 	void *old_data = buffer->data;
-
 	buffer->data = new_data;
 	buffer->capacity = new_capacity;
 	buffer->current_arena_size = new_capacity * buffer->struct_size;
-	running_offset = 0;
-	for (tfxU32 i = 0; i != buffer->array_ptrs.current_size; ++i) {
-		buffer->array_ptrs[i].ptr = (char *)buffer->data + running_offset;
-		memcpy((char *)buffer->struct_of_arrays + buffer->array_ptrs[i].offset, &buffer->array_ptrs[i].ptr, sizeof(void *));
-		running_offset += buffer->array_ptrs[i].unit_size * buffer->capacity;
-		size_t mod = running_offset % buffer->alignment;
-		running_offset += mod ? buffer->alignment - mod : 0;
-	}
 	tfxFREE(old_data);
+	if (reset_start_index) {
+		buffer->start_index = 0;
+	}
+}
 
-	buffer->start_index = 0;
-
+//Call this function to increase the capacity of all the arrays in the buffer. Data that is already in the arrays is preserved if keep_data passed as true (default).
+inline bool tfx__grow_soa_arrays(tfx_soa_buffer_t *buffer, tfxU32 new_target_size, bool keep_data = true, bool exact = false) {
+	TFX_ASSERT(buffer->capacity);            //buffer must already have a capacity!
+	tfxU32 new_capacity = new_target_size > buffer->capacity ? new_target_size : buffer->capacity + buffer->capacity / 2;
+	new_capacity = exact ? new_capacity : (new_capacity / buffer->block_size + 1) * buffer->block_size;
+	tfx__reallocate_soa_arrays(buffer, new_capacity, keep_data, true);
 	return true;
 }
 
@@ -4432,7 +3904,6 @@ inline void tfx__bump_soa_buffer_amount(tfx_soa_buffer_t *buffer, tfxU32 amount)
 	buffer->start_index += amount;
 	buffer->start_index %= buffer->capacity;
 	buffer->current_size -= amount;
-	buffer->last_bump = amount;
 }
 
 //Free the SoA buffer
@@ -4461,38 +3932,7 @@ inline void tfx__trim_soa_buffer(tfx_soa_buffer_t *buffer) {
 	}
 	TFX_ASSERT(buffer->current_size < buffer->capacity);
 	tfxU32 new_capacity = buffer->current_size + buffer->buffer_amount;
-	void *new_data = tfxALLOCATE_ALIGNED(tfx__get_soa_capacity_requirement(buffer, new_capacity), buffer->alignment);
-	TFX_ASSERT(new_data);    //Unable to allocate memory. Todo: better handling
-	memset(new_data, 0, new_capacity * buffer->struct_size);
-	size_t running_offset = 0;
-	for (tfxU32 i = 0; i != buffer->array_ptrs.current_size; ++i) {
-		size_t capacity = new_capacity * buffer->array_ptrs[i].unit_size;
-		size_t start_index = buffer->start_index * buffer->array_ptrs[i].unit_size;
-		if ((buffer->start_index + buffer->current_size - 1) > buffer->capacity) {
-			memcpy((char *)new_data + running_offset, (char *)buffer->array_ptrs[i].ptr + start_index, (size_t)(capacity - start_index));
-			memcpy((char *)new_data + (capacity - start_index) + running_offset, (char *)buffer->array_ptrs[i].ptr, (size_t)(start_index));
-		} else {
-			memcpy((char *)new_data + running_offset, (char *)buffer->array_ptrs[i].ptr + start_index, (size_t)(capacity - start_index));
-		}
-		running_offset += buffer->array_ptrs[i].unit_size * new_capacity;
-		size_t mod = running_offset % buffer->alignment;
-		running_offset += mod ? buffer->alignment - mod : 0;
-
-	}
-	void *old_data = buffer->data;
-
-	buffer->data = new_data;
-	buffer->capacity = new_capacity;
-	buffer->current_arena_size = new_capacity * buffer->struct_size;
-	running_offset = 0;
-	for (tfxU32 i = 0; i != buffer->array_ptrs.current_size; ++i) {
-		buffer->array_ptrs[i].ptr = (char *)buffer->data + running_offset;
-		memcpy((char *)buffer->struct_of_arrays + buffer->array_ptrs[i].offset, &buffer->array_ptrs[i].ptr, sizeof(void *));
-		running_offset += buffer->array_ptrs[i].unit_size * buffer->capacity;
-		size_t mod = running_offset % buffer->alignment;
-		running_offset += mod ? buffer->alignment - mod : 0;
-	}
-	tfxFREE(old_data);
+	tfx__reallocate_soa_arrays(buffer, new_capacity, true, false);
 }
 
 #define tmpStack(type, name) tfx_vector_t<type> name
@@ -4729,7 +4169,6 @@ struct tfx_line_t {
 
 #endif
 
-#ifdef __cplusplus
 //A char buffer you can use to load a file into and read from
 //Has no deconstructor so make sure you call Free() when done
 //This is meant for limited usage in timeline fx only and not recommended for use outside!
@@ -4836,60 +4275,6 @@ tfxAPI_EDITOR inline void tfx__free_stream(tfx_stream stream) {
 	tfxFREE(stream);
 }
 
-#else
-
-#define tfx_str_(size)	\
-typedef struct tfx_str##size##_s {	\
-	char data[size];	\
-	tfxU32 current_size;	\
-}tfx_str##size##_t
-
-tfx_str_(32);
-tfx_str_(64);
-tfx_str_(128);
-tfx_str_(256);
-tfx_str_(512);
-
-typedef struct tfx_storage_map_s {
-	tfx_hasher_t hasher;
-	tfx_vector_t map;
-	tfx_vector_t data;
-} tfx_storage_map_t;
-
-typedef struct tfx_buffer_s {
-	tfxU32 current_size;
-	tfxU32 capacity;
-	tfxU32 struct_size;
-	tfxU32 alignment;
-	void *data;
-} tfx_buffer_t;
-
-typedef struct tfx_bucket_array_s {
-	tfxU32 current_size;
-	tfxU32 capacity;
-	tfxU32 size_of_each_bucket;
-	tfxLONG volatile locked;
-	tfx_vector_t bucket_list;
-} tfx_bucket_array_t;
-
-typedef struct tfx_str_s tfx_str_t;
-typedef struct tfx_storage_map_s tfx_storage_map_t;
-typedef struct tfx_soa_data_s tfx_soa_data_t;
-typedef struct tfx_soa_buffer_s tfx_soa_buffer_t;
-typedef struct tfx_bucket_s tfx_bucket_t;
-typedef struct tfx_line_s tfx_line_t;
-typedef struct tfx_stream_s {
-	tfxU32 magic;
-	tfxU64 size;
-	tfxU64 capacity;
-	tfxU64 position;
-	char *data;
-} tfx_stream_t;
-
-tfxMAKE_HANDLE(tfx_stream)
-
-#endif	//__cplusplus
-
 
 //-----------------------------------------------------------
 //Section: Global_Variables
@@ -4933,11 +4318,7 @@ typedef struct tfx_queue_processor_s {
 
 typedef struct tfx_data_types_dictionary_s {
 	int initialised;
-#ifdef __cplusplus
 	tfx_storage_map_t<tfx_data_type> names_and_types;
-#else
-	tfx_storage_map_t names_and_types;
-#endif
 } tfx_data_types_dictionary_t;
 
 //A slot keeps its library and local layer while that library is loaded, because a ribbon bakes its slot in at spawn
@@ -4959,37 +4340,20 @@ typedef struct tfx_storage_s {
 	tfx_data_types_dictionary_t data_types;
 	tfx_queue_processor_t thread_queues;
 	tfx_hasher_t hasher;
-#ifdef __cplusplus
 	tfx_storage_map_t<tfx_stage> stages;
 	tfx_storage_map_t<tfx_library> libraries;
 	tfx_storage_map_t<tfx_animation_manager> animation_managers;
 	tfx_storage_map_t<tfxU32> graph_indexes;
+	tfx_storage_map_t<tfxU32> property_lookup;
 	tfx_storage_map_t<tfxU32> tips_shown;				//Path hashes of effects whose once per process tips have been shown
-#else
-	tfx_storage_map_t stages;
-	tfx_storage_map_t libraries;
-	tfx_storage_map_t animation_managers;
-	tfx_storage_map_t graph_indexes;
-	tfx_storage_map_t tips_shown;
-#endif
 	tfx_sync_t tips_mutex;
-	tfx_buffer_t gpu_graph_data;
-#ifdef __cplusplus
+	tfx_vector_t<tfx_gpu_graph_data_t> gpu_graph_data;
 	tfx_vector_t<tfxU32> free_graph_lookup_blocks;		//Offsets of blocks released by freed template emitters, emptied by every rebuild
-#else
-	tfx_vector_t free_graph_lookup_blocks;
-#endif
 	tfxU32 gpu_graph_lookups_version;					//tfx_GetGPUGraphLookupsVersion
 	//Filled by tfx_UpdateGlobalGPUData from every placed library, in tfxStore->libraries order
-#ifdef __cplusplus
 	tfx_vector_t<tfx_gpu_particle_properties_t> global_particle_properties;
 	tfx_vector_t<tfx_global_ramp_layer_t> global_ramp_layers;
 	tfx_vector_t<tfxU32> free_global_ramp_layers;
-#else
-	tfx_vector_t global_particle_properties;
-	tfx_vector_t global_ramp_layers;
-	tfx_vector_t free_global_ramp_layers;
-#endif
 	tfx_gpu_shapes global_gpu_shapes;
 	tfxU32 global_particle_properties_version;
 	tfxU32 global_color_ramps_version;
@@ -5045,15 +4409,6 @@ tfxINTERNAL inline tfxU32 tfx__atomic_increment(volatile tfxU32 *value) {
 	return __sync_fetch_and_add(value, 1) + 1;
 #endif
 }
-
-tfxINTERNAL inline int tfx__atomic_compare_exchange(volatile int *dest, int exchange, int comparand) {
-#ifdef _WIN32
-	return _InterlockedCompareExchange((long *)dest, exchange, comparand) == comparand;
-#else
-	return __sync_bool_compare_and_swap(dest, comparand, exchange);
-#endif
-}
-
 
 // Initialize queue processor
 tfxINTERNAL inline void tfx__initialise_thread_queues(tfx_queue_processor_t *queues) {
@@ -5299,7 +4654,6 @@ tfxAPI unsigned int tfx_HardwareConcurrencySafe(void);
 //Section: Vector_Math
 //-----------------------------------------------------------
 
-#ifdef __cplusplus
 //Just the very basic vector types that we need
 struct tfx_vec2_t {
 	float x, y;
@@ -5350,8 +4704,6 @@ struct tfx_vec3_t {
 	tfx_vec3_t(float _x, float _y, float _z) : x(_x), y(_y), z(_z) {}
 	inline void operator=(const tfx_vec2_t &v) { x = v.x; y = v.y; }
 
-	inline tfx_vec2_t xy() const { return tfx_vec2_t(x, y); }
-
 	inline bool operator==(const tfx_vec3_t &v) const { return x == v.x && y == v.y && z == v.z; }
 	inline bool operator!=(const tfx_vec3_t &v) const { return x != v.x || y != v.y || z != v.z; }
 
@@ -5397,12 +4749,7 @@ struct tfx_vec4_t {
 	tfx_vec4_t(tfx_vec3_t vec) : x(vec.x), y(vec.y), z(vec.z), w(0.f) {}
 	tfx_vec4_t(tfx_vec3_t vec, float _w) : x(vec.x), y(vec.y), z(vec.z), w(_w) {}
 
-	inline tfx_vec2_t xy() { return tfx_vec2_t(x, y); }
-	inline tfx_vec2_t zw() { return tfx_vec2_t(z, w); }
 	inline tfx_vec3_t xyz() { return tfx_vec3_t(x, y, z); }
-
-	inline tfx_vec2_t xy() const { return tfx_vec2_t(x, y); }
-	inline tfx_vec2_t zw() const { return tfx_vec2_t(z, w); }
 	inline tfx_vec3_t xyz() const { return tfx_vec3_t(x, y, z); }
 
 	inline void operator=(const tfx_vec2_t &v) { x = v.x; y = v.y; }
@@ -5447,7 +4794,6 @@ struct tfx_quaternion_t {
 	tfx_quaternion_t(float w, float x, float y, float z) : w(w), x(x), y(y), z(z) {}
 
 	tfx_vec3_t xyz() { return tfx_vec3_t(x, y, z); }
-	tfx_vec4_t vec4() { return tfx_vec4_t(x, y, z, w); }
 	tfx_quaternion_t operator*(const tfx_quaternion_t &q) const {
 		return tfx_quaternion_t(
 			w * q.w - x * q.x - y * q.y - z * q.z,
@@ -5458,32 +4804,6 @@ struct tfx_quaternion_t {
 	}
 
 };
-
-#else
-
-typedef struct tfx_vec2_s {
-	float x, y;
-} tfx_vec2_t;
-
-typedef struct tfx_vec3_s {
-	union {
-		struct { float x, y, z; };
-		struct { float pitch, yaw, roll; };
-	};
-} tfx_vec3_t;
-
-typedef struct tfx_vec4_s {
-	union {
-		struct { float x, y, z, w; };
-		struct { float c0, c1, c2, c3; };
-	};
-} tfx_vec4_t;
-
-typedef struct tfx_quaternion_s {
-	float w, x, y, z;
-} tfx_quaternion_t;
-
-#endif
 
 tfxINTERNAL tfx_quaternion_t tfx__normalize_quaternion(tfx_quaternion_t * q);
 tfxINTERNAL tfx_quaternion_t tfx__quaternion_from_axis_angle(float x, float y, float z, float angle);
@@ -5621,8 +4941,6 @@ typedef struct tfx_package_entry_info_t {
 	tfx_stream_t data;                          //The file data
 } tfx_package_entry_info_t;
 
-#ifdef __cplusplus
-
 typedef struct tfx_package_inventory_t {
 	tfxU32 magic_number;                        //Magic number to confirm format of the Inventory
 	tfxU32 entry_count;                         //Number of files in the inventory
@@ -5633,14 +4951,6 @@ typedef struct tfx_package_inventory_t {
 		entry_count(0)
 	{}
 } tfx_package_inventory_t;
-
-#else
-typedef struct tfx_package_inventory_t {
-	tfxU32 magic_number;                        //Magic number to confirm format of the Inventory
-	tfxU32 entry_count;                         //Number of files in the inventory
-	tfx_storage_map_t entries;                  //The inventory list
-} tfx_package_inventory_t;
-#endif
 
 //Basic package manager used for reading/writing effects files
 typedef struct tfx_package_header_s {
@@ -5699,11 +5009,7 @@ typedef struct tfx_depth_index_s {
 
 //One layer an effect's emitters draw on
 typedef struct tfx_effect_layer_s {
-#ifdef __cplusplus
 	tfx_vector_t<tfx_depth_index_t> depth_indexes[2];
-#else
-	tfx_vector_t depth_indexes[2];
-#endif
 	tfxU32 layer;
 	tfxU32 sprite_index_point;
 	tfxU32 layer_offset;						//Where this effect's instances start within the layer of the instance buffer
@@ -5716,11 +5022,7 @@ typedef struct tfx_effect_layer_s {
 //Used when a effect manager is grouping instances by effect. This way effects can be individually ordered and drawn/not drawn in order however you need
 typedef struct tfx_effect_instance_data_s {
 	tfxU64 layer_mask;
-#ifdef __cplusplus
 	tfx_vector_t<tfx_effect_layer_t> layers;	//One per bit of layer_mask in layer order. Entries past layer_count keep their depth lists for reuse
-#else
-	tfx_vector_t layers;
-#endif
 	tfxU32 layer_count;
 	tfxU32 instance_count;
 } tfx_effect_instance_data_t;
@@ -5786,11 +5088,7 @@ typedef struct TFX_ALIGN_AFFIX(16) tfx_graph_s {
 	tfx_graph_easing_type easing_type;
 	tfx_effect_descriptor effector;
 	tfxU32 uid_counter;
-#ifdef __cplusplus
 	tfx_bucket_array_t<tfx_attribute_node_t> nodes;
-#else
-	tfx_bucket_array_t nodes;
-#endif
 	tfxU32 index;
 	float gamma;
 	tfx_oscillator_t oscillator;
@@ -5798,11 +5096,7 @@ typedef struct TFX_ALIGN_AFFIX(16) tfx_graph_s {
 } tfx_graph_t;
 
 typedef struct tfx_graph_list_s {
-#ifdef __cplusplus
 	tfx_vector_t<tfx_graph_t> graphs;
-#else
-	tfx_vector_t graphs;
-#endif
 	tfx_effect_descriptor_type effect_descriptor_type;
 	tfx_color_ramp_t color_ramps;
 	tfx_index color_ramp_bitmap_indexes;
@@ -5835,13 +5129,8 @@ typedef struct tfx_path_set_s {
 #define tfxPATH_ARC_LENGTH_SAMPLES_PER_SPAN 16
 
 typedef struct tfx_path_buffers_s {
-#ifdef __cplusplus
 	tfx_vector_t<tfx_vec3_t> nodes;
 	tfx_vector_t<float> arc_lengths;
-#else
-	tfx_vector_t nodes;
-	tfx_vector_t arc_lengths;
-#endif
 	tfx_soa_buffer_t node_buffer;
 	tfx_path_nodes_soa_t node_soa;
 } tfx_path_buffers_t;
@@ -6361,15 +5650,9 @@ typedef struct TFX_ALIGN_AFFIX(16) tfx_particle_emitter_state_s {
 	tfxEmitterStateFlags state_flags;
 	tfxU32 ribbon_spawn_cursor;						//Spawn on ribbon: the ribbon the next particle spawns on
 	tfxU32 path_slot_count;							//Slots per path set, path_slots holds this many for each set
-#ifdef __cplusplus
 	tfx_vector_t<tfx_location_spawn_ordinal_t> location_spawn_ordinals;	//Indexed by user spawn location slot
 	tfx_vector_t<tfx_path_set_t> path_sets;			//[0] is the emitter's own, [1 + slot] a user spawn location's
 	tfx_vector_t<tfx_path_slot_t> path_slots;
-#else
-	tfx_vector_t location_spawn_ordinals;
-	tfx_vector_t path_sets;
-	tfx_vector_t path_slots;
-#endif
 } tfx_particle_emitter_state_t;
 
 //This is a struct that stores an effect state that is currently active in a effect manager.
@@ -6426,11 +5709,7 @@ typedef struct TFX_ALIGN_AFFIX(16) tfx_effect_state_s {
 	tfx_effect_instance_data_t instance_data;
 
 	//The emitters within this effect.
-#ifdef __cplusplus
 	tfx_vector_t<tfxU32> emitter_indexes[2];
-#else
-	tfx_vector_t emitter_indexes[2];
-#endif
 	tfxU32 emitter_start_size;
 
 	//Owned by the effect slot rather than the effect so it survives the effect expiring and gets reused with the slot
@@ -6573,13 +5852,8 @@ typedef struct tfx_gpu_particle_group_s {
 	struct tfx_spawn_work_entry_s *generated_spawn;	//Set for a tick whose spawns the kernel generates, until tfx__record_gpu_groups writes their block
 	tfxGPUGroupFlags flags;
 	//Tracking ring: one entry per update tick that spawned anything, grows if it fills
-#ifdef __cplusplus
 	tfx_vector_t<tfx_gpu_spawn_tracking_t> tracking;
 	tfx_vector_t<tfx_gpu_particle_tick_t> ticks;	//Every tick since the last fetch
-#else
-	tfx_vector_t tracking;
-	tfx_vector_t ticks;
-#endif
 	tfxU32  tracking_head;				//Index of the oldest valid tracking entry
 	tfxU32  tracking_count;				//Number of valid entries currently in the tracking ring
 } tfx_gpu_particle_group_t;
@@ -6663,13 +5937,8 @@ typedef struct TFX_ALIGN_AFFIX(16) tfx_ribbon_emitter_state_s {
 	tfx_effect_descriptor source_ribbon;
 	tfx_library library;
 
-#ifdef __cplusplus
 	tfx_vector_t<tfxU32> ribbon_indexes[2];
 	tfx_vector_t<tfx_location_spawn_ordinal_t> location_spawn_ordinals;	//Indexed by user spawn location slot
-#else
-	tfx_vector_t ribbon_indexes[2];
-	tfx_vector_t location_spawn_ordinals;
-#endif
 
 	//Control Data
 	tfxKey ribbon_bucket_id;
@@ -6761,11 +6030,7 @@ typedef struct tfx_effect_descriptor_s {
 	tfxU32 version;
 
 	//List of children if this is a folder, or list of particle/ribbon emitters
-#ifdef __cplusplus
 	tfx_vector_t<tfx_effect_descriptor> children;
-#else
-	tfx_vector_t children;
-#endif
 } tfx_effect_descriptor_t;
 
 typedef struct tfx_paired_emitter_s {
@@ -6902,15 +6167,9 @@ typedef struct tfx_sprite_data_metrics_s {
 	tfxU32 total_memory_for_sprites;
 	tfxU64 layer_mask;								//The layers the effect's particles draw on
 	tfxU32 layer_count;
-#ifdef __cplusplus
 	tfx_vector_t<tfx_frame_meta_t> frame_meta;
 	tfx_vector_t<tfx_ribbon_frame_meta_t> ribbon_frame_meta;
 	tfx_vector_t<tfxU32> layer_offsets;			//layer_count + 1 per frame: where each of the effect's layers starts in the frame, then where the frame ends
-#else
-	tfx_vector_t frame_meta;
-	tfx_vector_t ribbon_frame_meta;
-	tfx_vector_t layer_offsets;
-#endif
 	tfxAnimationManagerFlags flags;
 	tfxAnimationFlags animation_flags;
 	//Ribbon Specific metrics
@@ -6918,11 +6177,7 @@ typedef struct tfx_sprite_data_metrics_s {
 	tfxU32 total_memory_for_ribbons;
 	tfxU32 ribbon_start_offset;
 	tfxU32 ribbon_segment_start_offset;
-#ifdef __cplusplus
 	tfx_vector_t<tfxU32> per_property_ribbon_counts;
-#else
-	tfx_vector_t per_property_ribbon_counts;
-#endif
 	tfxU32 ribbon_property_start;
 	tfxU32 ribbon_property_count;
 } tfx_sprite_data_metrics_t;
@@ -6968,15 +6223,10 @@ typedef struct tfx_sprite_data_s {
 	tfx_ribbon_data_soa_t real_time_ribbons;
 	tfx_soa_buffer_t compressed_ribbons_buffer;
 	tfx_ribbon_data_soa_t compressed_ribbons;
-#ifdef __cplusplus
 	tfx_vector_t<tfx_ribbon_segment_t> shared_segments;
 	//Indexed by library ribbon property index. The morph block is shared by every ribbon an emitter spawns, so
 	//unlike start_index it has nowhere to live on the 64 byte ribbon record.
 	tfx_vector_t<tfxU32> morph_segment_indexes;
-#else
-	tfx_vector_t shared_segments;
-	tfx_vector_t morph_segment_indexes;
-#endif
 	tfxU32 total_ribbons;
 	bool has_ribbons;
 } tfx_sprite_data_t;
@@ -7002,7 +6252,6 @@ typedef struct tfx_ribbon_bucket_s {
 	tfxU32 lowest_segment_index;
 	tfx_soa_buffer_t ribbons_buffer;
 	tfx_ribbon_soa_t ribbons;
-#ifdef __cplusplus
 	tfx_vector_t<tfx_ribbon_segment_t> segments;
 	tfx_vector_t<tfxU32> free_ribbons;
 	tfx_vector_t<tfxU32> ribbon_emitter_indexes[2];
@@ -7012,15 +6261,6 @@ typedef struct tfx_ribbon_bucket_s {
 	tfx_vector_t<tfx_user_spawn_run_t> user_spawn_runs;
 	tfx_storage_map_t<tfxU32> cached_static_path_segments;
 	tfx_vector_t<tfxU32> free_lag_blocks[tfxRIBBON_LAG_RING_SIZE_CLASSES];		//Header rows of released lag rings, by ring size
-#else
-	tfx_vector_t segments;
-	tfx_vector_t free_ribbons;
-	tfx_vector_t ribbon_emitter_indexes[2];
-	tfx_vector_t control_ribbon_queue;
-	tfx_vector_t user_spawn_runs;
-	tfx_storage_map_t cached_static_path_segments;
-	tfx_vector_t free_lag_blocks[tfxRIBBON_LAG_RING_SIZE_CLASSES];
-#endif
 	tfxRibbonBucketFlags flags;
 	tfxU32 sort_key;
 	tfxU32 layer;
@@ -7029,14 +6269,10 @@ typedef struct tfx_ribbon_bucket_s {
 	tfxU32 spawned_ribbons;
 } tfx_ribbon_bucket_t;
 
-#ifdef __cplusplus
 typedef struct tfx_gpu_shapes_s {
 	tfxU32 magic;
 	tfx_vector_t<tfx_gpu_image_data_t> list;
 }tfx_gpu_shapes_t;
-#else
-typedef struct tfx_gpu_shapes_s tfx_gpu_shapes_t;
-#endif
 
 //An emitter's spawn values sampled once per batch, shared by the CPU spawn stages and the GPU spawn generator
 typedef struct tfx_spawn_range_s {
@@ -7092,11 +6328,7 @@ typedef struct tfx_spawn_work_entry_s {
 	tfx_vec3_t user_spawn_shape_scale;		//The cursor run's emitter width, height and depth multipliers, rebuilt when the cursor moves
 	tfxU32 user_spawn_run_count;
 	tfxU32 spawn_points_ready;
-#ifdef __cplusplus
 	tfx_vector_t<tfx_depth_index_t> *depth_indexes;
-#else
-	tfx_vector_t *depth_indexes;
-#endif
 	double qty_step_size;
 	double tween;
 	tfxU32 depth_index_start;
@@ -7164,12 +6396,8 @@ typedef struct tfx_control_work_entry_s {
 	tfxU32 layer;
 	tfx_particle_emitter_properties_t *properties;
 	tfx_shared_properties_t *shared_properties;
-	tfx_buffer_t *sprite_instances;
-#ifdef __cplusplus
+	tfx_vector_t<tfx_instance_t> *sprite_instances;
 	tfx_vector_t<tfx_depth_index_t> *depth_indexes;
-#else
-	tfx_vector_t *depth_indexes;
-#endif
 	tfx_emitter_path_t *path;
 	bool sample_path_life;
 	float overall_scale;
@@ -7179,10 +6407,8 @@ typedef struct tfx_control_work_entry_s {
 	float effect_hue;					//Turns, 0 for an emitter excluded from global hue
 	//Resolved once per emitter per frame by tfx_setup_forces_policy. Lives here rather than in the policy
 	//context so the context stays small enough to keep living in registers across the chain, which is the
-	//cost the force list was always most likely to pay. Only the entries that can contribute are written,
-	//so resolved_force_count is not properties->force_count.
+	//cost the force list was always most likely to pay. Only the entries that can contribute are written.
 	tfx_force_resolved_t resolved_forces[tfxMAX_FORCES];
-	tfxU32 resolved_force_count;
 	//Where each type's run sits inside resolved_forces. Grouping them at setup is what keeps the type switch out
 	//of the particle loop: each group is walked by its own monomorphic loop, and a type nobody authored is an
 	//empty range.
@@ -7227,13 +6453,8 @@ typedef struct tfx_particle_age_work_entry_s {
 }tfx_particle_age_work_entry_t;
 
 typedef struct tfx_sort_work_entry_s {
-#ifdef __cplusplus
 	tfx_bucket_array_t<tfx_particle_soa_t> *bank;
 	tfx_vector_t<tfx_depth_index_t> *depth_indexes;
-#else
-	tfx_bucket_array_t *bank;
-	tfx_vector_t *depth_indexes;
-#endif
 } tfx_sort_work_entry_t;
 
 
@@ -7302,13 +6523,8 @@ typedef struct tfx_animation_ribbon_bucket_s {
 } tfx_animation_ribbon_bucket_t;
 
 typedef struct tfx_color_ramp_bitmap_data_t {
-#ifdef __cplusplus
 	tfx_storage_map_t<tfxU32> color_ramp_ids;
 	tfx_vector_t<tfx_bitmap_t> color_ramp_bitmaps;
-#else
-	tfx_storage_map_t color_ramp_ids;
-	tfx_vector_t color_ramp_bitmaps;
-#endif
 	tfxU32 color_ramp_count;
 }tfx_color_ramp_bitmap_data_t;
 
@@ -7579,14 +6795,13 @@ typedef struct tfx_stage_s {
 	//The info config that was used to initialise the effect manager. This can be used to alter and the reconfigure the effect manager
 	tfx_stage_info_t info;
 	//Banks of instance_data. All emitters write their sprite data to these banks. 
-	tfx_buffer_t instance_buffer;
+	tfx_vector_t<tfx_instance_t> instance_buffer;
 	//The instances written by the update before instance_buffer's, which captured_index points into. Only kept when double buffering sprites
-	tfx_buffer_t previous_instance_buffer;
-	tfx_buffer_t instance_buffer_for_recording[2][tfxLAYERS];
+	tfx_vector_t<tfx_instance_t> previous_instance_buffer;
+	tfx_vector_t<tfx_instance_t> instance_buffer_for_recording[2][tfxLAYERS];
 	tfxU32 current_sprite_buffer;
 	//Sub steps left in this update including the current one, so effects can spread the movement since the last update across them
 	tfxU32 steps_remaining;
-	tfxU32 highest_depth_index;
 
 	//The maximum number of effects that can be updated per frame in the effect manager. If you're running effects with particles that have sub effects then this number might need 
 	//to be relatively high depending on your needs. Use Init to udpate the sizes if you need to. Best to call Init at the start with the max numbers that you'll need for your application and don't adjust after.
@@ -7645,7 +6860,6 @@ typedef struct tfx_stage_s {
 
 	tfx_random_t random;
 	tfx_random_t threaded_random;
-	tfx_lookup_mode lookup_mode;
 	//For when particles are ordered by distance from camera
 	tfx_vec3_t camera_front;
 	tfx_vec3_t camera_position;
@@ -7700,10 +6914,7 @@ typedef struct tfx_effect_library_stats_s {
 	tfxU32 total_effects;
 	tfxU32 total_particle_emitters;
 	tfxU32 total_ribbon_emitters;
-	tfxU32 total_node_lookup_indexes;
 	tfxU32 total_shapes;
-	tfxU64 required_graph_node_memory;
-	tfxU64 required_graph_lookup_memory;
 	tfxU32 reserved1;
 	tfxU32 reserved2;
 	tfxU32 reserved3;
@@ -7940,7 +7151,7 @@ tfxINTERNAL bool tfx__validate_package(tfx_package package);
 
 
 tfxAPI_EDITOR void tfx__initialise_dictionary(tfx_data_types_dictionary_t *dictionary);
-tfxAPI_EDITOR void tfx__initialise_graph_indexes();
+tfxINTERNAL void tfx__initialise_graph_indexes();
 tfxAPI_EDITOR float tfx__sample_graph(tfx_graph_t *graph, float t);
 tfxAPI_EDITOR bool tfx__next_ribbon_bucket(tfx_stage pm, tfx_ribbon_dispatch_t *ribbon_dispatch);
 tfxAPI_EDITOR void tfx__free_sprite_data(tfx_sprite_data_t *sprite_data);
@@ -7948,7 +7159,7 @@ tfxAPI_EDITOR tfxU32 tfx__create_emitter_path_attributes(tfx_effect_descriptor e
 tfxAPI_EDITOR bool tfx__is_root_effect(tfx_effect_descriptor effect);
 tfxAPI_EDITOR tfx_vec3_t tfx__rotate_vector_quaternion(tfx_quaternion_t * q, tfx_vec3_t v);
 tfxAPI_EDITOR tfx_quaternion_t tfx__euler_to_quaternion(float pitch, float yaw, float roll);
-tfxAPI_EDITOR void tfx__wide_euler_to_packed_quaternion(tfxWideFloat pitch, tfxWideFloat yaw, tfxWideFloat roll, tfxWideInt *out_xy, tfxWideInt *out_zw);
+tfxINTERNAL void tfx__wide_euler_to_packed_quaternion(tfxWideFloat pitch, tfxWideFloat yaw, tfxWideFloat roll, tfxWideInt *out_xy, tfxWideInt *out_zw);
 tfxAPI_EDITOR inline tfx_rgba_t tfx__create_rgba_from_rgba8(tfx_rgba8_t c) { tfx_rgba_t color = { (float)c.r * tfxONE_DIV_255, (float)c.g * tfxONE_DIV_255, (float)c.b * tfxONE_DIV_255, (float)c.a * tfxONE_DIV_255 }; return color; }
 tfxAPI_EDITOR void tfx__init_graph(tfx_graph_t *graph, tfxU32 node_bucket_size);
 
@@ -7960,7 +7171,7 @@ tfxAPI_EDITOR void tfx__read_entire_file(const char *file_name, tfx_stream buffe
 //--------------------------------
 //Spawn maps
 //--------------------------------
-tfxAPI_EDITOR tfxKey tfx__spawn_map_hash(const tfxU8 *values, tfxU32 width, tfxU32 height);
+tfxINTERNAL tfxKey tfx__spawn_map_hash(const tfxU8 *values, tfxU32 width, tfxU32 height);
 //Adds the grid if the library doesn't have it yet and builds its points. Returns its key, or 0 if the size is out of range
 tfxAPI_EDITOR tfxKey tfx__add_spawn_map(tfx_library library, const tfxU8 *values, tfxU32 width, tfxU32 height);
 tfxAPI_EDITOR tfx_spawn_map_t *tfx__get_spawn_map(tfx_library library, tfxKey spawn_map_hash);
@@ -7973,7 +7184,7 @@ tfxINTERNAL void tfx__free_spawn_maps(tfx_library library);
 tfxAPI_EDITOR tfxErrorFlags tfx__load_package_file(const char *file_name, tfx_package package);
 tfxAPI_EDITOR tfxErrorFlags tfx__load_package_stream(tfx_stream stream, tfx_package package);
 //Reads one named entry out of a package on disk without loading the whole package into memory
-tfxAPI_EDITOR tfxErrorFlags tfx__load_file_from_package(const char *package_file_name, const char *entry_file_name, tfx_stream buffer);
+tfxINTERNAL tfxErrorFlags tfx__load_file_from_package(const char *package_file_name, const char *entry_file_name, tfx_stream buffer);
 //Materialises a folder library into an in memory package so that tfx__load_effect_library_package can consume it unchanged
 //include_shape_files false reads effects.txt and leaves the images on disk, for callers that only need
 //the shapes block's recorded hashes
@@ -7996,23 +7207,19 @@ tfxAPI_EDITOR bool tfx__read_stream_context_line(const char *line, tfxU32 length
 tfxAPI_EDITOR tfx_str256_t tfx__get_property_as_string(tfx_effect_descriptor effect, tfx_str256_t property_name);
 tfxAPI_EDITOR void tfx__assign_property_from_string(tfx_effect_descriptor effect, tfx_str256_t property_name, const char *value);
 tfxAPI_EDITOR void tfx__assign_property_line(tfx_effect_descriptor effect, tfx_vector_t<tfx_str256_t> *pair, tfxU32 file_version);
-tfxAPI_EDITOR void tfx__assign_effector_property_u32(tfx_effect_descriptor effect, tfx_str256_t *field, tfxU32 value, tfxU32 file_version);
-tfxAPI_EDITOR void tfx__assign_effector_property(tfx_effect_descriptor effect, tfx_str256_t *field, float value);
-tfxAPI_EDITOR void tfx__assign_effector_property_bool(tfx_effect_descriptor effect, tfx_str256_t *field, bool value);
-tfxAPI_EDITOR void tfx__assign_effector_property_int(tfx_effect_descriptor effect, tfx_str256_t *field, int value);
-tfxAPI_EDITOR void tfx__assign_effector_property_str(tfx_effect_descriptor effect, tfx_str256_t *field, const char *value);
+tfxINTERNAL void tfx__assign_descriptor_property(tfx_effect_descriptor effect, const char *field_name, const tfx_property_value_t *value, tfxU32 file_version);
 tfxAPI_EDITOR void tfx__assign_graph_node_data(tfx_effect_descriptor effect, tfx_vector_t<tfx_str256_t> *values);
 tfxAPI_EDITOR void tfx__assign_graph_properties(tfx_effect_descriptor effect, tfx_vector_t<tfx_str256_t> *values);
 tfxAPI_EDITOR float tfx__length_vec3(tfx_vec3_t const *v);
 tfxAPI_EDITOR void tfx__catmull_rom_spline_3d_soa(const float *p_x, const float *p_y, const float *p_z, int p0, float t, float vec[3]);
 tfxAPI_EDITOR float tfx__vec3_length_fast(tfx_vec3_t const *v);
-tfxAPI_EDITOR void tfx__wide_transform_quaternion_vec3(const tfx_quaternion_t *q, tfxWideFloat *x, tfxWideFloat *y, tfxWideFloat *z);
-tfxAPI_EDITOR tfxU32 tfx__pack16bit_sscaled(float x, float y, float max_value);
+tfxINTERNAL void tfx__wide_transform_quaternion_vec3(const tfx_quaternion_t *q, tfxWideFloat *x, tfxWideFloat *y, tfxWideFloat *z);
+tfxINTERNAL tfxU32 tfx__pack16bit_sscaled(float x, float y, float max_value);
 tfxAPI_EDITOR void tfx__transform_3d(tfx_vec3_t *out_local_rotations, float *out_scale, tfx_vec3_t *out_position, tfx_vec3_t *out_local_position, tfx_vec3_t *out_translation, tfx_quaternion_t *out_q, const tfx_quaternion_t *creation_rotation, tfx_effect_state_t *parent);
 tfxAPI_EDITOR void tfx__update_emitter_control_profile(tfx_effect_descriptor emitter);
 
 //Reads just the 64 byte header. Reports 0 for a package written before the version was recorded there.
-tfxAPI_EDITOR tfxErrorFlags tfx__read_package_library_version(const char *path, tfxU32 *library_version);
+tfxINTERNAL tfxErrorFlags tfx__read_package_library_version(const char *path, tfxU32 *library_version);
 
 
 tfxINTERNAL void tfx__update_library_control_profiles(tfx_library library);
@@ -8037,7 +7244,6 @@ tfxINTERNAL tfx_vec3_t tfx__ellipse_surface_normal(float x, float y, float z, fl
 tfxAPI_EDITOR tfx_vec3_t tfx__catmull_rom_spline_gradient_3d_soa(const float *px, const float *py, const float *pz, float t);
 tfxAPI_EDITOR void tfx__wide_catmull_rom_spline_3d(tfxWideArrayi *pi, tfxWideFloat t, float *x, float *y, float *z, tfxWideFloat *vx, tfxWideFloat *vy, tfxWideFloat *vz);
 tfxINTERNAL float tfx__length_vec3_nosqr(tfx_vec3_t const *v);
-tfxINTERNAL void tfx__assign_effector_property_u64(tfx_effect_descriptor effect, tfx_str256_t *field, tfxU64 value, tfxU32 file_version);
 
 //--------------------------------
 //Effect_manager_functions
@@ -8103,7 +7309,7 @@ tfxAPI_EDITOR void tfx__init_paths_soa(tfx_soa_buffer_t *buffer, tfx_path_nodes_
 tfxAPI_EDITOR void tfx__init_emitter_properties(tfx_particle_emitter_properties_t *properties);
 tfxAPI_EDITOR tfx_attribute_node_t *tfx__add_graph_node_values(tfx_graph_t *graph, float frame, float value, tfxAttributeNodeFlags flags = 0, float x1 = 0, float y1 = 0, float x2 = 0, float y2 = 0);
 tfxAPI_EDITOR float tfx__get_graph_value_by_age(tfx_graph_t *graph, float age);
-tfxAPI_EDITOR float tfx__get_linear_graph_value_by_percent_of_life(tfx_graph_t *graph, float t);
+tfxINTERNAL float tfx__get_linear_graph_value_by_percent_of_life(tfx_graph_t *graph, float t);
 tfxAPI_EDITOR tfx_attribute_node_t *tfx__get_graph_first_node(tfx_graph_t *graph);
 tfxAPI_EDITOR float tfx__get_graph_first_value(tfx_graph_t *graph);
 tfxAPI_EDITOR float tfx__get_graph_last_value(tfx_graph_t *graph);
@@ -8114,7 +7320,7 @@ tfxAPI_EDITOR void tfx__free_graph(tfx_graph_t *graph);
 tfxAPI_EDITOR void tfx__copy_graph(tfx_graph_t *graph, tfx_graph_t *to, bool include_types);
 tfxAPI_EDITOR bool tfx__sort_graph(tfx_graph_t *graph);
 tfxAPI_EDITOR bool tfx__is_lerp_graph(tfx_graph_t *graph);
-tfxAPI_EDITOR void tfx__multiply_all_graph_values(tfx_graph_t *graph, float scalar);
+tfxINTERNAL void tfx__multiply_all_graph_values(tfx_graph_t *graph, float scalar);
 tfxAPI_EDITOR void tfx__update_lerp_graph(tfx_graph_t *graph);
 tfxAPI_EDITOR void tfx__update_lerp_graphs_of_effect(tfx_effect_descriptor effect, bool include_children);
 tfxAPI_EDITOR bool tfx__edit_color_ramp_bitmap(tfx_library library, tfx_graph_list_t *graph_list);
@@ -8127,11 +7333,11 @@ tfxAPI_EDITOR tfx_vec2_t tfx__get_min_graph_curve_values(tfx_graph_preset preset
 tfxAPI_EDITOR bool tfx__graph_curves_can_overshoot(tfx_graph_preset preset);
 tfxAPI_EDITOR void tfx__update_graph_wide_oscillator(tfx_graph_t *graph);
 tfxAPI_EDITOR void tfx__init_emitter_force(tfx_force_t *force);
-tfxAPI_EDITOR void tfx__set_emitter_force_type(tfx_force_t *force, tfx_force_type type);
+tfxINTERNAL void tfx__set_emitter_force_type(tfx_force_t *force, tfx_force_type type);
 tfxAPI_EDITOR void tfx__get_vortex_fluctuation(const tfx_force_t *force, float active_seconds, float frame_seconds, tfx_vortex_fluctuation_t *fluctuation);
 tfxINTERNAL void tfx__get_vortex_fluctuation_motion(const tfx_force_t *force, float frame_seconds, tfx_vortex_fluctuation_motion_t *motion);
 tfxAPI_EDITOR tfx_force_t *tfx__add_emitter_force(tfx_effect_descriptor emitter, tfx_force_type type);
-tfxAPI_EDITOR void tfx__reset_force_graphs(tfx_library library, tfxU32 graph_list_index, bool add_node = true);
+tfxINTERNAL void tfx__reset_force_graphs(tfx_library library, tfxU32 graph_list_index, bool add_node = true);
 tfxAPI_EDITOR void tfx__assign_force_line(tfx_effect_descriptor emitter, tfx_vector_t<tfx_str256_t> *values);
 tfxAPI_EDITOR void tfx__assign_force_graph_node_data(tfx_effect_descriptor emitter, tfx_vector_t<tfx_str256_t> *values);
 tfxAPI_EDITOR void tfx__assign_force_graph_properties(tfx_effect_descriptor emitter, tfx_vector_t<tfx_str256_t> *values);
@@ -8139,7 +7345,7 @@ tfxAPI_EDITOR void tfx__set_bookmark_name(tfx_bookmark_t *bookmark, const char *
 tfxAPI_EDITOR void tfx__assign_bookmark_line(tfx_effect_descriptor effect, tfx_vector_t<tfx_str256_t> *values);
 tfxAPI_EDITOR tfxU32 tfx__effect_bookmark_count(tfx_effect_descriptor effect);
 tfxAPI_EDITOR tfxU32 tfx__sort_effect_bookmarks(tfx_effect_descriptor effect, tfxU32 moved_index);
-tfxAPI_EDITOR void tfx__repack_effect_bookmarks(tfx_effect_descriptor effect);
+tfxINTERNAL void tfx__repack_effect_bookmarks(tfx_effect_descriptor effect);
 tfxINTERNAL void tfx__assign_graph_property_values(tfx_graph_t *graph, tfx_vector_t<tfx_str256_t> *values);
 tfxINTERNAL void tfx__add_graph_node(tfx_graph_t *graph, tfx_attribute_node_t *node);
 tfxINTERNAL float tfx__get_graph_min_value(tfx_graph_t *graph);
@@ -8240,9 +7446,9 @@ tfxAPI_EDITOR void tfx__constrain_graph_curves(tfx_graph_t *graph);
 tfxINTERNAL inline tfx_graph_t *tfx__get_descriptor_graph(tfx_effect_descriptor effect, tfxU32 graph_index) {
 	return &effect->library->graphs[effect->state_properties.graph_list_index].graphs[graph_index];
 }
-tfxAPI_EDITOR void tfx__initialise_path(tfx_emitter_path_t *path);
+tfxINTERNAL void tfx__initialise_path(tfx_emitter_path_t *path);
 tfxAPI_EDITOR void tfx__build_path_nodes(tfx_emitter_path_t *path);
-tfxAPI_EDITOR void tfx__build_path_arc_lengths(tfx_emitter_path_t *path);
+tfxINTERNAL void tfx__build_path_arc_lengths(tfx_emitter_path_t *path);
 tfxINTERNAL void tfx__migrate_ribbon_clip_graphs(tfx_library library);
 tfxINTERNAL tfxU32 tfx__get_ribbon_samples_per_segment(tfx_graph_list_t *graphs);
 //tfx_gpu_ribbon_emitter_t's angle_type: [lighting << 8 | angle type], with tfxLIGHTING_UNLIT_LAYER from the layer's flags
@@ -8266,17 +7472,16 @@ tfxAPI_EDITOR tfxU32 tfx__add_library_preview_camera_settings_effect(tfx_library
 tfxAPI_EDITOR tfxU32 tfx__allocate_library_particle_emitter_properties(tfx_library library);
 tfxAPI_EDITOR tfxU32 tfx__allocate_library_shared_properties(tfx_library library);
 tfxAPI_EDITOR tfxU32 tfx__allocate_library_ribbon_emitter_properties(tfx_library library);
-tfxAPI_EDITOR tfxU32 tfx__allocate_library_particle_gpu_properties(tfx_library library);
+tfxINTERNAL tfxU32 tfx__allocate_library_particle_gpu_properties(tfx_library library);
 tfxAPI_EDITOR void tfx__update_library_compute_nodes();
 tfxAPI_EDITOR void tfx__update_library_emitter_compute_nodes(tfx_effect_descriptor_t *emitter);
 tfxAPI_EDITOR void tfx__update_all_library_graphs(tfx_library library);
 tfxAPI_EDITOR void tfx__update_emitter_gpu_properties(tfx_effect_descriptor emitter);
 tfxAPI_EDITOR void tfx__update_emitter_image_index(tfx_effect_descriptor emitter);
 tfxAPI_EDITOR void tfx__update_library_image_indexes(tfx_library library);
-tfxAPI_EDITOR void tfx__update_all_library_gpu_properties(tfx_library library);
+tfxINTERNAL void tfx__update_all_library_gpu_properties(tfx_library library);
 tfxAPI_EDITOR bool tfx__update_library_color_graphs(tfx_library library, tfxU32 index);
-tfxAPI_EDITOR void tfx__init_library(tfx_library library);
-tfxAPI_EDITOR bool tfx__is_valid_effect_key(tfx_library library, tfxKey key);
+tfxINTERNAL void tfx__init_library(tfx_library library);
 tfxAPI_EDITOR tfx_effect_descriptor tfx__get_library_effect_by_key(tfx_library library, tfxKey key);
 //Adds an effect's recording, or sprite_data in its place, to an animation manager. Only the editor records effects
 tfxAPI_EDITOR void tfx_AddSpriteData(tfx_animation_manager animation_manager, tfx_effect_descriptor effect, tfx_sprite_data_t *sprite_data);
@@ -8313,16 +7518,16 @@ tfxAPI_EDITOR tfxU32 tfx__count_all_effects(tfx_effect_descriptor effect, tfxU32
 tfxAPI_EDITOR tfx_effect_descriptor tfx__get_root_effect(tfx_effect_descriptor effect);
 tfxAPI_EDITOR void tfx__reindex_effect(tfx_effect_descriptor effect);
 tfxAPI_EDITOR void tfx__free_effect(tfx_effect_descriptor effect);
-tfxAPI_EDITOR void tfx__clear_effect(tfx_effect_descriptor effect);
+tfxINTERNAL void tfx__clear_effect(tfx_effect_descriptor effect);
 tfxAPI_EDITOR void tfx__reset_effect_graphs(tfx_effect_descriptor effect, bool add_node = true);
 tfxAPI_EDITOR void tfx__reset_transform_graphs(tfx_effect_descriptor effect, bool add_node = true);
-tfxAPI_EDITOR void tfx__reset_emitter_graphs(tfx_effect_descriptor effect, bool add_node = true);
+tfxINTERNAL void tfx__reset_emitter_graphs(tfx_effect_descriptor effect, bool add_node = true);
 tfxAPI_EDITOR void tfx__reset_ribbon_graphs(tfx_effect_descriptor effect, bool add_node = true);
 tfxAPI_EDITOR void tfx__update_emitter_max_life(tfx_effect_descriptor effect);
 tfxAPI_EDITOR tfx_graph_t *tfx__get_effect_graph_by_index(tfx_effect_descriptor effect, tfxU32 index);
 tfxAPI_EDITOR tfx_graph_list_t *tfx__get_library_graph_list(tfx_library_t *library, tfxU32 index);
 tfxAPI_EDITOR void tfx__initialise_unitialised_graphs(tfx_effect_descriptor effect);
-tfxAPI_EDITOR tfx_effect_descriptor tfx__begin_folder_block(tfx_library library, int uid);
+tfxINTERNAL tfx_effect_descriptor tfx__begin_folder_block(tfx_library library, int uid);
 tfxAPI_EDITOR tfx_effect_descriptor tfx__begin_effect_block(tfx_library library, int uid);
 tfxAPI_EDITOR tfx_effect_descriptor tfx__begin_emitter_block(tfx_library library, int uid);
 tfxAPI_EDITOR tfx_effect_descriptor tfx__begin_ribbon_block(tfx_library library, int uid);
@@ -8346,7 +7551,7 @@ tfxAPI_EDITOR bool tfx__is_descriptor_hidden(tfx_effect_descriptor descriptor);
 tfxAPI_EDITOR bool tfx__is_finite_effect(tfx_effect_descriptor effect);
 tfxAPI_EDITOR float tfx__get_effect_lifetime(tfx_effect_descriptor effect, float step_size);
 tfxAPI_EDITOR bool tfx__is_emitter_type(tfx_effect_descriptor emitter);
-tfxAPI_EDITOR bool tfx__has_emission_range(tfx_effect_descriptor emitter);
+tfxINTERNAL bool tfx__has_emission_range(tfx_effect_descriptor emitter);
 tfxAPI_EDITOR float tfx__get_effect_highest_loop_length(tfx_effect_descriptor effect);
 
 //The sibling an Other Emitter or Spawn on Ribbon emitter spawns from, or nullptr. Pairs are always siblings matched on path hash, so a
@@ -8506,7 +7711,6 @@ typedef enum {
 //--------------------------------
 //Control particle inline functions and policies
 //--------------------------------
-#define tfx__wide_dp_xyz(x1,y1,z1,x2,y2,z2) tfxWideMulAdd(x1, x2, tfxWideMulAdd(y1, y2, tfxWideMul(z1, z2)))
 
 tfxINTERNAL inline void tfx__wide_unpack10bit(tfxWideInt in, tfxWideFloat &x, tfxWideFloat &y, tfxWideFloat &z) {
 	const tfxWideInt mask_x = tfxWideSetSinglei(0x3FF00000);
@@ -9238,15 +8442,15 @@ tfxINTERNAL inline tfxWideFloat tfx__wide_vortex_fluctuation(const tfx_force_res
 
 //Adds one vortex's flow to the medium. This is the shape every position dependent force follows: offset the particle
 //from the resolved origin, turn a distance into the profile's 0..1 coordinate, then accumulate
-//strength * profile * direction. At locations the frame times the delay and the fluctuation by each lane's location.
-template <bool at_locations>
-tfxINTERNAL inline void tfx__wide_apply_vortex_force(const tfx_force_resolved_t *force, tfx_position_policy_context &ctx, const tfx_location_frame_t *frame, tfx_location_fluctuation_t *fluctuation_cache) {
+//strength * profile * direction. Global forces early-out on outer radius squared; at locations the frame times the delay and fluctuation.
+template <bool is_global, bool at_locations>
+tfxINTERNAL inline void tfx__wide_apply_vortex_force(const tfx_force_resolved_t *force, float outer_radius_sq, tfxWideFloat position_x, tfxWideFloat position_y, tfxWideFloat position_z, tfxWideFloat &medium_x, tfxWideFloat &medium_y, tfxWideFloat &medium_z, const tfx_location_frame_t *frame, tfx_location_fluctuation_t *fluctuation_cache) {
 	const tfxWideFloat axis_x = force->axis_x;
 	const tfxWideFloat axis_y = force->axis_y;
 	const tfxWideFloat axis_z = force->axis_z;
-	const tfxWideFloat offset_x = tfxWideSub(ctx.position_x.m, force->origin_x);
-	const tfxWideFloat offset_y = tfxWideSub(ctx.position_y.m, force->origin_y);
-	const tfxWideFloat offset_z = tfxWideSub(ctx.position_z.m, force->origin_z);
+	const tfxWideFloat offset_x = tfxWideSub(position_x, force->origin_x);
+	const tfxWideFloat offset_y = tfxWideSub(position_y, force->origin_y);
+	const tfxWideFloat offset_z = tfxWideSub(position_z, force->origin_z);
 
 	//Split the offset about the spin axis. What is left after the axial part is removed is the arm the particle
 	//swings on, and its length - not the distance to the origin - is what the profile is sampled at, so the field
@@ -9261,6 +8465,11 @@ tfxINTERNAL inline void tfx__wide_apply_vortex_force(const tfx_force_resolved_t 
 	tfxWideFloat radial_length_squared = tfxWideMul(radial_x, radial_x);
 	radial_length_squared = tfxWideMulAdd(radial_y, radial_y, radial_length_squared);
 	radial_length_squared = tfxWideMulAdd(radial_z, radial_z, radial_length_squared);
+	if (is_global) {
+		if (tfxWideMoveMask(tfxWideLess(radial_length_squared, tfxWideSetSingle(outer_radius_sq))) == 0) {
+			return;
+		}
+	}
 	//Floored rather than branched on: a particle sitting exactly on the axis normalises to a zero arm instead of a
 	//NaN, and a zero arm has no tangent to spin along, so it correctly feels nothing.
 	const tfxWideFloat inverse_radial_length = tfxWideRSqrt(tfxWideMax(radial_length_squared, tfxWIDEEPSILON.m));
@@ -9278,7 +8487,7 @@ tfxINTERNAL inline void tfx__wide_apply_vortex_force(const tfx_force_resolved_t 
 		}
 		scale = tfxWideMul(scale, tfx__wide_vortex_fluctuation<at_locations>(force, radial_x, radial_y, radial_z, harmonic_cos, harmonic_sin));
 	}
-	if (at_locations && force->flags & tfx_force_resolved_flag_location_delay) {
+	if (at_locations && (force->flags & tfx_force_resolved_flag_location_delay)) {
 		scale = tfxWideAnd(tfxWideGreaterEqual(frame->location_time, tfxWideSetSingle(force->location_delay)), scale);
 	}
 
@@ -9292,22 +8501,27 @@ tfxINTERNAL inline void tfx__wide_apply_vortex_force(const tfx_force_resolved_t 
 	tfxWideFloat flow_y = tfxWideMulAdd(axis_y, axial_ratio, tfxWideMulAdd(radial_y, radial_ratio, tangential_y));
 	tfxWideFloat flow_z = tfxWideMulAdd(axis_z, axial_ratio, tfxWideMulAdd(radial_z, radial_ratio, tangential_z));
 
-	ctx.medium_velocity_x = tfxWideMulAdd(flow_x, scale, ctx.medium_velocity_x);
-	ctx.medium_velocity_y = tfxWideMulAdd(flow_y, scale, ctx.medium_velocity_y);
-	ctx.medium_velocity_z = tfxWideMulAdd(flow_z, scale, ctx.medium_velocity_z);
+	medium_x = tfxWideMulAdd(flow_x, scale, medium_x);
+	medium_y = tfxWideMulAdd(flow_y, scale, medium_y);
+	medium_z = tfxWideMulAdd(flow_z, scale, medium_z);
 }
 
 //Adds one attract or repel force to the medium. The direction is the same sign as vortex's radial ratio, so a
 //positive strength pushes out from the origin and a negative one pulls in.
-template <bool at_locations>
-tfxINTERNAL inline void tfx__wide_apply_attract_force(const tfx_force_resolved_t *force, tfx_position_policy_context &ctx, const tfx_location_frame_t *frame) {
-	const tfxWideFloat offset_x = tfxWideSub(ctx.position_x.m, force->origin_x);
-	const tfxWideFloat offset_y = tfxWideSub(ctx.position_y.m, force->origin_y);
-	const tfxWideFloat offset_z = tfxWideSub(ctx.position_z.m, force->origin_z);
+template <bool is_global, bool at_locations>
+tfxINTERNAL inline void tfx__wide_apply_attract_force(const tfx_force_resolved_t *force, float outer_radius_sq, tfxWideFloat position_x, tfxWideFloat position_y, tfxWideFloat position_z, tfxWideFloat &medium_x, tfxWideFloat &medium_y, tfxWideFloat &medium_z, const tfx_location_frame_t *frame) {
+	const tfxWideFloat offset_x = tfxWideSub(position_x, force->origin_x);
+	const tfxWideFloat offset_y = tfxWideSub(position_y, force->origin_y);
+	const tfxWideFloat offset_z = tfxWideSub(position_z, force->origin_z);
 
 	tfxWideFloat length_squared = tfxWideMul(offset_x, offset_x);
 	length_squared = tfxWideMulAdd(offset_y, offset_y, length_squared);
 	length_squared = tfxWideMulAdd(offset_z, offset_z, length_squared);
+	if (is_global) {
+		if (tfxWideMoveMask(tfxWideLess(length_squared, tfxWideSetSingle(outer_radius_sq))) == 0) {
+			return;
+		}
+	}
 	//Floored rather than branched on: a particle sitting exactly on the origin normalises to a zero vector rather
 	//than a NaN, and has no direction to be pulled along anyway.
 	const tfxWideFloat inverse_length = tfxWideRSqrt(tfxWideMax(length_squared, tfxWIDEEPSILON.m));
@@ -9318,27 +8532,34 @@ tfxINTERNAL inline void tfx__wide_apply_attract_force(const tfx_force_resolved_t
 
 	//Scaled by distance so the pull grows towards the edge of the field and eases off near the origin
 	scale = tfxWideMul(scale, distance);
-	if (at_locations && force->flags & tfx_force_resolved_flag_location_delay) {
+	if (at_locations && (force->flags & tfx_force_resolved_flag_location_delay)) {
 		scale = tfxWideAnd(tfxWideGreaterEqual(frame->location_time, tfxWideSetSingle(force->location_delay)), scale);
 	}
 
-	ctx.medium_velocity_x = tfxWideMulAdd(tfxWideMul(offset_x, inverse_length), scale, ctx.medium_velocity_x);
-	ctx.medium_velocity_y = tfxWideMulAdd(tfxWideMul(offset_y, inverse_length), scale, ctx.medium_velocity_y);
-	ctx.medium_velocity_z = tfxWideMulAdd(tfxWideMul(offset_z, inverse_length), scale, ctx.medium_velocity_z);
+	medium_x = tfxWideMulAdd(tfxWideMul(offset_x, inverse_length), scale, medium_x);
+	medium_y = tfxWideMulAdd(tfxWideMul(offset_y, inverse_length), scale, medium_y);
+	medium_z = tfxWideMulAdd(tfxWideMul(offset_z, inverse_length), scale, medium_z);
 }
 
 //Adds one shockwave's push to the medium. An expanding shell centred on the origin: the profile is sampled across
 //the shell rather than out from the centre, so a particle feels the wave only while the front is passing it, and
 //the push is radially outward at the profile's magnitude. Sign follows attract and vortex's radial ratio, so a
 //positive strength blows outward and a negative one sucks inward.
-tfxINTERNAL inline void tfx__wide_apply_shockwave_force(const tfx_force_resolved_t *force, const tfxWideFloat front, tfx_position_policy_context &ctx) {
-	const tfxWideFloat offset_x = tfxWideSub(ctx.position_x.m, force->origin_x);
-	const tfxWideFloat offset_y = tfxWideSub(ctx.position_y.m, force->origin_y);
-	const tfxWideFloat offset_z = tfxWideSub(ctx.position_z.m, force->origin_z);
+template <bool is_global>
+tfxINTERNAL inline void tfx__wide_apply_shockwave_force(const tfx_force_resolved_t *force, float outer_radius_sq, float inner_radius_sq, const tfxWideFloat front, tfxWideFloat position_x, tfxWideFloat position_y, tfxWideFloat position_z, tfxWideFloat &medium_x, tfxWideFloat &medium_y, tfxWideFloat &medium_z) {
+	const tfxWideFloat offset_x = tfxWideSub(position_x, force->origin_x);
+	const tfxWideFloat offset_y = tfxWideSub(position_y, force->origin_y);
+	const tfxWideFloat offset_z = tfxWideSub(position_z, force->origin_z);
 
 	tfxWideFloat length_squared = tfxWideMul(offset_x, offset_x);
 	length_squared = tfxWideMulAdd(offset_y, offset_y, length_squared);
 	length_squared = tfxWideMulAdd(offset_z, offset_z, length_squared);
+	if (is_global) {
+		const tfxWideFloat in_shell = tfxWideAnd(tfxWideLessEqual(length_squared, tfxWideSetSingle(outer_radius_sq)), tfxWideGreaterEqual(length_squared, tfxWideSetSingle(inner_radius_sq)));
+		if (tfxWideMoveMask(in_shell) == 0) {
+			return;
+		}
+	}
 	//Floored rather than branched on: a particle sitting exactly on the origin normalises to a zero vector rather
 	//than a NaN, and has no direction to be pushed along anyway.
 	const tfxWideFloat inverse_length = tfxWideRSqrt(tfxWideMax(length_squared, tfxWIDEEPSILON.m));
@@ -9351,16 +8572,16 @@ tfxINTERNAL inline void tfx__wide_apply_shockwave_force(const tfx_force_resolved
 	const tfxWideFloat reached = tfxWideGreaterEqual(profile_time, tfxWIDEZERO.m);
 	const tfxWideFloat scale = tfxWideAnd(reached, tfxWideMul(force->strength, tfx__wide_sample_force_profile(force, profile_time)));
 
-	ctx.medium_velocity_x = tfxWideMulAdd(tfxWideMul(offset_x, inverse_length), scale, ctx.medium_velocity_x);
-	ctx.medium_velocity_y = tfxWideMulAdd(tfxWideMul(offset_y, inverse_length), scale, ctx.medium_velocity_y);
-	ctx.medium_velocity_z = tfxWideMulAdd(tfxWideMul(offset_z, inverse_length), scale, ctx.medium_velocity_z);
+	medium_x = tfxWideMulAdd(tfxWideMul(offset_x, inverse_length), scale, medium_x);
+	medium_y = tfxWideMulAdd(tfxWideMul(offset_y, inverse_length), scale, medium_y);
+	medium_z = tfxWideMulAdd(tfxWideMul(offset_z, inverse_length), scale, medium_z);
 }
 
 //Each lane's front runs on its location's time. A spent lane's front goes far behind every particle so the reached mask drops it
 tfxINTERNAL inline void tfx__wide_apply_location_shockwave_force(const tfx_force_resolved_t *force, const tfxWideFloat location_time, tfx_position_policy_context &ctx) {
 	const tfxWideFloat front = tfxWideMulAdd(location_time, force->shockwave.front_speed, force->shockwave.front);
 	const tfxWideFloat live = tfxWideLessEqual(front, force->shockwave.radius);
-	tfx__wide_apply_shockwave_force(force, tfxWideOr(tfxWideAnd(live, front), tfxWideAndNot(live, tfxWideSetSingle(-FLT_MAX))), ctx);
+	tfx__wide_apply_shockwave_force<false>(force, 0.f, 0.f, tfxWideOr(tfxWideAnd(live, front), tfxWideAndNot(live, tfxWideSetSingle(-FLT_MAX))), ctx.position_x.m, ctx.position_y.m, ctx.position_z.m, ctx.medium_velocity_x, ctx.medium_velocity_y, ctx.medium_velocity_z);
 }
 
 tfxINTERNAL inline void tfx__wide_rotate_vec3(tfxWideFloat q_x, tfxWideFloat q_y, tfxWideFloat q_z, tfxWideFloat q_w, tfxWideFloat *x, tfxWideFloat *y, tfxWideFloat *z) {
@@ -9380,6 +8601,109 @@ tfxINTERNAL tfxFORCE_INLINE tfxWideFloat tfx__wide_location_time(const tfxWideFl
 	return tfxWideSub(running_time, tfxWideMul(loops, tfxWideSetSingle(work_entry->location_loop_length)));
 }
 
+struct tfx_gathered_locations_t {
+	tfxWideFloat position_x;
+	tfxWideFloat position_y;
+	tfxWideFloat position_z;
+	tfxWideFloat age;
+	tfxWideFloat alive_mask;
+	tfxWideInt rotation_xy;
+	tfxWideInt rotation_zw;
+	tfx_vec3_t shared_position;
+	tfxU32 first_id;
+	int alive_bits;
+	bool shared_location;
+};
+
+//Forced inline so the hot loop stays flat without callee-saved vector register spills
+template <bool need_age>
+tfxINTERNAL tfxFORCE_INLINE bool tfx__wide_gather_spawn_locations(const tfx_user_spawn_locations_t *location_list, const tfxU32 *spawn_locations, bool need_position, bool need_rotation, bool read_age, tfx_gathered_locations_t &out) {
+	out.position_x = tfxWideSetZero;
+	out.position_y = tfxWideSetZero;
+	out.position_z = tfxWideSetZero;
+	out.age = tfxWideSetZero;
+	out.rotation_xy = tfxWideSetZeroi;
+	out.rotation_zw = tfxWideSetZeroi;
+	out.shared_position = { 0.f, 0.f, 0.f };
+	out.alive_mask = tfxWideCast(tfxWideSetSinglei(-1));
+	out.alive_bits = (1 << tfxDataWidth) - 1;
+
+	//A location's particles spawn as one contiguous run, so nearly every block shares one location and needs only one lookup
+	const tfxU32 first_id = spawn_locations[0];
+	const tfxWideInt local_ids = tfxWideLoadi((tfxWideIntLoader *)spawn_locations);
+	out.first_id = first_id;
+	out.shared_location = tfxWideMoveMask(tfxWideCast(tfxWideEqualsi(local_ids, tfxWideSetSinglei((int)first_id)))) == (1 << tfxDataWidth) - 1;
+	if (out.shared_location) {
+		const tfxU32 slot = first_id & tfxSPAWN_LOCATION_SLOT_MASK;
+		const bool live = slot < location_list->locations.current_size
+			&& (location_list->locations[slot].flags & tfxUserSpawnLocationFlags_active)
+			&& tfx__spawn_location_local_id(slot, location_list->locations[slot].generation) == first_id;
+		if (!live) {
+			out.alive_mask = tfxWideSetZero;
+			out.alive_bits = 0;
+			return false;
+		}
+		const tfx_user_spawn_location_t &location = location_list->locations[slot];
+		if (need_age && read_age) {
+			out.age = tfxWideSetSingle((float)location.age);
+		}
+		if (need_position) {
+			out.shared_position = location.position;
+			out.position_x = tfxWideSetSingle(location.position.x);
+			out.position_y = tfxWideSetSingle(location.position.y);
+			out.position_z = tfxWideSetSingle(location.position.z);
+		}
+		if (need_rotation) {
+			out.rotation_xy = tfxWideSetSinglei((int)(tfxU32)(location.packed_rotation & 0xFFFFFFFF));
+			out.rotation_zw = tfxWideSetSinglei((int)(tfxU32)(location.packed_rotation >> 32));
+		}
+		return true;
+	}
+
+	tfxWideArray gathered_x, gathered_y, gathered_z, gathered_age;
+	tfxWideArrayi gathered_alive, gathered_xy, gathered_zw;
+	for (tfxU32 lane = 0; lane != tfxDataWidth; ++lane) {
+		const tfxU32 local_id = spawn_locations[lane];
+		const tfxU32 slot = local_id & tfxSPAWN_LOCATION_SLOT_MASK;
+		tfx_vec3_t position = {};
+		tfxU64 packed_rotation = tfxPACKED_W_QUATERNION;
+		double age = 0.0;
+		bool live = false;
+		if (slot < location_list->locations.current_size) {
+			const tfx_user_spawn_location_t &location = location_list->locations[slot];
+			live = (location.flags & tfxUserSpawnLocationFlags_active) && tfx__spawn_location_local_id(slot, location.generation) == local_id;
+			position = location.position;
+			packed_rotation = location.packed_rotation;
+			if (need_age) {
+				age = location.age;
+			}
+		}
+		if (need_age) {
+			gathered_age.a[lane] = (float)age;
+		}
+		gathered_x.a[lane] = position.x;
+		gathered_y.a[lane] = position.y;
+		gathered_z.a[lane] = position.z;
+		gathered_alive.a[lane] = live ? -1 : 0;
+		gathered_xy.a[lane] = (int)(tfxU32)(packed_rotation & 0xFFFFFFFF);
+		gathered_zw.a[lane] = (int)(tfxU32)(packed_rotation >> 32);
+	}
+	out.alive_mask = tfxWideCast(gathered_alive.m);
+	out.alive_bits = tfxWideMoveMask(out.alive_mask);
+	if (out.alive_bits == 0) {
+		return false;
+	}
+	if (need_age) {
+		out.age = gathered_age.m;
+	}
+	out.position_x = gathered_x.m;
+	out.position_y = gathered_y.m;
+	out.position_z = gathered_z.m;
+	out.rotation_xy = gathered_xy.m;
+	out.rotation_zw = gathered_zw.m;
+	return true;
+}
+
 //Forced inline because a call makes the hot loop save and restore every callee saved vector register on each block
 tfxINTERNAL tfxFORCE_INLINE void tfx__wide_location_frame(tfxU32 index, const tfx_particle_soa_t &bank, const tfx_position_policy_context &ctx, tfx_location_frame_t &frame) {
 	const tfx_control_work_entry_t *work_entry = ctx.work_entry;
@@ -9396,91 +8720,37 @@ tfxINTERNAL tfxFORCE_INLINE void tfx__wide_location_frame(tfxU32 index, const tf
 	frame.rotation_z = tfxWideSetZero;
 	frame.rotation_w = tfxWIDEONE.m;
 	frame.location_time = tfxWideSetZero;
-	frame.alive_mask = tfxWideCast(tfxWideSetSinglei(-1));
-	frame.alive_bits = (1 << tfxDataWidth) - 1;
-	tfxWideInt rotation_xy = tfxWideSetZeroi;
-	tfxWideInt rotation_zw = tfxWideSetZeroi;
-	//A location's particles spawn as one contiguous run, so nearly every block shares one location and needs only one lookup
-	const tfxU32 first_id = bank.spawn_location[index];
-	const tfxWideInt local_ids = tfxWideLoadi((tfxWideIntLoader *)&bank.spawn_location[index]);
-	frame.first_id = first_id;
-	frame.shared_location = tfxWideMoveMask(tfxWideCast(tfxWideEqualsi(local_ids, tfxWideSetSinglei((int)first_id)))) == (1 << tfxDataWidth) - 1;
-	if (frame.shared_location) {
-		const tfxU32 slot = first_id & tfxSPAWN_LOCATION_SLOT_MASK;
-		const bool live = slot < location_list->locations.current_size
-			&& location_list->locations[slot].flags & tfxUserSpawnLocationFlags_active
-			&& tfx__spawn_location_local_id(slot, location_list->locations[slot].generation) == first_id;
-		if (!live) {
-			frame.position_x = world_x;
-			frame.position_y = world_y;
-			frame.position_z = world_z;
-			frame.alive_mask = tfxWideSetZero;
-			frame.alive_bits = 0;
-			frame.rotated = false;
-			return;
-		}
-		const tfx_user_spawn_location_t &location = location_list->locations[slot];
-		if (timed) {
-			frame.location_time = tfx__wide_location_time(tfxWideSetSingle((float)location.age), work_entry);
-		}
-		if (in_place) {
-			frame.position_x = world_x;
-			frame.position_y = world_y;
-			frame.position_z = world_z;
-		} else if (frame.rotated) {
-			frame.position_x = tfxWideSub(world_x, tfxWideSetSingle(location.position.x));
-			frame.position_y = tfxWideSub(world_y, tfxWideSetSingle(location.position.y));
-			frame.position_z = tfxWideSub(world_z, tfxWideSetSingle(location.position.z));
-			rotation_xy = tfxWideSetSinglei((int)(tfxU32)(location.packed_rotation & 0xFFFFFFFF));
-			rotation_zw = tfxWideSetSinglei((int)(tfxU32)(location.packed_rotation >> 32));
-		} else {
-			//The anchor folds into the location, so the common case is one translation
-			frame.position_x = tfxWideSub(world_x, tfxWideSetSingle(location.position.x - anchor.x));
-			frame.position_y = tfxWideSub(world_y, tfxWideSetSingle(location.position.y - anchor.y));
-			frame.position_z = tfxWideSub(world_z, tfxWideSetSingle(location.position.z - anchor.z));
-		}
+
+	tfx_gathered_locations_t gathered;
+	const bool any_alive = tfx__wide_gather_spawn_locations<true>(location_list, &bank.spawn_location[index], !in_place, frame.rotated, timed, gathered);
+	frame.first_id = gathered.first_id;
+	frame.shared_location = gathered.shared_location;
+	frame.alive_mask = gathered.alive_mask;
+	frame.alive_bits = gathered.alive_bits;
+	if (!any_alive) {
+		frame.position_x = world_x;
+		frame.position_y = world_y;
+		frame.position_z = world_z;
+		frame.rotated = false;
+		return;
+	}
+	if (timed) {
+		frame.location_time = tfx__wide_location_time(gathered.age, work_entry);
+	}
+	if (in_place) {
+		frame.position_x = world_x;
+		frame.position_y = world_y;
+		frame.position_z = world_z;
+	} else if (gathered.shared_location && !frame.rotated) {
+		//The anchor folds into the location, so the common case is one translation
+		frame.position_x = tfxWideSub(world_x, tfxWideSetSingle(gathered.shared_position.x - anchor.x));
+		frame.position_y = tfxWideSub(world_y, tfxWideSetSingle(gathered.shared_position.y - anchor.y));
+		frame.position_z = tfxWideSub(world_z, tfxWideSetSingle(gathered.shared_position.z - anchor.z));
 	} else {
-		tfxWideArray gathered_x, gathered_y, gathered_z, gathered_age;
-		tfxWideArrayi gathered_alive, gathered_xy, gathered_zw;
-		for (tfxU32 lane = 0; lane != tfxDataWidth; ++lane) {
-			const tfxU32 local_id = bank.spawn_location[index + lane];
-			const tfxU32 slot = local_id & tfxSPAWN_LOCATION_SLOT_MASK;
-			tfx_vec3_t position = {};
-			tfxU64 packed_rotation = tfxPACKED_W_QUATERNION;
-			double age = 0.0;
-			bool live = false;
-			if (slot < location_list->locations.current_size) {
-				const tfx_user_spawn_location_t &location = location_list->locations[slot];
-				live = (location.flags & tfxUserSpawnLocationFlags_active) && tfx__spawn_location_local_id(slot, location.generation) == local_id;
-				position = location.position;
-				packed_rotation = location.packed_rotation;
-				age = location.age;
-			}
-			gathered_age.a[lane] = (float)age;
-			gathered_x.a[lane] = position.x;
-			gathered_y.a[lane] = position.y;
-			gathered_z.a[lane] = position.z;
-			gathered_alive.a[lane] = live ? -1 : 0;
-			gathered_xy.a[lane] = (int)(tfxU32)(packed_rotation & 0xFFFFFFFF);
-			gathered_zw.a[lane] = (int)(tfxU32)(packed_rotation >> 32);
-		}
-		frame.alive_mask = tfxWideCast(gathered_alive.m);
-		frame.alive_bits = tfxWideMoveMask(frame.alive_mask);
-		if (timed) {
-			frame.location_time = tfx__wide_location_time(gathered_age.m, work_entry);
-		}
-		if (in_place) {
-			frame.position_x = world_x;
-			frame.position_y = world_y;
-			frame.position_z = world_z;
-		} else {
-			frame.position_x = tfxWideSub(world_x, gathered_x.m);
-			frame.position_y = tfxWideSub(world_y, gathered_y.m);
-			frame.position_z = tfxWideSub(world_z, gathered_z.m);
-		}
-		rotation_xy = gathered_xy.m;
-		rotation_zw = gathered_zw.m;
-		if (!in_place && !frame.rotated) {
+		frame.position_x = tfxWideSub(world_x, gathered.position_x);
+		frame.position_y = tfxWideSub(world_y, gathered.position_y);
+		frame.position_z = tfxWideSub(world_z, gathered.position_z);
+		if (!frame.rotated) {
 			frame.position_x = tfxWideAdd(frame.position_x, tfxWideSetSingle(anchor.x));
 			frame.position_y = tfxWideAdd(frame.position_y, tfxWideSetSingle(anchor.y));
 			frame.position_z = tfxWideAdd(frame.position_z, tfxWideSetSingle(anchor.z));
@@ -9488,7 +8758,7 @@ tfxINTERNAL tfxFORCE_INLINE void tfx__wide_location_frame(tfxU32 index, const tf
 	}
 
 	if (frame.rotated) {
-		tfx__wide_unpack16bit(rotation_xy, rotation_zw, frame.rotation_x, frame.rotation_y, frame.rotation_z, frame.rotation_w);
+		tfx__wide_unpack16bit(gathered.rotation_xy, gathered.rotation_zw, frame.rotation_x, frame.rotation_y, frame.rotation_z, frame.rotation_w);
 		const tfxWideFloat sign_flip = tfxWideSetSingle(-0.f);
 		tfx__wide_rotate_vec3(tfxWideXOr(frame.rotation_x, sign_flip), tfxWideXOr(frame.rotation_y, sign_flip), tfxWideXOr(frame.rotation_z, sign_flip), frame.rotation_w, &frame.position_x, &frame.position_y, &frame.position_z);
 		frame.position_x = tfxWideAdd(frame.position_x, tfxWideSetSingle(anchor.x));
@@ -9529,8 +8799,8 @@ tfxINTERNAL inline tfxWideFloat tfx__wide_noise_delay(const tfx_force_resolved_t
 	return amplitude;
 }
 
-template <bool at_locations>
-tfxINTERNAL inline void tfx__wide_apply_noise_simplex_force(const tfx_force_resolved_t *force, tfx_particle_soa_t &bank, tfxU32 index, tfx_position_policy_context &ctx, const tfx_location_frame_t *frame) {
+//Forced inline so the hot noise loop stays register-allocated without vector spills
+tfxINTERNAL tfxFORCE_INLINE void tfx__wide_sample_noise_coordinates(tfx_particle_soa_t &bank, tfxU32 index, tfx_position_policy_context &ctx, tfxWideFloat &out_x, tfxWideFloat &out_y, tfxWideFloat &out_z) {
 	tfxWideFloat velocity_turbulance_time = ctx.velocity_turbulance_easing(ctx.life);
 	ctx.lookup_velocity_turbulance = (ctx.flags & tfx_ctx_policy_flag_velocity_turbulance_is_bezier_graph) ?
 		tfx__wide_bezier_sampler(velocity_turbulance_time, ctx.velocity_turbulance_graph->wide_graph.from, ctx.velocity_turbulance_graph->wide_graph.curve1, ctx.velocity_turbulance_graph->wide_graph.curve2, ctx.velocity_turbulance_graph->wide_graph.to) :
@@ -9563,28 +8833,24 @@ tfxINTERNAL inline void tfx__wide_apply_noise_simplex_force(const tfx_force_reso
 	tfx__readbarrier;
 
 	ctx.lookup_noise_resolution = tfxWideMul(tfxWideMul(ctx.lookup_noise_resolution, noise_resolution), ctx.overall_scale_wide);
-	tfxWideFloat x = tfxWideAdd(tfxWideDiv(ctx.position_x.m, ctx.lookup_noise_resolution), noise_offset_x);
-	tfxWideFloat y = tfxWideAdd(tfxWideDiv(ctx.position_y.m, ctx.lookup_noise_resolution), noise_offset_y);
-	tfxWideFloat z = tfxWideAdd(tfxWideDiv(ctx.position_z.m, ctx.lookup_noise_resolution), noise_offset_z);
+	out_x = tfxWideAdd(tfxWideDiv(ctx.position_x.m, ctx.lookup_noise_resolution), noise_offset_x);
+	out_y = tfxWideAdd(tfxWideDiv(ctx.position_y.m, ctx.lookup_noise_resolution), noise_offset_y);
+	out_z = tfxWideAdd(tfxWideDiv(ctx.position_z.m, ctx.lookup_noise_resolution), noise_offset_z);
+}
 
-	tfxWideFloat y_offset = tfxWideAdd(y, tfxWideAdd(tfxWIDENOISEOFFSET.m, ctx.life));
-	tfxWideFloat z_offset = tfxWideAdd(z, tfxWideAdd(tfxWIDENOISEOFFSET.m, ctx.life));
-
-	tfxWideFloat noise_x = tfx__wide_simplex_noise_3d(x, y, z);
-	tfxWideFloat noise_y = tfx__wide_simplex_noise_3d(x, y_offset, z);
-	tfxWideFloat noise_z = tfx__wide_simplex_noise_3d(x, y, z_offset);
-
-	tfxWideFloat l = tfxWideMul(noise_x, noise_x);
-	l = tfxWideAdd(l, tfxWideMul(noise_y, noise_y));
-	l = tfxWideAdd(l, tfxWideMul(noise_z, noise_z));
+tfxINTERNAL tfxFORCE_INLINE void tfx__wide_normalise_vec3(tfxWideFloat &x, tfxWideFloat &y, tfxWideFloat &z) {
+	tfxWideFloat l = tfxWideMul(x, x);
+	l = tfxWideAdd(l, tfxWideMul(y, y));
+	l = tfxWideAdd(l, tfxWideMul(z, z));
 	l = tfxWideRSqrt(tfxWideMax(l, tfxWIDEEPSILON.m));
-	noise_x = tfxWideMul(noise_x, l);
-	noise_y = tfxWideMul(noise_y, l);
-	noise_z = tfxWideMul(noise_z, l);
+	x = tfxWideMul(x, l);
+	y = tfxWideMul(y, l);
+	z = tfxWideMul(z, l);
+}
 
-	//strength already carries the effect's global noise scalar, folded in at setup.
-	tfxWideFloat amplitude = tfxWideMul(force->strength, ctx.lookup_velocity_turbulance);
-
+//Forced inline so the hot noise loop stays register-allocated without vector spills
+template <bool at_locations>
+tfxINTERNAL tfxFORCE_INLINE void tfx__wide_finish_noise_force(const tfx_force_resolved_t *force, tfx_particle_soa_t &bank, tfxU32 index, tfx_position_policy_context &ctx, const tfx_location_frame_t *frame, tfxWideFloat amplitude, tfxWideFloat noise_x, tfxWideFloat noise_y, tfxWideFloat noise_z) {
 	//If the noise has a bounded radius then calculate the falloff, if radius is 0 then this is skipped.
 	if (force->flags & tfx_force_resolved_flag_bounded) {
 		amplitude = tfxWideMul(amplitude, tfx__wide_noise_falloff<at_locations>(force, ctx, frame));
@@ -9605,45 +8871,34 @@ tfxINTERNAL inline void tfx__wide_apply_noise_simplex_force(const tfx_force_reso
 }
 
 template <bool at_locations>
+tfxINTERNAL inline void tfx__wide_apply_noise_simplex_force(const tfx_force_resolved_t *force, tfx_particle_soa_t &bank, tfxU32 index, tfx_position_policy_context &ctx, const tfx_location_frame_t *frame) {
+	tfxWideFloat x, y, z;
+	tfx__wide_sample_noise_coordinates(bank, index, ctx, x, y, z);
+
+	tfxWideFloat y_offset = tfxWideAdd(y, tfxWideAdd(tfxWIDENOISEOFFSET.m, ctx.life));
+	tfxWideFloat z_offset = tfxWideAdd(z, tfxWideAdd(tfxWIDENOISEOFFSET.m, ctx.life));
+
+	tfxWideFloat noise_x = tfx__wide_simplex_noise_3d(x, y, z);
+	tfxWideFloat noise_y = tfx__wide_simplex_noise_3d(x, y_offset, z);
+	tfxWideFloat noise_z = tfx__wide_simplex_noise_3d(x, y, z_offset);
+	tfx__wide_normalise_vec3(noise_x, noise_y, noise_z);
+
+	//strength already carries the effect's global noise scalar, folded in at setup.
+	tfxWideFloat amplitude = tfxWideMul(force->strength, ctx.lookup_velocity_turbulance);
+	tfx__wide_finish_noise_force<at_locations>(force, bank, index, ctx, frame, amplitude, noise_x, noise_y, noise_z);
+}
+
+template <bool at_locations>
 tfxINTERNAL inline void tfx__wide_apply_noise_curl_force(const tfx_force_resolved_t *force, tfx_particle_soa_t &bank, tfxU32 index, tfx_position_policy_context &ctx, const tfx_location_frame_t *frame) {
-	tfxWideFloat velocity_turbulance_time = ctx.velocity_turbulance_easing(ctx.life);
-	ctx.lookup_velocity_turbulance = (ctx.flags & tfx_ctx_policy_flag_velocity_turbulance_is_bezier_graph) ?
-		tfx__wide_bezier_sampler(velocity_turbulance_time, ctx.velocity_turbulance_graph->wide_graph.from, ctx.velocity_turbulance_graph->wide_graph.curve1, ctx.velocity_turbulance_graph->wide_graph.curve2, ctx.velocity_turbulance_graph->wide_graph.to) :
-		tfx__wide_linear_sampler(ctx.velocity_turbulance_graph->wide_graph.from, ctx.velocity_turbulance_graph->wide_graph.to, velocity_turbulance_time);
-	if (ctx.flags & tfx_ctx_policy_flag_velocity_turbulance_has_oscillator) {
-		ctx.lookup_velocity_turbulance = tfxOSCILLATOR_WIDE_APPLY(ctx.lookup_velocity_turbulance, velocity_turbulance_time, ctx.velocity_turbulance_graph->wide_oscillator);
-	}
+	tfxWideFloat x, y, z;
+	tfx__wide_sample_noise_coordinates(bank, index, ctx, x, y, z);
 
-	tfxWideFloat noise_resolution_time = ctx.noise_resolution_easing(ctx.life);
-	ctx.lookup_noise_resolution = (ctx.flags & tfx_ctx_policy_flag_noise_resolution_is_bezier_graph) ?
-		tfx__wide_bezier_sampler(noise_resolution_time, ctx.noise_resolution_graph->wide_graph.from, ctx.noise_resolution_graph->wide_graph.curve1, ctx.noise_resolution_graph->wide_graph.curve2, ctx.noise_resolution_graph->wide_graph.to) :
-		tfx__wide_linear_sampler(ctx.noise_resolution_graph->wide_graph.from, ctx.noise_resolution_graph->wide_graph.to, noise_resolution_time);
-	if (ctx.flags & tfx_ctx_policy_flag_noise_resolution_has_oscillator) {
-		ctx.lookup_noise_resolution = tfxOSCILLATOR_WIDE_APPLY(ctx.lookup_noise_resolution, noise_resolution_time, ctx.noise_resolution_graph->wide_oscillator);
-	}
-
-	const tfxWideFloat noise_resolution = tfxWideLoad(&bank.noise_resolution[index]);
-	const tfxWideFloat base_noise_offset_x = tfxWideLoad(&bank.noise_offset_x[index]);
-	const tfxWideFloat base_noise_offset_y = tfxWideLoad(&bank.noise_offset_y[index]);
-	const tfxWideFloat base_noise_offset_z = tfxWideLoad(&bank.noise_offset_z[index]);
-
-	tfxWideFloat noise_offset_x = tfxWideMul(base_noise_offset_x, ctx.overall_scale_wide);
-	tfxWideFloat noise_offset_y = tfxWideMul(base_noise_offset_y, ctx.overall_scale_wide);
-	tfxWideFloat noise_offset_z = tfxWideMul(base_noise_offset_z, ctx.overall_scale_wide);
-
-	tfx__readbarrier;
-
-	ctx.lookup_noise_resolution = tfxWideMul(tfxWideMul(ctx.lookup_noise_resolution, noise_resolution), ctx.overall_scale_wide);
-	tfxWideFloat x = tfxWideAdd(tfxWideDiv(ctx.position_x.m, ctx.lookup_noise_resolution), noise_offset_x);
-	tfxWideFloat y = tfxWideAdd(tfxWideDiv(ctx.position_y.m, ctx.lookup_noise_resolution), noise_offset_y);
-	tfxWideFloat z = tfxWideAdd(tfxWideDiv(ctx.position_z.m, ctx.lookup_noise_resolution), noise_offset_z);
-
-	// Bridson curl noise from the analytic gradients of three potentials
+	//Bridson curl noise from the analytic gradients of three potentials
 	//Folds in the gradient's skipped x32 and matches the RMS of the finite difference curl this replaced, so velocity_turbulance tuning carries over
 	const tfxWideFloat curl_scale = tfxWideSetSingle(30.857f);
 
-	// Push psi2 and psi3 into decorrelated regions. Life drift gives the field a gentle
-	// time evolution per particle in addition to the noise_offset advection already in x/y/z.
+	//Push psi2 and psi3 into decorrelated regions. Life drift gives the field a gentle
+	//time evolution per particle in addition to the noise_offset advection already in x/y/z.
 	const tfxWideFloat psi2_shift = tfxWideAdd(tfxWIDENOISEOFFSET.m, ctx.life);
 	const tfxWideFloat psi3_shift = tfxWideAdd(tfxWideAdd(tfxWIDENOISEOFFSET.m, tfxWIDENOISEOFFSET.m), ctx.life);
 
@@ -9663,98 +8918,28 @@ tfxINTERNAL inline void tfx__wide_apply_noise_curl_force(const tfx_force_resolve
 	tfx__wide_simplex_noise_3d_gradient(x2, y2, z2, dpsi2_dx, dpsi2_dy, dpsi2_dz);
 	tfx__wide_simplex_noise_3d_gradient(x3, y3, z3, dpsi3_dx, dpsi3_dy, dpsi3_dz);
 
-	// v = curl(psi)
+	//v = curl(psi)
 	tfxWideFloat noise_x = tfxWideMul(tfxWideSub(dpsi3_dy, dpsi2_dz), curl_scale);
 	tfxWideFloat noise_y = tfxWideMul(tfxWideSub(dpsi1_dz, dpsi3_dx), curl_scale);
 	tfxWideFloat noise_z = tfxWideMul(tfxWideSub(dpsi2_dx, dpsi1_dy), curl_scale);
 
 	//strength already carries the effect's global noise scalar, folded in at setup.
 	tfxWideFloat amplitude = tfxWideMul(force->strength, ctx.lookup_velocity_turbulance);
-
-	//If the noise has a bounded radius then calculate the falloff, if radius is 0 then this is skipped.
-	if (force->flags & tfx_force_resolved_flag_bounded) {
-		amplitude = tfxWideMul(amplitude, tfx__wide_noise_falloff<at_locations>(force, ctx, frame));
-	}
-	amplitude = tfx__wide_noise_delay<at_locations>(force, frame, amplitude);
-
-	noise_x = tfxWideMul(amplitude, noise_x);
-	noise_y = tfxWideMul(amplitude, noise_y);
-	noise_z = tfxWideMul(amplitude, noise_z);
-
-	if (ctx.flags & tfx_ctx_policy_flag_anisotropic_noise) {
-		tfx__wide_split_medium_velocity(ctx, tfxWideLoad(&bank.velocity_x[index]), tfxWideLoad(&bank.velocity_y[index]), tfxWideLoad(&bank.velocity_z[index]), noise_x, noise_y, noise_z);
-	}
-
-	ctx.medium_velocity_x = tfxWideAdd(ctx.medium_velocity_x, noise_x);
-	ctx.medium_velocity_y = tfxWideAdd(ctx.medium_velocity_y, noise_y);
-	ctx.medium_velocity_z = tfxWideAdd(ctx.medium_velocity_z, noise_z);
+	tfx__wide_finish_noise_force<at_locations>(force, bank, index, ctx, frame, amplitude, noise_x, noise_y, noise_z);
 }
 
 template <bool at_locations>
 tfxINTERNAL inline void tfx__wide_apply_noise_value_force(const tfx_force_resolved_t *force, tfx_particle_soa_t &bank, tfxU32 index, tfx_position_policy_context &ctx, const tfx_location_frame_t *frame) {
-	tfxWideFloat velocity_turbulance_time = ctx.velocity_turbulance_easing(ctx.life);
-	ctx.lookup_velocity_turbulance = (ctx.flags & tfx_ctx_policy_flag_velocity_turbulance_is_bezier_graph) ?
-		tfx__wide_bezier_sampler(velocity_turbulance_time, ctx.velocity_turbulance_graph->wide_graph.from, ctx.velocity_turbulance_graph->wide_graph.curve1, ctx.velocity_turbulance_graph->wide_graph.curve2, ctx.velocity_turbulance_graph->wide_graph.to) :
-		tfx__wide_linear_sampler(ctx.velocity_turbulance_graph->wide_graph.from, ctx.velocity_turbulance_graph->wide_graph.to, velocity_turbulance_time);
-	if (ctx.flags & tfx_ctx_policy_flag_velocity_turbulance_has_oscillator) {
-		ctx.lookup_velocity_turbulance = tfxOSCILLATOR_WIDE_APPLY(ctx.lookup_velocity_turbulance, velocity_turbulance_time, ctx.velocity_turbulance_graph->wide_oscillator);
-	}
-
-	tfxWideFloat noise_resolution_time = ctx.noise_resolution_easing(ctx.life);
-	ctx.lookup_noise_resolution = (ctx.flags & tfx_ctx_policy_flag_noise_resolution_is_bezier_graph) ?
-		tfx__wide_bezier_sampler(noise_resolution_time, ctx.noise_resolution_graph->wide_graph.from, ctx.noise_resolution_graph->wide_graph.curve1, ctx.noise_resolution_graph->wide_graph.curve2, ctx.noise_resolution_graph->wide_graph.to) :
-		tfx__wide_linear_sampler(ctx.noise_resolution_graph->wide_graph.from, ctx.noise_resolution_graph->wide_graph.to, noise_resolution_time);
-	if (ctx.flags & tfx_ctx_policy_flag_noise_resolution_has_oscillator) {
-		ctx.lookup_noise_resolution = tfxOSCILLATOR_WIDE_APPLY(ctx.lookup_noise_resolution, noise_resolution_time, ctx.noise_resolution_graph->wide_oscillator);
-	}
-
-	const tfxWideFloat noise_resolution = tfxWideLoad(&bank.noise_resolution[index]);
-	const tfxWideFloat base_noise_offset_x = tfxWideLoad(&bank.noise_offset_x[index]);
-	const tfxWideFloat base_noise_offset_y = tfxWideLoad(&bank.noise_offset_y[index]);
-	const tfxWideFloat base_noise_offset_z = tfxWideLoad(&bank.noise_offset_z[index]);
-
-	tfxWideFloat noise_offset_x = tfxWideMul(base_noise_offset_x, ctx.overall_scale_wide);
-	tfxWideFloat noise_offset_y = tfxWideMul(base_noise_offset_y, ctx.overall_scale_wide);
-	tfxWideFloat noise_offset_z = tfxWideMul(base_noise_offset_z, ctx.overall_scale_wide);
-
-	tfx__readbarrier;
-
-	ctx.lookup_noise_resolution = tfxWideMul(tfxWideMul(ctx.lookup_noise_resolution, noise_resolution), ctx.overall_scale_wide);
-	tfxWideFloat x = tfxWideAdd(tfxWideDiv(ctx.position_x.m, ctx.lookup_noise_resolution), noise_offset_x);
-	tfxWideFloat y = tfxWideAdd(tfxWideDiv(ctx.position_y.m, ctx.lookup_noise_resolution), noise_offset_y);
-	tfxWideFloat z = tfxWideAdd(tfxWideDiv(ctx.position_z.m, ctx.lookup_noise_resolution), noise_offset_z);
+	tfxWideFloat x, y, z;
+	tfx__wide_sample_noise_coordinates(bank, index, ctx, x, y, z);
 
 	tfxWideFloat noise_x, noise_y, noise_z;
 	tfx__wide_value_noise_3d(x, y, z, noise_x, noise_y, noise_z);
-
-	tfxWideFloat l = tfxWideMul(noise_x, noise_x);
-	l = tfxWideAdd(l, tfxWideMul(noise_y, noise_y));
-	l = tfxWideAdd(l, tfxWideMul(noise_z, noise_z));
-	l = tfxWideRSqrt(tfxWideMax(l, tfxWIDEEPSILON.m));
-	noise_x = tfxWideMul(noise_x, l);
-	noise_y = tfxWideMul(noise_y, l);
-	noise_z = tfxWideMul(noise_z, l);
+	tfx__wide_normalise_vec3(noise_x, noise_y, noise_z);
 
 	//strength already carries the effect's global noise scalar, folded in at setup.
 	tfxWideFloat amplitude = tfxWideMul(force->strength, ctx.lookup_velocity_turbulance);
-
-	//If the noise has a bounded radius then calculate the falloff, if radius is 0 then this is skipped.
-	if (force->flags & tfx_force_resolved_flag_bounded) {
-		amplitude = tfxWideMul(amplitude, tfx__wide_noise_falloff<at_locations>(force, ctx, frame));
-	}
-	amplitude = tfx__wide_noise_delay<at_locations>(force, frame, amplitude);
-
-	noise_x = tfxWideMul(amplitude, noise_x);
-	noise_y = tfxWideMul(amplitude, noise_y);
-	noise_z = tfxWideMul(amplitude, noise_z);
-
-	if (ctx.flags & tfx_ctx_policy_flag_anisotropic_noise) {
-		tfx__wide_split_medium_velocity(ctx, tfxWideLoad(&bank.velocity_x[index]), tfxWideLoad(&bank.velocity_y[index]), tfxWideLoad(&bank.velocity_z[index]), noise_x, noise_y, noise_z);
-	}
-
-	ctx.medium_velocity_x = tfxWideAdd(ctx.medium_velocity_x, noise_x);
-	ctx.medium_velocity_y = tfxWideAdd(ctx.medium_velocity_y, noise_y);
-	ctx.medium_velocity_z = tfxWideAdd(ctx.medium_velocity_z, noise_z);
+	tfx__wide_finish_noise_force<at_locations>(force, bank, index, ctx, frame, amplitude, noise_x, noise_y, noise_z);
 }
 
 template <bool at_locations>
@@ -9771,21 +8956,21 @@ tfxINTERNAL inline void tfx__wide_apply_white_noise_force(const tfx_force_resolv
 	//The effect's global noise scalar is already folded into force->strength at setup.
 	const tfxWideFloat influence = tfxWideMul(ctx.motion_randomness_base, lookup_motion_randomness);
 
-	const tfxWideFloat inv_period_scale = tfxWideSetSingle(1.f / (250.f * 300.f));      // resolution 300 -> 250ms bucket
+	const tfxWideFloat inv_period_scale = tfxWideSetSingle(1.f / (250.f * 300.f));      //resolution 300 -> 250ms bucket
 
 	const tfxWideInt axis_x = tfxWideSetSinglei(0x1b56c4f9);
 	const tfxWideInt axis_y = tfxWideSetSinglei(0x68e31da4);
 	const tfxWideInt axis_z = tfxWideSetSinglei(0xb5297a4d);
 	const tfxWideInt axis_phase = tfxWideSetSinglei(0x27d4eb2f);
 
-	const tfxWideFloat phase_offset = tfxWideMul(tfxWideAdd(tfxWideMul(tfx__wide_white_unit(uid, axis_phase), tfxWideSetSingle(0.5f)), tfxWideSetSingle(0.5f)), tfxWideSetSingle(256.f)); // [0,256) buckets
+	const tfxWideFloat phase_offset = tfxWideMul(tfxWideAdd(tfxWideMul(tfx__wide_white_unit(uid, axis_phase), tfxWideSetSingle(0.5f)), tfxWideSetSingle(0.5f)), tfxWideSetSingle(256.f)); //[0,256) buckets
 
 	const tfxWideFloat resolution = tfxWideLoad(&bank.noise_resolution[index]);
 	const tfxWideFloat age = tfxWideLoad(&bank.age[index]);
 	tfxWideFloat phase = tfxWideAdd(phase_offset, tfxWideMul(age, tfxWideMul(resolution, inv_period_scale)));
-	tfxWideInt bucket = tfxWideConverti(phase);                                          // floor (phase >= 0)
+	tfxWideInt bucket = tfxWideConverti(phase);                                          //floor (phase >= 0)
 	tfxWideFloat frac = tfxWideSub(phase, tfxWideConvert(bucket));
-	frac = tfxWideMul(tfxWideMul(frac, frac), tfxWideSub(tfxWideSetSingle(3.f), tfxWideMul(tfxWideSetSingle(2.f), frac))); // smoothstep
+	frac = tfxWideMul(tfxWideMul(frac, frac), tfxWideSub(tfxWideSetSingle(3.f), tfxWideMul(tfxWideSetSingle(2.f), frac))); //smoothstep
 
 	const tfxWideInt dir_seed      = tfx__wide_seedgen_base(bucket, uid);
 	const tfxWideInt dir_seed_next = tfx__wide_seedgen_base(tfxWideAddi(bucket, tfxWIDEONEi.m), uid);
@@ -9803,24 +8988,7 @@ tfxINTERNAL inline void tfx__wide_apply_white_noise_force(const tfx_force_resolv
 	//Absolute units/sec/sec like every other acceleration. Scaling this by ctx.velocity left an emitter
 	//driven by a spawn impulse and forces with no motion randomness at all.
 	tfxWideFloat amplitude = tfxWideMul(force->strength, tfxWideMul(influence, inverse_length));
-
-	//If the noise has a bounded radius then calculate the falloff, if radius is 0 then this is skipped.
-	if (force->flags & tfx_force_resolved_flag_bounded) {
-		amplitude = tfxWideMul(amplitude, tfx__wide_noise_falloff<at_locations>(force, ctx, frame));
-	}
-	amplitude = tfx__wide_noise_delay<at_locations>(force, frame, amplitude);
-
-	noise_x = tfxWideMul(amplitude, noise_x);
-	noise_y = tfxWideMul(amplitude, noise_y);
-	noise_z = tfxWideMul(amplitude, noise_z);
-
-	if (ctx.flags & tfx_ctx_policy_flag_anisotropic_noise) {
-		tfx__wide_split_medium_velocity(ctx, tfxWideLoad(&bank.velocity_x[index]), tfxWideLoad(&bank.velocity_y[index]), tfxWideLoad(&bank.velocity_z[index]), noise_x, noise_y, noise_z);
-	}
-
-	ctx.medium_velocity_x = tfxWideAdd(ctx.medium_velocity_x, noise_x);
-	ctx.medium_velocity_y = tfxWideAdd(ctx.medium_velocity_y, noise_y);
-	ctx.medium_velocity_z = tfxWideAdd(ctx.medium_velocity_z, noise_z);
+	tfx__wide_finish_noise_force<at_locations>(force, bank, index, ctx, frame, amplitude, noise_x, noise_y, noise_z);
 }
 
 //Evaluates the per location runs in each particle's location frame, the field a relative particle there feels
@@ -9849,11 +9017,11 @@ tfxINTERNAL tfxFORCE_INLINE void tfx__wide_apply_location_forces(const tfx_locat
 	}
 	const tfxU32 vortex_end = work_entry->force_group_start[tfxForceVortex] + work_entry->force_group_count[tfxForceVortex];
 	for (tfxU32 force_index = work_entry->force_location_start[tfxForceVortex]; force_index != vortex_end; ++force_index) {
-		tfx__wide_apply_vortex_force<true>(&work_entry->resolved_forces[force_index], ctx, &frame, &ctx.location_fluctuations[force_index]);
+		tfx__wide_apply_vortex_force<false, true>(&work_entry->resolved_forces[force_index], 0.f, ctx.position_x.m, ctx.position_y.m, ctx.position_z.m, ctx.medium_velocity_x, ctx.medium_velocity_y, ctx.medium_velocity_z, &frame, &ctx.location_fluctuations[force_index]);
 	}
 	const tfxU32 attract_end = work_entry->force_group_start[tfxForceAttract] + work_entry->force_group_count[tfxForceAttract];
 	for (tfxU32 force_index = work_entry->force_location_start[tfxForceAttract]; force_index != attract_end; ++force_index) {
-		tfx__wide_apply_attract_force<true>(&work_entry->resolved_forces[force_index], ctx, &frame);
+		tfx__wide_apply_attract_force<false, true>(&work_entry->resolved_forces[force_index], 0.f, ctx.position_x.m, ctx.position_y.m, ctx.position_z.m, ctx.medium_velocity_x, ctx.medium_velocity_y, ctx.medium_velocity_z, &frame);
 	}
 	const tfxU32 shockwave_end = work_entry->force_group_start[tfxForceShockwave] + work_entry->force_group_count[tfxForceShockwave];
 	for (tfxU32 force_index = work_entry->force_location_start[tfxForceShockwave]; force_index != shockwave_end; ++force_index) {
@@ -9890,18 +9058,18 @@ struct tfx_apply_forces_policy {
 			const tfxU32 vortex_start = work_entry->force_group_start[tfxForceVortex];
 			const tfxU32 vortex_end = work_entry->force_location_start[tfxForceVortex];
 			for (tfxU32 force_index = vortex_start; force_index != vortex_end; ++force_index) {
-				tfx__wide_apply_vortex_force<false>(&work_entry->resolved_forces[force_index], ctx, nullptr, nullptr);
+				tfx__wide_apply_vortex_force<false, false>(&work_entry->resolved_forces[force_index], 0.f, ctx.position_x.m, ctx.position_y.m, ctx.position_z.m, ctx.medium_velocity_x, ctx.medium_velocity_y, ctx.medium_velocity_z, nullptr, nullptr);
 			}
 			const tfxU32 attract_start = work_entry->force_group_start[tfxForceAttract];
 			const tfxU32 attract_end = work_entry->force_location_start[tfxForceAttract];
 			for (tfxU32 force_index = attract_start; force_index != attract_end; ++force_index) {
-				tfx__wide_apply_attract_force<false>(&work_entry->resolved_forces[force_index], ctx, nullptr);
+				tfx__wide_apply_attract_force<false, false>(&work_entry->resolved_forces[force_index], 0.f, ctx.position_x.m, ctx.position_y.m, ctx.position_z.m, ctx.medium_velocity_x, ctx.medium_velocity_y, ctx.medium_velocity_z, nullptr);
 			}
 			const tfxU32 shockwave_start = work_entry->force_group_start[tfxForceShockwave];
 			const tfxU32 shockwave_end = work_entry->force_location_start[tfxForceShockwave];
 			for (tfxU32 force_index = shockwave_start; force_index != shockwave_end; ++force_index) {
 				const tfx_force_resolved_t *force = &work_entry->resolved_forces[force_index];
-				tfx__wide_apply_shockwave_force(force, force->shockwave.front, ctx);
+				tfx__wide_apply_shockwave_force<false>(force, 0.f, 0.f, force->shockwave.front, ctx.position_x.m, ctx.position_y.m, ctx.position_z.m, ctx.medium_velocity_x, ctx.medium_velocity_y, ctx.medium_velocity_z);
 			}
 		}
 		//This chain only runs when the setup found location forces, location noise or a location clock, so the frame is always needed
@@ -9949,119 +9117,23 @@ struct tfx_apply_forces_policy {
 typedef tfx_apply_forces_policy<false> tfx_apply_forces;
 typedef tfx_apply_forces_policy<true> tfx_apply_location_forces;
 
-//Global position forces share the exact emitter math but gate each SIMD block on outer/inner radius squared before rsqrt and profile sampling
-tfxINTERNAL inline void tfx__wide_apply_global_vortex_force(const tfx_force_resolved_t *force, float outer_radius_sq, tfxWideFloat position_x, tfxWideFloat position_y, tfxWideFloat position_z, tfxWideFloat &medium_x, tfxWideFloat &medium_y, tfxWideFloat &medium_z) {
-	const tfxWideFloat axis_x = force->axis_x;
-	const tfxWideFloat axis_y = force->axis_y;
-	const tfxWideFloat axis_z = force->axis_z;
-	const tfxWideFloat offset_x = tfxWideSub(position_x, force->origin_x);
-	const tfxWideFloat offset_y = tfxWideSub(position_y, force->origin_y);
-	const tfxWideFloat offset_z = tfxWideSub(position_z, force->origin_z);
-
-	tfxWideFloat axial_distance = tfxWideMul(offset_x, axis_x);
-	axial_distance = tfxWideMulAdd(offset_y, axis_y, axial_distance);
-	axial_distance = tfxWideMulAdd(offset_z, axis_z, axial_distance);
-	tfxWideFloat radial_x = tfxWideSub(offset_x, tfxWideMul(axial_distance, axis_x));
-	tfxWideFloat radial_y = tfxWideSub(offset_y, tfxWideMul(axial_distance, axis_y));
-	tfxWideFloat radial_z = tfxWideSub(offset_z, tfxWideMul(axial_distance, axis_z));
-
-	tfxWideFloat radial_length_squared = tfxWideMul(radial_x, radial_x);
-	radial_length_squared = tfxWideMulAdd(radial_y, radial_y, radial_length_squared);
-	radial_length_squared = tfxWideMulAdd(radial_z, radial_z, radial_length_squared);
-	if (tfxWideMoveMask(tfxWideLess(radial_length_squared, tfxWideSetSingle(outer_radius_sq))) == 0) {
-		return;
-	}
-
-	const tfxWideFloat inverse_radial_length = tfxWideRSqrt(tfxWideMax(radial_length_squared, tfxWIDEEPSILON.m));
-	radial_x = tfxWideMul(radial_x, inverse_radial_length);
-	radial_y = tfxWideMul(radial_y, inverse_radial_length);
-	radial_z = tfxWideMul(radial_z, inverse_radial_length);
-	const tfxWideFloat radial_distance = tfxWideMul(radial_length_squared, inverse_radial_length);
-
-	tfxWideFloat scale = tfxWideMul(force->strength,
-		tfx__wide_sample_force_profile(force, tfxWideMul(radial_distance, force->falloff_scale)));
-	if (force->flags & tfx_force_resolved_flag_fluctuating) {
-		scale = tfxWideMul(scale, tfx__wide_vortex_fluctuation<false>(force, radial_x, radial_y, radial_z, nullptr, nullptr));
-	}
-
-	tfxWideFloat tangential_x, tangential_y, tangential_z;
-	tfx__wide_cross_product(axis_x, axis_y, axis_z, &radial_x, &radial_y, &radial_z, &tangential_x, &tangential_y, &tangential_z);
-	const tfxWideFloat radial_ratio = force->vortex.radial_ratio;
-	const tfxWideFloat axial_ratio = force->vortex.axial_ratio;
-	tfxWideFloat flow_x = tfxWideMulAdd(axis_x, axial_ratio, tfxWideMulAdd(radial_x, radial_ratio, tangential_x));
-	tfxWideFloat flow_y = tfxWideMulAdd(axis_y, axial_ratio, tfxWideMulAdd(radial_y, radial_ratio, tangential_y));
-	tfxWideFloat flow_z = tfxWideMulAdd(axis_z, axial_ratio, tfxWideMulAdd(radial_z, radial_ratio, tangential_z));
-
-	medium_x = tfxWideMulAdd(flow_x, scale, medium_x);
-	medium_y = tfxWideMulAdd(flow_y, scale, medium_y);
-	medium_z = tfxWideMulAdd(flow_z, scale, medium_z);
-}
-
-tfxINTERNAL inline void tfx__wide_apply_global_attract_force(const tfx_force_resolved_t *force, float outer_radius_sq, tfxWideFloat position_x, tfxWideFloat position_y, tfxWideFloat position_z, tfxWideFloat &medium_x, tfxWideFloat &medium_y, tfxWideFloat &medium_z) {
-	const tfxWideFloat offset_x = tfxWideSub(position_x, force->origin_x);
-	const tfxWideFloat offset_y = tfxWideSub(position_y, force->origin_y);
-	const tfxWideFloat offset_z = tfxWideSub(position_z, force->origin_z);
-
-	tfxWideFloat length_squared = tfxWideMul(offset_x, offset_x);
-	length_squared = tfxWideMulAdd(offset_y, offset_y, length_squared);
-	length_squared = tfxWideMulAdd(offset_z, offset_z, length_squared);
-	if (tfxWideMoveMask(tfxWideLess(length_squared, tfxWideSetSingle(outer_radius_sq))) == 0) {
-		return;
-	}
-
-	const tfxWideFloat inverse_length = tfxWideRSqrt(tfxWideMax(length_squared, tfxWIDEEPSILON.m));
-	const tfxWideFloat distance = tfxWideMul(length_squared, inverse_length);
-
-	tfxWideFloat scale = tfxWideMul(force->strength,
-		tfx__wide_sample_force_profile(force, tfxWideMul(distance, force->falloff_scale)));
-	scale = tfxWideMul(scale, distance);
-
-	medium_x = tfxWideMulAdd(tfxWideMul(offset_x, inverse_length), scale, medium_x);
-	medium_y = tfxWideMulAdd(tfxWideMul(offset_y, inverse_length), scale, medium_y);
-	medium_z = tfxWideMulAdd(tfxWideMul(offset_z, inverse_length), scale, medium_z);
-}
-
-tfxINTERNAL inline void tfx__wide_apply_global_shockwave_force(const tfx_force_resolved_t *force, float outer_radius_sq, float inner_radius_sq, tfxWideFloat position_x, tfxWideFloat position_y, tfxWideFloat position_z, tfxWideFloat &medium_x, tfxWideFloat &medium_y, tfxWideFloat &medium_z) {
-	const tfxWideFloat offset_x = tfxWideSub(position_x, force->origin_x);
-	const tfxWideFloat offset_y = tfxWideSub(position_y, force->origin_y);
-	const tfxWideFloat offset_z = tfxWideSub(position_z, force->origin_z);
-
-	tfxWideFloat length_squared = tfxWideMul(offset_x, offset_x);
-	length_squared = tfxWideMulAdd(offset_y, offset_y, length_squared);
-	length_squared = tfxWideMulAdd(offset_z, offset_z, length_squared);
-	const tfxWideFloat in_shell = tfxWideAnd(tfxWideLessEqual(length_squared, tfxWideSetSingle(outer_radius_sq)), tfxWideGreaterEqual(length_squared, tfxWideSetSingle(inner_radius_sq)));
-	if (tfxWideMoveMask(in_shell) == 0) {
-		return;
-	}
-
-	const tfxWideFloat inverse_length = tfxWideRSqrt(tfxWideMax(length_squared, tfxWIDEEPSILON.m));
-	const tfxWideFloat distance = tfxWideMul(length_squared, inverse_length);
-
-	const tfxWideFloat profile_time = tfxWideMul(tfxWideSub(force->shockwave.front, distance), force->falloff_scale);
-	const tfxWideFloat reached = tfxWideGreaterEqual(profile_time, tfxWIDEZERO.m);
-	const tfxWideFloat scale = tfxWideAnd(reached, tfxWideMul(force->strength, tfx__wide_sample_force_profile(force, profile_time)));
-
-	medium_x = tfxWideMulAdd(tfxWideMul(offset_x, inverse_length), scale, medium_x);
-	medium_y = tfxWideMulAdd(tfxWideMul(offset_y, inverse_length), scale, medium_y);
-	medium_z = tfxWideMulAdd(tfxWideMul(offset_z, inverse_length), scale, medium_z);
-}
-
 //Forced inline so the hot loop stays flat without spilling callee-saved vector registers per block
 tfxINTERNAL tfxFORCE_INLINE void tfx__wide_eval_global_position_forces(tfx_stage stage, tfxWideFloat position_x, tfxWideFloat position_y, tfxWideFloat position_z, tfxWideFloat &medium_x, tfxWideFloat &medium_y, tfxWideFloat &medium_z) {
 	const tfxU32 vortex_start = stage->global_force_group_start[tfxForceVortex];
 	const tfxU32 vortex_end = vortex_start + stage->global_force_group_count[tfxForceVortex];
 	for (tfxU32 force_index = vortex_start; force_index != vortex_end; ++force_index) {
-		tfx__wide_apply_global_vortex_force(&stage->resolved_global_forces[force_index], stage->global_force_outer_radius_sq[force_index], position_x, position_y, position_z, medium_x, medium_y, medium_z);
+		tfx__wide_apply_vortex_force<true, false>(&stage->resolved_global_forces[force_index], stage->global_force_outer_radius_sq[force_index], position_x, position_y, position_z, medium_x, medium_y, medium_z, nullptr, nullptr);
 	}
 	const tfxU32 attract_start = stage->global_force_group_start[tfxForceAttract];
 	const tfxU32 attract_end = attract_start + stage->global_force_group_count[tfxForceAttract];
 	for (tfxU32 force_index = attract_start; force_index != attract_end; ++force_index) {
-		tfx__wide_apply_global_attract_force(&stage->resolved_global_forces[force_index], stage->global_force_outer_radius_sq[force_index], position_x, position_y, position_z, medium_x, medium_y, medium_z);
+		tfx__wide_apply_attract_force<true, false>(&stage->resolved_global_forces[force_index], stage->global_force_outer_radius_sq[force_index], position_x, position_y, position_z, medium_x, medium_y, medium_z, nullptr);
 	}
 	const tfxU32 shockwave_start = stage->global_force_group_start[tfxForceShockwave];
 	const tfxU32 shockwave_end = shockwave_start + stage->global_force_group_count[tfxForceShockwave];
 	for (tfxU32 force_index = shockwave_start; force_index != shockwave_end; ++force_index) {
-		tfx__wide_apply_global_shockwave_force(&stage->resolved_global_forces[force_index], stage->global_force_outer_radius_sq[force_index], stage->global_force_inner_radius_sq[force_index], position_x, position_y, position_z, medium_x, medium_y, medium_z);
+		const tfx_force_resolved_t *force = &stage->resolved_global_forces[force_index];
+		tfx__wide_apply_shockwave_force<true>(force, stage->global_force_outer_radius_sq[force_index], stage->global_force_inner_radius_sq[force_index], force->shockwave.front, position_x, position_y, position_z, medium_x, medium_y, medium_z);
 	}
 }
 
@@ -10106,68 +9178,9 @@ struct tfx_apply_global_forces_relative {
 		const bool need_position_forces = stage->resolved_global_force_count != 0;
 		const bool include_wind = (ctx.flags & tfx_ctx_policy_flag_global_relative_wind) != 0;
 
-		tfxWideFloat location_x = tfxWideSetZero;
-		tfxWideFloat location_y = tfxWideSetZero;
-		tfxWideFloat location_z = tfxWideSetZero;
-		tfxWideInt rotation_xy = tfxWideSetZeroi;
-		tfxWideInt rotation_zw = tfxWideSetZeroi;
-		tfxWideFloat alive_mask = tfxWideCast(tfxWideSetSinglei(-1));
-		int alive_bits = (1 << tfxDataWidth) - 1;
-
-		//A location's particles spawn as one contiguous run, so nearly every block shares one location and needs only one lookup
-		const tfxU32 first_id = bank.spawn_location[index];
-		const tfxWideInt local_ids = tfxWideLoadi((tfxWideIntLoader *)&bank.spawn_location[index]);
-		const bool shared_location = tfxWideMoveMask(tfxWideCast(tfxWideEqualsi(local_ids, tfxWideSetSinglei((int)first_id)))) == (1 << tfxDataWidth) - 1;
-		if (shared_location) {
-			const tfxU32 slot = first_id & tfxSPAWN_LOCATION_SLOT_MASK;
-			const bool live = slot < location_list->locations.current_size
-				&& (location_list->locations[slot].flags & tfxUserSpawnLocationFlags_active)
-				&& tfx__spawn_location_local_id(slot, location_list->locations[slot].generation) == first_id;
-			if (!live) {
-				return;
-			}
-			const tfx_user_spawn_location_t &location = location_list->locations[slot];
-			if (need_position_forces) {
-				location_x = tfxWideSetSingle(location.position.x);
-				location_y = tfxWideSetSingle(location.position.y);
-				location_z = tfxWideSetSingle(location.position.z);
-			}
-			if (has_rotation) {
-				rotation_xy = tfxWideSetSinglei((int)(tfxU32)(location.packed_rotation & 0xFFFFFFFF));
-				rotation_zw = tfxWideSetSinglei((int)(tfxU32)(location.packed_rotation >> 32));
-			}
-		} else {
-			tfxWideArray gathered_x, gathered_y, gathered_z;
-			tfxWideArrayi gathered_alive, gathered_xy, gathered_zw;
-			for (tfxU32 lane = 0; lane != tfxDataWidth; ++lane) {
-				const tfxU32 local_id = bank.spawn_location[index + lane];
-				const tfxU32 slot = local_id & tfxSPAWN_LOCATION_SLOT_MASK;
-				tfx_vec3_t position = {};
-				tfxU64 packed_rotation = tfxPACKED_W_QUATERNION;
-				bool live = false;
-				if (slot < location_list->locations.current_size) {
-					const tfx_user_spawn_location_t &location = location_list->locations[slot];
-					live = (location.flags & tfxUserSpawnLocationFlags_active) && tfx__spawn_location_local_id(slot, location.generation) == local_id;
-					position = location.position;
-					packed_rotation = location.packed_rotation;
-				}
-				gathered_x.a[lane] = position.x;
-				gathered_y.a[lane] = position.y;
-				gathered_z.a[lane] = position.z;
-				gathered_alive.a[lane] = live ? -1 : 0;
-				gathered_xy.a[lane] = (int)(tfxU32)(packed_rotation & 0xFFFFFFFF);
-				gathered_zw.a[lane] = (int)(tfxU32)(packed_rotation >> 32);
-			}
-			alive_mask = tfxWideCast(gathered_alive.m);
-			alive_bits = tfxWideMoveMask(alive_mask);
-			if (alive_bits == 0) {
-				return;
-			}
-			location_x = gathered_x.m;
-			location_y = gathered_y.m;
-			location_z = gathered_z.m;
-			rotation_xy = gathered_xy.m;
-			rotation_zw = gathered_zw.m;
+		tfx_gathered_locations_t gathered;
+		if (!tfx__wide_gather_spawn_locations<false>(location_list, &bank.spawn_location[index], need_position_forces, has_rotation, false, gathered)) {
+			return;
 		}
 
 		tfxWideFloat location_qx = tfxWideSetZero;
@@ -10175,7 +9188,7 @@ struct tfx_apply_global_forces_relative {
 		tfxWideFloat location_qz = tfxWideSetZero;
 		tfxWideFloat location_qw = tfxWIDEONE.m;
 		if (has_rotation) {
-			tfx__wide_unpack16bit(rotation_xy, rotation_zw, location_qx, location_qy, location_qz, location_qw);
+			tfx__wide_unpack16bit(gathered.rotation_xy, gathered.rotation_zw, location_qx, location_qy, location_qz, location_qw);
 		}
 
 		tfxWideFloat global_medium_x = include_wind ? tfxWideSetSingle(stage->global_wind_medium.x) : tfxWideSetZero;
@@ -10190,9 +9203,9 @@ struct tfx_apply_global_forces_relative {
 			if (has_rotation) {
 				tfx__wide_rotate_vec3(location_qx, location_qy, location_qz, location_qw, &world_x, &world_y, &world_z);
 			}
-			world_x = tfxWideMulAdd(world_x, ctx.overall_scale_wide, location_x);
-			world_y = tfxWideMulAdd(world_y, ctx.overall_scale_wide, location_y);
-			world_z = tfxWideMulAdd(world_z, ctx.overall_scale_wide, location_z);
+			world_x = tfxWideMulAdd(world_x, ctx.overall_scale_wide, gathered.position_x);
+			world_y = tfxWideMulAdd(world_y, ctx.overall_scale_wide, gathered.position_y);
+			world_z = tfxWideMulAdd(world_z, ctx.overall_scale_wide, gathered.position_z);
 			tfx__wide_eval_global_position_forces(stage, world_x, world_y, world_z, global_medium_x, global_medium_y, global_medium_z);
 		}
 
@@ -10200,10 +9213,10 @@ struct tfx_apply_global_forces_relative {
 			tfx__wide_rotate_vec3(tfxWideXOr(location_qx, sign_flip), tfxWideXOr(location_qy, sign_flip), tfxWideXOr(location_qz, sign_flip), location_qw, &global_medium_x, &global_medium_y, &global_medium_z);
 		}
 		tfx__wide_rotate_vec3(tfxWideXOr(emitter_qx, sign_flip), tfxWideXOr(emitter_qy, sign_flip), tfxWideXOr(emitter_qz, sign_flip), emitter_qw, &global_medium_x, &global_medium_y, &global_medium_z);
-		if (alive_bits != (1 << tfxDataWidth) - 1) {
-			global_medium_x = tfxWideAnd(alive_mask, global_medium_x);
-			global_medium_y = tfxWideAnd(alive_mask, global_medium_y);
-			global_medium_z = tfxWideAnd(alive_mask, global_medium_z);
+		if (gathered.alive_bits != (1 << tfxDataWidth) - 1) {
+			global_medium_x = tfxWideAnd(gathered.alive_mask, global_medium_x);
+			global_medium_y = tfxWideAnd(gathered.alive_mask, global_medium_y);
+			global_medium_z = tfxWideAnd(gathered.alive_mask, global_medium_z);
 		}
 		ctx.medium_velocity_x = tfxWideAdd(ctx.medium_velocity_x, global_medium_x);
 		ctx.medium_velocity_y = tfxWideAdd(ctx.medium_velocity_y, global_medium_y);
@@ -10671,7 +9684,7 @@ tfxINTERNAL tfxU32 tfx__get_ribbon_slot(tfx_stage pm);
 tfxINTERNAL void tfx__add_warmup_effect(tfx_stage pm, tfxEffectID, float millisecs);
 tfxAPI_EDITOR tfxEffectID tfx__add_effect_to_stage(tfx_stage pm, tfx_effect_descriptor effect);
 tfxAPI_EDITOR void tfx__restart_stage_effect(tfx_stage pm, tfxU32 effect_slot);
-tfxAPI_EDITOR void tfx__purge_expired_effects(tfx_stage pm);
+tfxINTERNAL void tfx__purge_expired_effects(tfx_stage pm);
 tfxINTERNAL void tfx__free_particle_list(tfx_stage pm, tfxU32 index);
 tfxINTERNAL void tfx__free_spawn_location_list(tfx_stage pm, tfxU32 index);
 tfxINTERNAL void tfx__free_all_particle_lists(tfx_stage pm);
