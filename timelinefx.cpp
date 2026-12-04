@@ -5125,6 +5125,7 @@ static const tfx_property_descriptor_t tfx__property_descriptors[] = {
 	//Ribbon flags
 	TFX_PROPERTY_CUSTOM("static_ribbon", tfxBool, tfxPropertyOwner_descriptor, offsetof(tfx_effect_descriptor_t, ribbon_flags), tfxRibbonPropertyFlags_static, 0, tfxPropertyFlag_none, nullptr),
 	TFX_PROPERTY_FLAG("ribbon_path_morph", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, ribbon_flags, tfxRibbonPropertyFlags_enable_morph, tfxTemplatePropertyTarget_ribbon, tfxPropertyFlag_template, nullptr),
+	TFX_PROPERTY_FLAG("ribbon_random_morph", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, ribbon_flags, tfxRibbonPropertyFlags_random_morph, tfxTemplatePropertyTarget_ribbon, tfxPropertyFlag_template, nullptr),
 	TFX_PROPERTY_FLAG("ribbon_noise", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, ribbon_flags, tfxRibbonPropertyFlags_enable_noise, tfxTemplatePropertyTarget_ribbon, tfxPropertyFlag_template, nullptr),
 	TFX_PROPERTY_FLAG("ribbon_lag", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, ribbon_flags, tfxRibbonPropertyFlags_enable_lag, tfxTemplatePropertyTarget_ribbon, tfxPropertyFlag_template, nullptr),
 	TFX_PROPERTY_FLAG("ribbon_orient_to_surface_normal", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, ribbon_flags, tfxRibbonPropertyFlags_orient_to_surface_normal, tfxTemplatePropertyTarget_ribbon, tfxPropertyFlag_template, nullptr),
@@ -5280,7 +5281,7 @@ static const tfx_property_descriptor_t tfx__property_descriptors[] = {
 #undef TFX_PROPERTY_CUSTOM
 
 static const tfxU32 tfx__property_descriptor_count = (tfxU32)(sizeof(tfx__property_descriptors) / sizeof(tfx__property_descriptors[0]));
-static_assert(tfx__property_descriptor_count == 186, "Expected 186 descriptor properties");
+static_assert(tfx__property_descriptor_count == 187, "Expected 187 descriptor properties");
 static_assert(sizeof(int) == sizeof(tfxU32), "Property table reads 32-bit int and uint fields interchangeably");
 static_assert(sizeof(tfx_color_interpolation_mode) == sizeof(int), "Enum size must match int");
 static_assert(sizeof(tfx_emission_type) == sizeof(int), "Enum size must match int");
@@ -21124,11 +21125,12 @@ void tfx__spawn_static_ribbons(tfxU32 ribbon_emitter_index, tfx_work_queue_t *qu
 		//rather than the per frame transform a relative ribbon gets from its emitter
 		const bool relative_ribbons = !runs && ribbon_emitter.state_properties.shared_flags & tfxSharedEmitterPropertyFlags_relative_position;
 		const bool orient_to_surface_normal = has_spawn_shape && ribbon_emitter.ribbon_property_flags & tfxRibbonPropertyFlags_orient_to_surface_normal;
+		const bool random_morph = morph_path != nullptr && (ribbon_emitter.ribbon_property_flags & tfxRibbonPropertyFlags_random_morph) != 0;
 		tfx_quaternion_t spawn_rotation = ribbon_emitter.rotation;
 		//Control sets the scale every frame after this; seed it here so a ribbon spawned after the control pass
 		//is not drawn at scale zero for its first frame
 		const tfxU32 packed_scale = tfx__pack_half_pair(entry->overall_scale, 0.f);
-		const tfxU32 ribbon_flags = relative_ribbons ? tfxRibbonFlags_active | tfxRibbonFlags_relative : tfxRibbonFlags_active;
+		const tfxU32 ribbon_flags = tfxRibbonFlags_active | (relative_ribbons ? tfxRibbonFlags_relative : 0) | (random_morph ? tfxRibbonFlags_random_morph : 0);
 		const tfxU32 emitter_index = ribbon_emitter.state_properties.gpu_property_index;
 		TFX_ASSERT(emitter_index <= 0xFFFF);
 		const tfxU32 ramp_indexes = (tfxColorRampIndex(entry->graphs->color_ramp_bitmap_indexes) << 24) | (tfx__stage_ramp_layer(&pm, ribbon_emitter.library, tfxColorRampLayer(entry->graphs->color_ramp_bitmap_indexes)) << 16);
@@ -21232,9 +21234,16 @@ void tfx__spawn_static_ribbons(tfxU32 ribbon_emitter_index, tfx_work_queue_t *qu
 			ribbon_bucket->ribbons.age[ribbon_index] = 0.f;
 			ribbon_bucket->ribbons.image_frame[ribbon_index] = image_frame;
 			ribbon_bucket->ribbons.max_age[ribbon_index] = tfx__Max((life + tfx_RandomRangeZeroToMax(&random, life_variation)) * location_life, 1.f);
-			ribbon_bucket->ribbons.random_age[ribbon_index] = tfx_GenerateRandom(&random);
-			ribbon_bucket->ribbons.uid[ribbon_index] = ribbon_bucket->uid_prefix | (ribbon_bucket->spawned_ribbons++ & 0x00FFFFFF);
-			ribbon.emitter_index_phase_seed = emitter_index | (ribbon_bucket->ribbons.uid[ribbon_index] << 16);
+			const float random_age = tfx_GenerateRandom(&random);
+			ribbon_bucket->ribbons.random_age[ribbon_index] = random_age;
+			const tfxU32 ribbon_uid = ribbon_bucket->uid_prefix | (ribbon_bucket->spawned_ribbons++ & 0x00FFFFFF);
+			ribbon_bucket->ribbons.uid[ribbon_index] = ribbon_uid;
+			tfxU32 phase_seed = ribbon_uid;
+			if (random_morph) {
+				//Mix the per ribbon draw into the phase seed so single shot strikes vary with the stage seed after a clear
+				phase_seed ^= (tfxU32)(random_age * 65535.f);
+			}
+			ribbon.emitter_index_phase_seed = emitter_index | (phase_seed << 16);
 			ribbon_emitter.active_ribbons++;
 		}
 		if (spawn_ordinal) {

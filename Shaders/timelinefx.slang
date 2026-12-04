@@ -1640,6 +1640,7 @@ static const uint tfx_ribbon_graph_hue_overlength = 24;
 //tfx_ribbon_flag_bits
 static const uint tfx_ribbon_active = 1 << 0;
 static const uint tfx_ribbon_relative = 1 << 1;
+static const uint tfx_ribbon_random_morph = 1 << 2;
 static const uint tfx_ribbon_flags_shift = 24;
 static const uint tfx_ribbon_start_index_mask = 0x00FFFFFFu;
 
@@ -1647,6 +1648,7 @@ static const uint tfx_ribbon_start_index_mask = 0x00FFFFFFu;
 static const uint tfx_ribbon_noise_phase_x_axis = 0x27d4eb2du;
 static const uint tfx_ribbon_noise_phase_y_axis = 0x165667b1u;
 static const uint tfx_ribbon_noise_phase_z_axis = 0x9e3779b1u;
+static const uint tfx_ribbon_random_morph_axis = 0x85ebca77u;
 
 //The noise algorithm in the low 4 bits of a ribbon's packed noise, the octaves in the next 4
 static const uint tfx_ribbon_noise_value = 4u;
@@ -4644,7 +4646,10 @@ void tfx_build_ribbon_segment(tfx_ribbon_bucket_globals push, uint global_index)
 
 	const float clip_offset = tfx_ribbon_emitter_graph(push.graphs_index, lookup_offset, tfx_ribbon_graph_clip_offset, ribbon_age);
 	const float clip_size = tfx_ribbon_emitter_graph(push.graphs_index, lookup_offset, tfx_ribbon_graph_clip_size, ribbon_age);
-	const float morph_amount = tfx_ribbon_emitter_graph(push.graphs_index, lookup_offset, tfx_ribbon_graph_morph_amount, ribbon_age);
+	const uint phase_seed = ribbon.emitter_index_phase_seed >> 16;
+	const float morph_amount = (ribbon_flags & tfx_ribbon_random_morph) != 0
+		? tfx_hash_unit(phase_seed, tfx_ribbon_random_morph_axis)
+		: tfx_ribbon_emitter_graph(push.graphs_index, lookup_offset, tfx_ribbon_graph_morph_amount, ribbon_age);
 	const tfx_gpu_graph_data morph_bias_graph = tfx_load_graph_row(push.graphs_index, lookup_offset + tfx_ribbon_graph_morph_bias);
 	//The morph block lives in the same bucket as the static one, so it rebases with the same offset
 	const uint morph_base_segment_index = emitter.morph_segment_start_index == tfx_invalid_index ? tfx_invalid_index : push.segment_offset + emitter.morph_segment_start_index;
@@ -4652,7 +4657,7 @@ void tfx_build_ribbon_segment(tfx_ribbon_bucket_globals push, uint global_index)
 	const tfx_gpu_graph_data noise_envelope_graph = tfx_load_graph_row(push.graphs_index, lookup_offset + tfx_ribbon_graph_noise_envelope);
 	const float noise_amplitude = tfx_ribbon_emitter_graph(push.graphs_index, lookup_offset, tfx_ribbon_graph_noise_amount, ribbon_age);
 	const float noise_scroll = tfx_ribbon_emitter_graph(push.graphs_index, lookup_offset, tfx_ribbon_graph_noise_scroll, ribbon_age);
-	const float3 noise_sample_offset = tfx_ribbon_noise_sample_offset(ribbon_age, ribbon.emitter_index_phase_seed >> 16, emitter.noise_phase_range, emitter.noise_speed, emitter.noise_lock_rate, noise_scroll);
+	const float3 noise_sample_offset = tfx_ribbon_noise_sample_offset(ribbon_age, phase_seed, emitter.noise_phase_range, emitter.noise_speed, emitter.noise_lock_rate, noise_scroll);
 
 	const bool relative = (ribbon_flags & tfx_ribbon_relative) != 0;
 	const float4 ribbon_quaternion = tfx_unpack16bit_quaternion(ribbon.quaternion);
@@ -5028,7 +5033,9 @@ void tfx_add_ribbon_bounds(tfx_ribbon_bounds_push push, uint ribbon_index, inout
 	const float clip_offset = tfx_ribbon_emitter_graph(push.graphs_index, lookup_offset, tfx_ribbon_graph_clip_offset, age);
 	const float clip_size = tfx_ribbon_emitter_graph(push.graphs_index, lookup_offset, tfx_ribbon_graph_clip_size, age);
 	const float scale = tfx_ribbon_emitter_graph(push.graphs_index, lookup_offset, tfx_ribbon_graph_scale, age) * ribbon.scale;
-	const float morph_amount = tfx_ribbon_emitter_graph(push.graphs_index, lookup_offset, tfx_ribbon_graph_morph_amount, age);
+	const float morph_amount = (ribbon.flags & tfx_ribbon_random_morph) != 0
+		? tfx_hash_unit(ribbon.phase_seed, tfx_ribbon_random_morph_axis)
+		: tfx_ribbon_emitter_graph(push.graphs_index, lookup_offset, tfx_ribbon_graph_morph_amount, age);
 	const float width_overtime = tfx_ribbon_emitter_graph(push.graphs_index, lookup_offset, tfx_ribbon_graph_width, age);
 	const float ribbon_is_active = float(ribbon.flags & tfx_ribbon_active);
 	const float4 quaternion = tfx_unpack16bit_quaternion(ribbon.quaternion);

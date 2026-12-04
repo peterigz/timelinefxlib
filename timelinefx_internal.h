@@ -3029,6 +3029,7 @@ typedef enum {
 	tfxRibbonPropertyFlags_enable_noise    						= 1 << 6,
 	tfxRibbonPropertyFlags_enable_lag      						= 1 << 7,
 	tfxRibbonPropertyFlags_orient_to_surface_normal			    = 1 << 8,
+	tfxRibbonPropertyFlags_random_morph						    = 1 << 9,
 } tfx_ribbon_emitter_flag_bits;
 
 typedef enum {
@@ -3089,7 +3090,8 @@ typedef enum {
 typedef enum {
 	tfxRibbonFlags_none		                                    = 0,
 	tfxRibbonFlags_active	                                    = 1 << 0,
-	tfxRibbonFlags_relative                                     = 1 << 1
+	tfxRibbonFlags_relative                                     = 1 << 1,
+	tfxRibbonFlags_random_morph                                 = 1 << 2,
 } tfx_ribbon_flag_bits;
 
 typedef enum {
@@ -6139,7 +6141,7 @@ typedef struct tfx_ribbon_instance_data_s {	//64 bytes, the baked (and recorded)
 	tfxU32 intensity_gradient_map;
 	tfxU32 curved_alpha;
 	tfxU32 additional;							//lerp_offset (low 16) + property_index (high 16)
-	tfxU32 phase_seed;							//Ribbon uid, hash it to drive per ribbon phase offsets
+	tfxU32 phase_seed;							//Per ribbon phase seed (ribbon uid, XORed with the spawn random draw when random morph is on)
 } tfx_ribbon_instance_data_t;
 
 //Animation sprite data that is used on the cpu to bake the data
