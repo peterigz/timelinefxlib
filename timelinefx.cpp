@@ -10767,6 +10767,7 @@ bool tfx_NextAnimationRibbonDispatch(tfx_animation_manager animation_manager, tf
 		ribbon_dispatch->ribbon_data = nullptr;
 		ribbon_dispatch->sort_key = 0;
 		ribbon_dispatch->layer = bucket.layer;
+		ribbon_dispatch->flags = 0;
 		ribbon_dispatch->index_offset = bucket.index_offset;
 		ribbon_dispatch->vertex_offset = bucket.vertex_offset;
 		ribbon_dispatch->ribbon_offset = bucket.ribbon_offset;
@@ -15283,6 +15284,7 @@ bool tfx_NextRibbonDispatch(tfx_stage pm, tfx_ribbon_dispatch_t *ribbon_dispatch
 		ribbon_dispatch->globals = &bucket->globals;
 		ribbon_dispatch->sort_key = bucket->sort_key;
 		ribbon_dispatch->layer = bucket->layer;
+		ribbon_dispatch->flags = 0;
 		ribbon_dispatch->total_segments = ribbon_count * bucket->globals.segment_count;
 		ribbon_dispatch->index_offset = ribbon_dispatch->last_index_offset;
 		ribbon_dispatch->vertex_offset = ribbon_dispatch->last_vertex_offset;

@@ -777,6 +777,7 @@ typedef struct tfx_ribbon_dispatch_s {
 	tfxU32 layer;							//The layer of every ribbon emitter in this bucket. Draw it with your depth pipeline when tfx_GetLayerFlags says the layer writes depth
 	tfx_ribbon_bucket_globals_t *globals;	//This bucket's push constants, which tfx_GetRibbonDispatchGlobals returns
 	tfxU32 next_bucket;						//Where tfx_NextAnimationRibbonDispatch carries on from, unused for a stage
+	tfxU32 flags;							//Reserved for future dispatch flags, always 0 for path ribbons
 } tfx_ribbon_dispatch_t;
 
 //Every instance on one layer with one sort key, see tfx_GetNextInstanceKeyRange. Both starts index the instance buffer you draw from
