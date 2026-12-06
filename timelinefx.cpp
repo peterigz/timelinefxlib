@@ -4548,6 +4548,12 @@ tfxINTERNAL void tfx__free_library_contents(tfx_library library, bool keep_shape
 
 void tfx_FreeLibrary(tfx_library library) {
 	TFX_ASSERT_HANDLE(library);		//Not a valid library handle
+	if (tfxStore->trail_styles.current_size > 0) {
+		tfx__detach_trail_styles_from_library(library);
+	}
+	if (tfxStore->trail_library == library) {
+		tfxStore->trail_library = nullptr;
+	}
 	//Before anything is freed, since the teardown reads emitter state that points into the library
 	for (tfx_stage pm : tfxStore->stages.data) {
 		tfx_CompleteStageWork(pm);
@@ -4621,6 +4627,7 @@ void tfx__update_library_compute_nodes() {
 	//tfxStore->all_graph_nodes.clear();
 	tfxStore->gpu_graph_data.clear();
 	tfxStore->free_graph_lookup_blocks.clear();
+	tfxStore->free_trail_graph_lookup_blocks.clear();
 	tfxStore->gpu_graph_lookups_version++;
 	tfxU32 index = 0;
 	//A template emitter still sharing its original's lookups is pointed at the original's new offset, which is
@@ -4676,6 +4683,9 @@ void tfx__update_library_compute_nodes() {
 				}
 			}
 		}
+	}
+	if (tfxStore->trail_styles.current_size > 0) {
+		tfx__append_trail_style_compute_nodes(&index);
 	}
 	roots.free();
 	stack.free();
@@ -7315,6 +7325,9 @@ void tfx__create_color_ramp_bitmaps(tfx_library library) {
 				library->color_ramps.color_ramp_ids.Insert(hash, graph_list.color_ramp_bitmap_indexes);
 			}
 		}
+	}
+	if (tfxStore->trail_styles.current_size > 0) {
+		tfx__rebuild_trail_color_ramps(library);
 	}
 	library->color_ramp_layer_versions.resize(library->color_ramps.color_ramp_bitmaps.current_size);
 	for (tfxU32 &layer_version : library->color_ramp_layer_versions) {
@@ -12158,6 +12171,10 @@ tfxINTERNAL void tfx__reserve_fixed_instance_buffer(tfx_stage pm, tfxU32 effect_
 
 //After the ribbon age work joins, since the particle work running beside it reads the stage flags
 tfxINTERNAL void tfx__flag_ribbons_to_draw(tfx_stage pm) {
+	if (pm->active_trail_count > 0u) {
+		pm->flags |= tfxStageFlags_has_ribbons_to_draw;
+		return;
+	}
 	for (tfx_control_ribbon_work_entry_t &work_entry : pm->ribbon_control_work) {
 		if (work_entry.ribbon_bucket->highest_ribbon_index >= work_entry.ribbon_bucket->lowest_ribbon_index) {
 			pm->flags |= tfxStageFlags_has_ribbons_to_draw;
@@ -12458,6 +12475,9 @@ tfxINTERNAL void tfx__update_stage_tick(tfx_stage pm, double elapsed_time, bool 
 	tfx__complete_all_work(&pm->work_queue);
 	tfx_AdvanceRandom(&pm->threaded_random);
 	tfx__free_removed_ribbon_emitters(pm);
+	if (!(pm->flags & tfxStageFlags_warming_up) && (pm->active_trail_count > 0u || pm->active_trail_handle_count > 0u)) {
+		tfx__update_trails(pm);
+	}
 	tfxBENCH_PHASE_END(ribbons);
 
 	tfxBENCH_PHASE_BEGIN(control);
@@ -12514,7 +12534,7 @@ tfxINTERNAL void tfx__update_stage_tick(tfx_stage pm, double elapsed_time, bool 
 	for (tfx_control_ribbon_work_entry_t &work_entry : pm->ribbon_control_work) {
 		live_ribbon_count += work_entry.ribbon_count;
 	}
-	pm->current_ribbon_count = live_ribbon_count;
+	pm->current_ribbon_count = live_ribbon_count + pm->active_trail_count;
 	tfx__flag_ribbons_to_draw(pm);
 	pm->ribbon_control_work.clear();
 
@@ -12757,6 +12777,7 @@ tfxINTERNAL void tfx__do_stage_update(tfx_stage pm, double step_length, tfxU32 s
 		tfx__sync_unlock(&pm->update_thread_mutex);
 		tfx__apply_user_spawn_locations(pm, (float)(tfx__Min(step_length, (double)pm->max_frame_length) * step_count));
 		tfx__apply_global_forces(pm);
+		tfx__apply_trails(pm);
 		tfx__update_stage(pm);
 	} else {
 		tfx__sync_lock(&pm->update_thread_mutex);
@@ -12778,6 +12799,7 @@ tfxINTERNAL void tfx__do_stage_update(tfx_stage pm, double step_length, tfxU32 s
 		//No update is running now so this is the one point where the update's view of the locations can change
 		tfx__apply_user_spawn_locations(pm, (float)(tfx__Min(step_length, (double)pm->max_frame_length) * step_count));
 		tfx__apply_global_forces(pm);
+		tfx__apply_trails(pm);
 		bool spawned = tfx__ensure_update_thread_locked(pm);
 		if (spawned) {
 			//Publish the work and wake the thread. This does NOT wait for it - the update
@@ -15579,6 +15601,7 @@ void tfx_ClearStage(tfx_stage pm, bool free_particle_banks) {
 		ribbon_bucket.flags = 0;
 	}
 	tfx__clear_gpu_groups(pm);
+	tfx__clear_trails(pm, true);
 	pm->ribbon_segment_buckets.Clear();
 	pm->gpu_ribbon_emitters.clear();
 	pm->free_ribbon_segment_lists.Clear();
@@ -15694,6 +15717,7 @@ void tfx_FreeStage(tfx_stage pm) {
 		}
 	}
 	pm->ribbon_segment_buckets.FreeAll();
+	tfx__free_stage_trails(pm);
 	pm->free_effects.free();
 	pm->effect_generations.free();
 	pm->free_gpu_ribbon_emitters.free();
@@ -24252,6 +24276,11 @@ tfx_context tfx_InitialiseTimelineFXMemory(size_t memory_pool_size, const tfx_al
 	tfx__sync_init(&tfxStore->tips_mutex);
 	tfxStore->gpu_graph_data.init();
 	tfxStore->gpu_graph_data.set_alignment(16);
+	tfxStore->trail_styles.init();
+	tfxStore->free_trail_styles.init();
+	tfxStore->trail_style_generations.init();
+	tfxStore->free_trail_graph_lookup_blocks.init();
+	tfxStore->trail_library = nullptr;
 	tfxStore->global_gpu_shapes = tfx_CreateGPUShapesList();
 	tfx__hash_initialise(&tfxStore->hasher, 0);
 	tfx__initialise_property_lookup();
@@ -24545,7 +24574,11 @@ void tfx_EndTimelineFX() {
 	tfxU32 freed_counts[8] = {};
 	freed_counts[tfx_struct_type_stage >> 16] = tfxStore->stages.Size();
 	freed_counts[tfx_struct_type_animation_manager >> 16] = tfxStore->animation_managers.Size();
-	freed_counts[tfx_struct_type_effect_library >> 16] = tfxStore->libraries.Size();
+	tfxU32 user_library_count = tfxStore->libraries.Size();
+	if (tfxStore->trail_library && tfxStore->libraries.ValidKey((tfxKey)tfxStore->trail_library) && user_library_count > 0) {
+		user_library_count--;
+	}
+	freed_counts[tfx_struct_type_effect_library >> 16] = user_library_count;
 	for (tfx_library library : tfxStore->libraries.data) {
 		freed_counts[tfx_struct_type_effect_template >> 16] += library->effect_templates.current_size;
 	}
@@ -24561,6 +24594,9 @@ void tfx_EndTimelineFX() {
 	while (tfxStore->libraries.Size()) {
 		tfx_FreeLibrary(tfxStore->libraries.data.back());
 	}
+	if (tfxStore->trail_library) {
+		tfx_FreeLibrary(tfxStore->trail_library);
+	}
 	tfxStore->libraries.FreeAll();
 	tfxStore->graph_indexes.FreeAll();
 	tfxStore->property_lookup.FreeAll();
@@ -24569,6 +24605,10 @@ void tfx_EndTimelineFX() {
 	tfxStore->data_types.names_and_types.FreeAll();
 	tfxStore->gpu_graph_data.free();
 	tfxStore->free_graph_lookup_blocks.free();
+	tfxStore->trail_styles.free();
+	tfxStore->free_trail_styles.free();
+	tfxStore->trail_style_generations.free();
+	tfxStore->free_trail_graph_lookup_blocks.free();
 	tfxStore->global_particle_properties.free();
 	tfxStore->global_ramp_layers.free();
 	tfxStore->free_global_ramp_layers.free();
@@ -24991,6 +25031,16 @@ tfx_stage tfx_CreateStage(tfx_stage_info_t info) {
 	pm->free_particle_lists.init();
 	pm->free_particle_location_lists.init();
 	pm->tips_shown.init();
+	pm->trail_buckets.init();
+	pm->gpu_trail_styles.init();
+	pm->gpu_trail_styles.set_alignment(16);
+	pm->trail_style_to_gpu_slot.init();
+	pm->requested_trails.init();
+	pm->dirty_trail_slots.init();
+	pm->free_trail_slots.init();
+	pm->pending_free_trail_slots.init();
+	pm->trail_generations.init();
+	pm->active_trail_handles.init();
 	pm->lod_distance_scale = 1.f;
 	pm->magic = tfxINIT_MAGIC(tfx_struct_type_stage);
 	//Stable identity for this stage. Assigned from a monotonic counter rather than reusing
@@ -26335,6 +26385,1508 @@ void tfx__resolve_stage_global_forces(tfx_stage stage, bool advance_clocks) {
 		stage->global_force_group_count[group_type] = resolved_count - stage->global_force_group_start[group_type];
 	}
 	stage->resolved_global_force_count = resolved_count;
+}
+
+//--------------------------------
+//Ribbon_trails
+//--------------------------------
+
+//Map a GPU-uploaded tfx_ribbon_graph_index to its packed 0..24 slot in gpu_graph_data, matching tfx_ribbon_graph_* in Shaders/timelinefx.slang.
+//tfxRibbon_overtime_heat_response_index sits inside the range but is CPU-baked into the color ramp rather than uploaded.
+#define tfx__RIBBON_GPU_GRAPH_SLOT(graph_index) ((tfxU32)((graph_index) - tfxRibbon_overtime_intensity_index) - ((graph_index) > tfxRibbon_overtime_heat_response_index ? 1u : 0u))
+
+tfx__static_assert(tfx__RIBBON_GPU_GRAPH_SLOT(tfxRibbon_overtime_intensity_index) == 0u);
+tfx__static_assert(tfx__RIBBON_GPU_GRAPH_SLOT(tfxRibbon_overtime_gradient_mapper_index) == 3u);
+tfx__static_assert(tfx__RIBBON_GPU_GRAPH_SLOT(tfxRibbon_overtime_width_index) == 4u);
+tfx__static_assert(tfx__RIBBON_GPU_GRAPH_SLOT(tfxRibbon_overlength_intensity_index) == 14u);
+tfx__static_assert(tfx__RIBBON_GPU_GRAPH_SLOT(tfxRibbon_overlength_width_index) == 18u);
+tfx__static_assert(tfx__RIBBON_GPU_GRAPH_SLOT(tfxRibbon_overlength_hue_index) == tfxTRAIL_GPU_GRAPH_COUNT - 1u);
+
+tfxINTERNAL inline tfxU32 tfx__ribbon_gpu_graph_slot(tfx_ribbon_graph_index graph_index) {
+	TFX_ASSERT(graph_index >= tfxRibbon_overtime_intensity_index && graph_index <= tfxRibbon_overlength_hue_index && graph_index != tfxRibbon_overtime_heat_response_index);	//Not a GPU-uploaded ribbon graph index
+	return tfx__RIBBON_GPU_GRAPH_SLOT(graph_index);
+}
+
+tfxINTERNAL tfx_gpu_graph_data_t tfx__trail_constant_graph(float value) {
+	tfx_gpu_graph_data_t graph_data{};
+	graph_data.node_data.x = value;
+	graph_data.node_data.y = value;
+	graph_data.node_data.z = value;
+	graph_data.node_data.w = value;
+	graph_data.easing_type = tfxGraphEasingType_constant;
+	graph_data.flags = tfxGraphFlags_none;
+	return graph_data;
+}
+
+tfxINTERNAL tfx_gpu_graph_data_t tfx__trail_profile_graph(const float profile[4], bool is_bezier) {
+	tfx_gpu_graph_data_t graph_data{};
+	if (is_bezier) {
+		graph_data.node_data.x = profile[0];
+		graph_data.node_data.y = profile[1];
+		graph_data.node_data.z = profile[2];
+		graph_data.node_data.w = profile[3];
+		graph_data.easing_type = tfxGraphEasingType_linear;
+		graph_data.flags = tfxGraphFlags_use_bezier_sampling;
+	} else if (profile[0] == profile[3]) {
+		return tfx__trail_constant_graph(profile[0]);
+	} else {
+		graph_data.node_data.x = profile[0];
+		graph_data.node_data.y = tfx__linear_sampler(profile[0], profile[3], 1.f / 3.f);
+		graph_data.node_data.z = tfx__linear_sampler(profile[0], profile[3], 2.f / 3.f);
+		graph_data.node_data.w = profile[3];
+		graph_data.easing_type = tfxGraphEasingType_linear;
+		graph_data.flags = tfxGraphFlags_none;
+	}
+	return graph_data;
+}
+
+tfxINTERNAL bool tfx__trail_profile_equals(const float first[4], bool first_bezier, const float second[4], bool second_bezier) {
+	return first_bezier == second_bezier
+		&& first[0] == second[0]
+		&& first[1] == second[1]
+		&& first[2] == second[2]
+		&& first[3] == second[3];
+}
+
+tfxINTERNAL tfxU32 tfx__round_trail_max_points(tfxU32 max_points) {
+	if (max_points == 0) {
+		return 0;
+	}
+	if (max_points <= 8u) {
+		return 8u;
+	}
+	if (max_points >= 256u) {
+		return 256u;
+	}
+	tfxU32 rounded = 8u;
+	while (rounded < max_points) {
+		rounded <<= 1u;
+	}
+	return rounded;
+}
+
+tfxINTERNAL float tfx__clamp_unit_float(float value) {
+	if (!(value >= 0.f)) {
+		return 0.f;
+	}
+	return value > 1.f ? 1.f : value;
+}
+
+tfxINTERNAL void tfx__plot_trail_color_ramp(tfx_bitmap_t *bitmap, tfxU32 row, const tfx_trail_color_stop_t *stops, tfxU32 stop_count) {
+	if (!bitmap || !bitmap->data || row >= (tfxU32)bitmap->height) {
+		return;
+	}
+	if (!stops || stop_count == 0) {
+		tfx_rgba16f_t white = tfxFloatToHalf128(tfx128Set(1.f, 1.f, 1.f, 1.f));
+		for (tfxU32 pixel = 0; pixel != tfxCOLOR_RAMP_WIDTH; ++pixel) {
+			tfx__plot_bitmap_rgba16f(bitmap, (int)pixel, (int)row, white);
+		}
+		return;
+	}
+	tfxU32 count = stop_count > tfxTRAIL_MAX_COLOR_STOPS ? tfxTRAIL_MAX_COLOR_STOPS : stop_count;
+	tfx_trail_color_stop_t sorted[tfxTRAIL_MAX_COLOR_STOPS];
+	for (tfxU32 stop = 0; stop != count; ++stop) {
+		sorted[stop] = stops[stop];
+		sorted[stop].position = tfx__clamp_unit_float(sorted[stop].position);
+	}
+	//Stable insertion sort so equal stop positions keep author order
+	for (tfxU32 stop = 1; stop != count; ++stop) {
+		tfx_trail_color_stop_t key = sorted[stop];
+		tfxU32 insert = stop;
+		while (insert > 0 && sorted[insert - 1].position > key.position) {
+			sorted[insert] = sorted[insert - 1];
+			--insert;
+		}
+		sorted[insert] = key;
+	}
+	const float inverse_last_pixel = 1.f / (float)(tfxCOLOR_RAMP_WIDTH - 1);
+	for (tfxU32 pixel = 0; pixel != tfxCOLOR_RAMP_WIDTH; ++pixel) {
+		const float sample = (float)pixel * inverse_last_pixel;
+		float red, green, blue, alpha;
+		if (sample <= sorted[0].position) {
+			red = sorted[0].color[0];
+			green = sorted[0].color[1];
+			blue = sorted[0].color[2];
+			alpha = sorted[0].color[3];
+		} else if (sample >= sorted[count - 1].position) {
+			red = sorted[count - 1].color[0];
+			green = sorted[count - 1].color[1];
+			blue = sorted[count - 1].color[2];
+			alpha = sorted[count - 1].color[3];
+		} else {
+			tfxU32 upper = 1;
+			while (upper < count - 1 && sample > sorted[upper].position) {
+				++upper;
+			}
+			const tfx_trail_color_stop_t &first = sorted[upper - 1];
+			const tfx_trail_color_stop_t &second = sorted[upper];
+			const float span = second.position - first.position;
+			const float factor = span > 0.f ? (sample - first.position) / span : 1.f;
+			red = first.color[0] + (second.color[0] - first.color[0]) * factor;
+			green = first.color[1] + (second.color[1] - first.color[1]) * factor;
+			blue = first.color[2] + (second.color[2] - first.color[2]) * factor;
+			alpha = first.color[3] + (second.color[3] - first.color[3]) * factor;
+		}
+		//Preserve HDR RGB unclamped; clamp alpha to premultiplied blend factor range 0..1
+		alpha = tfx__clamp_unit_float(alpha);
+		tfx128 rgba = tfx128Set(alpha, blue, green, red);
+		tfx__plot_bitmap_rgba16f(bitmap, (int)pixel, (int)row, tfxFloatToHalf128(rgba));
+	}
+}
+
+tfxINTERNAL tfxU32 tfx__allocate_trail_ramp_row(tfx_library library, const tfx_trail_color_stop_t *stops, tfxU32 stop_count, bool bump_version) {
+	tfxU32 ramp_id = 0;
+	tfxU32 layer = 0;
+	tfxU32 row = 0;
+	if (library->free_color_ramp_rows.current_size > 0) {
+		ramp_id = tfxColorRampIDWithoutEdited(library->free_color_ramp_rows.pop_back());
+		layer = tfxColorRampLayer(ramp_id);
+		row = tfxColorRampIndex(ramp_id);
+	} else {
+		layer = library->color_ramps.color_ramp_count / 256u;
+		row = library->color_ramps.color_ramp_count % 256u;
+		if (library->color_ramps.color_ramp_bitmaps.current_size <= layer) {
+			tfx_bitmap_t bitmap = tfx__create_bitmap(tfxCOLOR_RAMP_WIDTH, 256, tfx_color_format_rgba16f);
+			if (!bitmap.data) {
+				return tfxINVALID;
+			}
+			memset(bitmap.data, 0, bitmap.size);
+			library->color_ramps.color_ramp_bitmaps.push_back(bitmap);
+		}
+		ramp_id = tfxMakeColorRampIndex(layer, row);
+		library->color_ramps.color_ramp_count++;
+	}
+	tfx__plot_trail_color_ramp(&library->color_ramps.color_ramp_bitmaps[layer], row, stops, stop_count);
+	if (bump_version) {
+		tfx__color_ramp_layer_changed(library, layer);
+	}
+	return ramp_id;
+}
+
+tfxINTERNAL tfx_library tfx__ensure_trail_library(void) {
+	if (tfxStore->trail_library) {
+		return tfxStore->trail_library;
+	}
+	tfx_library library = tfx_CreateLibrary();
+	if (!library) {
+		return nullptr;
+	}
+	library->name.Set("tfx_trail_library");
+
+	const tfxU8 white_pixel[4] = { 255, 255, 255, 255 };
+	tfx_image_data_t white_shape{};
+	white_shape.shape_index = 0;
+	white_shape.name.Set("tfx_trail_white");
+	white_shape.image_hash = tfx_Hash(&tfxStore->hasher, white_pixel, sizeof(white_pixel), 0);
+	white_shape.image_size.x = 1.f;
+	white_shape.image_size.y = 1.f;
+	white_shape.image_index = 0;
+	white_shape.animation_frames = 1.f;
+	white_shape.compute_shape_index = 0;
+	white_shape.format = tfx_image_format_rgba8_raw;
+	library->particle_shapes.Insert(white_shape.image_hash, white_shape);
+
+	tfx_gpu_image_data_t white_gpu_shape{};
+	white_gpu_shape.image_size.x = 1.f;
+	white_gpu_shape.image_size.y = 1.f;
+	white_gpu_shape.animation_frames = 1.f;
+	tfx_SetGPUImageTextureInfo(&white_gpu_shape, 0.f, 0.f, 1.f, 1.f, 0);
+	library->gpu_shapes->list.push_back_copy(white_gpu_shape);
+	library->gpu_shapes_version++;
+
+	tfxU32 white_ramp_id = tfx__allocate_trail_ramp_row(library, nullptr, 0, true);
+	if (white_ramp_id == tfxINVALID) {
+		tfx_FreeLibrary(library);
+		return nullptr;
+	}
+
+	tfxStore->trail_library = library;
+	tfxStore->global_layout_changed = true;
+	return library;
+}
+
+tfxINTERNAL void tfx__copy_source_ribbon_graphs(tfx_library library, tfx_effect_descriptor ribbon, tfx_gpu_graph_data_t out_graphs[tfxTRAIL_GPU_GRAPH_COUNT]) {
+	for (tfxU32 slot = 0; slot != tfxTRAIL_GPU_GRAPH_COUNT; ++slot) {
+		out_graphs[slot] = tfx__trail_constant_graph(0.f);
+	}
+	if (!library || !ribbon || ribbon->state_properties.graph_list_index >= library->graphs.current_size) {
+		return;
+	}
+	tfxU32 row = 0;
+	tfx_vector_t<tfx_graph_t> &graphs = library->graphs[ribbon->state_properties.graph_list_index].graphs;
+	for (tfxU32 graph_index = 0; graph_index != graphs.current_size; ++graph_index) {
+		tfx_graph_t &graph = graphs[graph_index];
+		if (!tfx__gpu_overtime_graph(&graph)) {
+			continue;
+		}
+		TFX_ASSERT(row == tfx__ribbon_gpu_graph_slot((tfx_ribbon_graph_index)graph_index));	//Ribbon GPU graph packing drifted from tfx__ribbon_gpu_graph_slot
+		if (row < tfxTRAIL_GPU_GRAPH_COUNT) {
+			out_graphs[row] = tfx__gpu_graph_data(&graph);
+		}
+		row++;
+	}
+	TFX_ASSERT(row == tfxTRAIL_GPU_GRAPH_COUNT);	//Ribbon GPU graph layout must match tfxTRAIL_GPU_GRAPH_COUNT
+}
+
+tfxINTERNAL void tfx__build_trail_style_graphs(tfx_trail_style_t *style, const tfx_trail_style_info_t *info, const tfx_trail_style_info_t *defaults) {
+	if (style->flags & tfxTrailStyleFlags_has_source_ribbon) {
+		const bool width_modified = !tfx__trail_profile_equals(info->width_profile, info->width_profile_is_bezier, defaults->width_profile, defaults->width_profile_is_bezier);
+		const bool alpha_modified = !tfx__trail_profile_equals(info->alpha_profile, info->alpha_profile_is_bezier, defaults->alpha_profile, defaults->alpha_profile_is_bezier);
+		const bool intensity_modified = !tfx__trail_profile_equals(info->intensity_profile, info->intensity_profile_is_bezier, defaults->intensity_profile, defaults->intensity_profile_is_bezier);
+		//Always snapshot source ribbon graphs so a refresh that removes the ribbon still has a valid fallback block
+		tfx__copy_source_ribbon_graphs(style->library, style->source_ribbon, style->graphs);
+		style->flags |= tfxTrailStyleFlags_library_uv_graphs;
+		if (!width_modified && !alpha_modified && !intensity_modified) {
+			style->flags |= tfxTrailStyleFlags_shares_graphs;
+			return;
+		}
+		if (width_modified) {
+			style->graphs[tfx__ribbon_gpu_graph_slot(tfxRibbon_overlength_width_index)] = tfx__trail_profile_graph(info->width_profile, info->width_profile_is_bezier);
+		}
+		if (alpha_modified) {
+			style->graphs[tfx__ribbon_gpu_graph_slot(tfxRibbon_overlength_alpha_sharpness_index)] = tfx__trail_constant_graph(0.f);
+			style->graphs[tfx__ribbon_gpu_graph_slot(tfxRibbon_overlength_curved_alpha_index)] = tfx__trail_profile_graph(info->alpha_profile, info->alpha_profile_is_bezier);
+		}
+		if (intensity_modified) {
+			style->graphs[tfx__ribbon_gpu_graph_slot(tfxRibbon_overlength_intensity_index)] = tfx__trail_profile_graph(info->intensity_profile, info->intensity_profile_is_bezier);
+		}
+		return;
+	}
+
+	for (tfxU32 slot = 0; slot != tfxTRAIL_GPU_GRAPH_COUNT; ++slot) {
+		style->graphs[slot] = tfx__trail_constant_graph(0.f);
+	}
+	style->graphs[tfx__ribbon_gpu_graph_slot(tfxRibbon_overtime_intensity_index)] = tfx__trail_constant_graph(1.f);
+	style->graphs[tfx__ribbon_gpu_graph_slot(tfxRibbon_overtime_alpha_sharpness_index)] = tfx__trail_constant_graph(0.f);
+	style->graphs[tfx__ribbon_gpu_graph_slot(tfxRibbon_overtime_curved_alpha_index)] = tfx__trail_constant_graph(1.f);
+	style->graphs[tfx__ribbon_gpu_graph_slot(tfxRibbon_overtime_gradient_mapper_index)] = tfx__trail_constant_graph(1.f);
+	style->graphs[tfx__ribbon_gpu_graph_slot(tfxRibbon_overtime_width_index)] = tfx__trail_constant_graph(1.f);
+	style->graphs[tfx__ribbon_gpu_graph_slot(tfxRibbon_overtime_overall_scale_index)] = tfx__trail_constant_graph(1.f);
+	style->graphs[tfx__ribbon_gpu_graph_slot(tfxRibbon_overtime_uv_scale_y_index)] = tfx__trail_constant_graph(1.f);
+	style->graphs[tfx__ribbon_gpu_graph_slot(tfxRibbon_overtime_clip_size_index)] = tfx__trail_constant_graph(1.f);
+	style->graphs[tfx__ribbon_gpu_graph_slot(tfxRibbon_overlength_intensity_index)] = tfx__trail_profile_graph(info->intensity_profile, info->intensity_profile_is_bezier);
+	//Sharpness stays 0 so smoothstep(texel.a * 0, texel.a, 1 - alpha) never hits undefined smoothstep(1, 1, x) on opaque shapes
+	style->graphs[tfx__ribbon_gpu_graph_slot(tfxRibbon_overlength_alpha_sharpness_index)] = tfx__trail_constant_graph(0.f);
+	style->graphs[tfx__ribbon_gpu_graph_slot(tfxRibbon_overlength_curved_alpha_index)] = tfx__trail_profile_graph(info->alpha_profile, info->alpha_profile_is_bezier);
+	if (style->color_stop_count > 0) {
+		const float linear_ramp[4] = { 0.f, 0.f, 0.f, 1.f };
+		style->graphs[tfx__ribbon_gpu_graph_slot(tfxRibbon_overlength_gradient_map_index)] = tfx__trail_profile_graph(linear_ramp, false);
+	} else {
+		style->graphs[tfx__ribbon_gpu_graph_slot(tfxRibbon_overlength_gradient_map_index)] = tfx__trail_constant_graph(1.f);
+	}
+	style->graphs[tfx__ribbon_gpu_graph_slot(tfxRibbon_overlength_width_index)] = tfx__trail_profile_graph(info->width_profile, info->width_profile_is_bezier);
+}
+
+tfxINTERNAL void tfx__append_trail_style_compute_nodes(tfxU32 *index) {
+	tfxU32 cursor = *index;
+	for (tfx_trail_style_t &style : tfxStore->trail_styles) {
+		if (!(style.flags & tfxTrailStyleFlags_occupied)) {
+			continue;
+		}
+		if ((style.flags & tfxTrailStyleFlags_has_source_ribbon) && style.library) {
+			tfx_effect_descriptor resolved = tfx_GetLibraryDescriptor(style.library, style.source_ribbon_path.c_str());
+			if (resolved && resolved->type == tfxRibbonType) {
+				style.source_ribbon = resolved;
+			} else {
+				style.source_ribbon = nullptr;
+			}
+		}
+		if (style.flags & tfxTrailStyleFlags_shares_graphs) {
+			if (style.source_ribbon && style.library) {
+				style.gpu_lookup_offset = style.source_ribbon->gpu_lookup_offset;
+				tfx__copy_source_ribbon_graphs(style.library, style.source_ribbon, style.graphs);
+				continue;
+			}
+			//Source ribbon or library is gone; promote cached snapshot to an owned block so lookup_offset stays in bounds
+			style.flags &= ~tfxTrailStyleFlags_shares_graphs;
+		}
+		style.gpu_lookup_offset = cursor;
+		if (cursor + tfxTRAIL_GPU_GRAPH_COUNT > tfxStore->gpu_graph_data.current_size) {
+			tfxStore->gpu_graph_data.add_space(cursor + tfxTRAIL_GPU_GRAPH_COUNT - tfxStore->gpu_graph_data.current_size);
+		}
+		memcpy(tfxStore->gpu_graph_data.data + cursor, style.graphs, sizeof(style.graphs));
+		cursor += tfxTRAIL_GPU_GRAPH_COUNT;
+	}
+	*index = cursor;
+}
+
+tfxINTERNAL void tfx__rebuild_trail_color_ramps(tfx_library library) {
+	if (library == tfxStore->trail_library && library->color_ramps.color_ramp_count == 0) {
+		tfx__allocate_trail_ramp_row(library, nullptr, 0, false);
+	}
+	for (tfx_trail_style_t &style : tfxStore->trail_styles) {
+		if (!(style.flags & tfxTrailStyleFlags_occupied) || style.library != library) {
+			continue;
+		}
+		if (style.flags & tfxTrailStyleFlags_owns_ramp_row) {
+			tfxU32 ramp_id = tfx__allocate_trail_ramp_row(library, style.color_stops, style.color_stop_count, false);
+			if (ramp_id != tfxINVALID) {
+				style.ramp_id = ramp_id;
+			}
+		} else if (style.flags & tfxTrailStyleFlags_has_source_ribbon) {
+			tfx_effect_descriptor resolved = tfx_GetLibraryDescriptor(library, style.source_ribbon_path.c_str());
+			if (resolved && resolved->type == tfxRibbonType && resolved->state_properties.graph_list_index < library->graphs.current_size) {
+				style.source_ribbon = resolved;
+				style.ramp_id = tfxColorRampIDWithoutEdited(library->graphs[resolved->state_properties.graph_list_index].color_ramp_bitmap_indexes);
+			}
+		}
+	}
+}
+
+tfxINTERNAL void tfx__detach_trail_styles_from_library(tfx_library library) {
+	for (tfx_trail_style_t &style : tfxStore->trail_styles) {
+		if ((style.flags & tfxTrailStyleFlags_occupied) && style.library == library) {
+			style.library = nullptr;
+			style.source_ribbon = nullptr;
+			style.flags &= ~tfxTrailStyleFlags_owns_ramp_row;
+		}
+	}
+}
+
+tfx_trail_style_info_t tfx_CreateTrailStyleInfo(void) {
+	tfx_trail_style_info_t info{};
+	info.trail_time = 400.f;
+	info.segment_count = 32u;
+	info.tessellation = 1u;
+	info.angle_type = tfxTrailAngle_face_camera;
+	info.uv_type = tfxTrailUV_stretch;
+	info.width = 1.f;
+	info.intensity = 1.f;
+	info.uv_scale = 1.f;
+	info.stop_grace_time = 35.f;
+	info.alpha_threshold = 0.5f;
+	info.width_profile[0] = 1.f;
+	info.width_profile[1] = 1.f;
+	info.width_profile[2] = 1.f;
+	info.width_profile[3] = 1.f;
+	info.alpha_profile[0] = 1.f;
+	info.intensity_profile[0] = 1.f;
+	info.intensity_profile[1] = 1.f;
+	info.intensity_profile[2] = 1.f;
+	info.intensity_profile[3] = 1.f;
+	return info;
+}
+
+tfxTrailStyleID tfx_CreateTrailStyle(const tfx_trail_style_info_t *info) {
+	TFX_ASSERT(tfxCurrentContext);	//TimelineFX must be initialised before creating trail styles
+	if (!tfxCurrentContext) return tfxINVALID;
+	TFX_ASSERT(info);				//Trail style info must not be null
+	if (!info) return tfxINVALID;
+	TFX_ASSERT((tfxU32)info->angle_type <= (tfxU32)tfxTrailAngle_blade);	//Not a valid trail angle type
+	if ((tfxU32)info->angle_type > (tfxU32)tfxTrailAngle_blade) return tfxINVALID;
+	TFX_ASSERT((tfxU32)info->uv_type <= (tfxU32)tfxTrailUV_tile_by_time);	//Not a valid trail UV type
+	if ((tfxU32)info->uv_type > (tfxU32)tfxTrailUV_tile_by_time) return tfxINVALID;
+
+	if (tfxStore->free_trail_styles.current_size == 0 && tfxStore->trail_styles.current_size >= tfxTRAIL_STYLE_MAX_COUNT) {
+		tfxTIP("TimelineFX already has %u trail styles (maximum %u). Free unused styles with tfx_FreeTrailStyle first.", (tfxU32)tfxTRAIL_STYLE_MAX_COUNT, (tfxU32)tfxTRAIL_STYLE_MAX_COUNT);
+		return tfxINVALID;
+	}
+
+	bool standalone = false;
+	tfx_library target_library = info->library;
+	tfx_effect_descriptor source_ribbon = info->source_ribbon;
+	if (source_ribbon) {
+		TFX_ASSERT(TFX_VALID_HANDLE(source_ribbon, tfx_struct_type_effect_descriptor));	//Not a valid effect descriptor handle
+		TFX_ASSERT(source_ribbon->type == tfxRibbonType);								//source_ribbon must be a tfxRibbonType descriptor
+		if (!TFX_VALID_HANDLE(source_ribbon, tfx_struct_type_effect_descriptor) || source_ribbon->type != tfxRibbonType) {
+			return tfxINVALID;
+		}
+		if (!target_library) {
+			target_library = source_ribbon->library;
+		}
+		TFX_ASSERT(TFX_VALID_HANDLE(target_library, tfx_struct_type_effect_library));	//Not a valid library handle
+		TFX_ASSERT(source_ribbon->library == target_library);							//source_ribbon must belong to info->library
+		if (!TFX_VALID_HANDLE(target_library, tfx_struct_type_effect_library) || source_ribbon->library != target_library) {
+			return tfxINVALID;
+		}
+	} else if (target_library) {
+		TFX_ASSERT(TFX_VALID_HANDLE(target_library, tfx_struct_type_effect_library));	//Not a valid library handle
+		if (!TFX_VALID_HANDLE(target_library, tfx_struct_type_effect_library)) {
+			return tfxINVALID;
+		}
+	} else {
+		target_library = tfx__ensure_trail_library();
+		if (!target_library) {
+			return tfxINVALID;
+		}
+		standalone = true;
+	}
+
+	const tfx_trail_style_info_t defaults = tfx_CreateTrailStyleInfo();
+	tfx_trail_style_t style{};
+	style.flags = tfxTrailStyleFlags_occupied | (standalone ? tfxTrailStyleFlags_standalone : 0u);
+	style.library = target_library;
+	style.gpu_lookup_offset = tfxINVALID;
+	style.trail_time = (info->trail_time >= 1.f) ? info->trail_time : 1.f;
+	style.max_points = tfx__round_trail_max_points(info->max_points);
+	style.segment_count = tfx__Clamp(2u, 1024u, info->segment_count);
+	style.angle_type = info->angle_type;
+	style.tessellation = (info->angle_type == tfxTrailAngle_half_pipe) ? tfx__Clamp(1u, (tfxU32)tfxRIBBON_MAX_TESSELLATION, info->tessellation) : 1u;
+	style.uv_type = info->uv_type;
+	style.overlength_follows_live = info->overlength_follows_live;
+	style.width = (info->width > 0.f) ? info->width : 0.f;
+	style.intensity = (info->intensity > 0.f) ? info->intensity : 0.f;
+	style.uv_offset = info->uv_offset;
+	style.uv_scale = info->uv_scale;
+	style.uv_scroll = info->uv_scroll;
+	style.min_speed = (info->min_speed > 0.f) ? info->min_speed : 0.f;
+	style.full_width_speed = (info->full_width_speed > 0.f) ? info->full_width_speed : 0.f;
+	style.min_width_scale = tfx__clamp_unit_float(info->min_width_scale);
+	style.stop_grace_time = (info->stop_grace_time > 0.f) ? info->stop_grace_time : 0.f;
+	style.alpha_threshold = tfx__clamp_unit_float(info->alpha_threshold);
+	style.layer = info->layer < tfxLAYERS ? info->layer : (tfxLAYERS - 1u);
+	style.sort_key = info->sort_key;
+	style.color_stop_count = info->color_stop_count > tfxTRAIL_MAX_COLOR_STOPS ? tfxTRAIL_MAX_COLOR_STOPS : info->color_stop_count;
+	for (tfxU32 stop = 0; stop != style.color_stop_count; ++stop) {
+		style.color_stops[stop] = info->color_stops[stop];
+	}
+
+	tfxU32 wrap = 128u;
+	float roundness = info->roundness;
+	if (source_ribbon) {
+		style.flags |= tfxTrailStyleFlags_has_source_ribbon;
+		style.source_ribbon = source_ribbon;
+		style.source_ribbon_path.Set(source_ribbon->path.c_str());
+		if (source_ribbon->state_properties.image) {
+			style.shape_hash = source_ribbon->state_properties.image->image_hash;
+		}
+		if (info->layer == defaults.layer && source_ribbon->state_properties.shared_index < target_library->shared_properties.current_size) {
+			tfxU32 source_layer = target_library->shared_properties[source_ribbon->state_properties.shared_index].layer;
+			style.layer = source_layer < tfxLAYERS ? source_layer : (tfxLAYERS - 1u);
+		}
+		if (source_ribbon->state_properties.property_index < target_library->ribbon_properties.current_size) {
+			const tfx_ribbon_emitter_properties_t &ribbon_properties = target_library->ribbon_properties[source_ribbon->state_properties.property_index];
+			if (info->alpha_threshold == defaults.alpha_threshold) {
+				style.alpha_threshold = tfx__clamp_unit_float(ribbon_properties.alpha_threshold);
+			}
+			wrap = (ribbon_properties.lighting >> tfxLIGHTING_WRAP_SHIFT) & 0xFFu;
+			if (info->roundness == defaults.roundness) {
+				roundness = tfx__lighting_unorm8(ribbon_properties.lighting, tfxLIGHTING_ROUNDNESS_SHIFT);
+			}
+		}
+		if (style.color_stop_count > 0) {
+			tfxU32 ramp_id = tfx__allocate_trail_ramp_row(target_library, style.color_stops, style.color_stop_count, true);
+			if (ramp_id == tfxINVALID) {
+				return tfxINVALID;
+			}
+			style.ramp_id = ramp_id;
+			style.flags |= tfxTrailStyleFlags_owns_ramp_row;
+		} else if (source_ribbon->state_properties.graph_list_index < target_library->graphs.current_size) {
+			style.ramp_id = tfxColorRampIDWithoutEdited(target_library->graphs[source_ribbon->state_properties.graph_list_index].color_ramp_bitmap_indexes);
+		}
+	} else {
+		style.shape_index = standalone ? 0u : info->shape_index;
+		if (style.shape_index < target_library->particle_shapes.data.current_size) {
+			style.shape_hash = target_library->particle_shapes.data[style.shape_index].image_hash;
+		}
+		if (standalone && style.color_stop_count == 0) {
+			//Row 0 of trail_library is the shared solid white ramp plotted by tfx__ensure_trail_library
+			style.ramp_id = tfxMakeColorRampIndex(0u, 0u);
+		} else {
+			tfxU32 ramp_id = tfx__allocate_trail_ramp_row(target_library, style.color_stops, style.color_stop_count, true);
+			if (ramp_id == tfxINVALID) {
+				return tfxINVALID;
+			}
+			style.ramp_id = ramp_id;
+			style.flags |= tfxTrailStyleFlags_owns_ramp_row;
+		}
+	}
+	//Radial normal mode is unsupported on trails; always use face normal
+	style.lighting = tfx__set_lighting_unorm8((wrap << tfxLIGHTING_WRAP_SHIFT) | (tfxU32)tfxRibbonNormal_surface, tfxLIGHTING_ROUNDNESS_SHIFT, roundness);
+
+	tfx__build_trail_style_graphs(&style, info, &defaults);
+
+	tfxU32 slot = 0;
+	if (tfxStore->free_trail_styles.current_size > 0) {
+		slot = tfxStore->free_trail_styles.pop_back();
+		style.generation = tfxStore->trail_style_generations[slot];
+		tfxStore->trail_styles[slot] = style;
+	} else {
+		slot = tfxStore->trail_styles.current_size;
+		style.generation = 1u;
+		tfxStore->trail_style_generations.push_back(1u);
+		tfxStore->trail_styles.push_back_copy(style);
+	}
+
+	tfx_trail_style_t &stored = tfxStore->trail_styles[slot];
+	if (stored.flags & tfxTrailStyleFlags_shares_graphs) {
+		stored.gpu_lookup_offset = stored.source_ribbon->gpu_lookup_offset;
+		if (stored.gpu_lookup_offset + tfxTRAIL_GPU_GRAPH_COUNT > tfxStore->gpu_graph_data.current_size) {
+			tfx__update_library_compute_nodes();
+		}
+	} else {
+		if (tfxStore->free_trail_graph_lookup_blocks.current_size > 0) {
+			stored.gpu_lookup_offset = tfxStore->free_trail_graph_lookup_blocks.pop_back();
+		} else {
+			stored.gpu_lookup_offset = tfxStore->gpu_graph_data.current_size;
+			tfxStore->gpu_graph_data.add_space(tfxTRAIL_GPU_GRAPH_COUNT);
+		}
+		memcpy(tfxStore->gpu_graph_data.data + stored.gpu_lookup_offset, stored.graphs, sizeof(stored.graphs));
+		tfxStore->gpu_graph_lookups_version++;
+	}
+
+	return tfx__make_trail_style_id(slot, stored.generation);
+}
+
+void tfx_FreeTrailStyle(tfxTrailStyleID style_id) {
+	TFX_ASSERT(tfxCurrentContext);	//TimelineFX must be initialised
+	if (!tfxCurrentContext) return;
+	TFX_VALIDATE_TRAIL_STYLE(style_id, );
+	const tfxU32 slot = tfx__trail_style_slot(style_id);
+	tfx_trail_style_t &style = tfxStore->trail_styles[slot];
+	if ((style.flags & tfxTrailStyleFlags_owns_ramp_row) && style.library) {
+		style.library->free_color_ramp_rows.push_back(style.ramp_id);
+	}
+	if (!(style.flags & tfxTrailStyleFlags_shares_graphs) && style.gpu_lookup_offset != tfxINVALID) {
+		tfxStore->free_trail_graph_lookup_blocks.push_back(style.gpu_lookup_offset);
+	}
+	style.flags = tfxTrailStyleFlags_none;
+	style.library = nullptr;
+	style.source_ribbon = nullptr;
+	style.gpu_lookup_offset = tfxINVALID;
+	tfx__bump_trail_style_generation(&tfxStore->trail_style_generations[slot]);
+	tfxStore->free_trail_styles.push_back(slot);
+}
+
+bool tfx_TrailStyleIDIsValid(tfxTrailStyleID style_id) {
+	return tfx__valid_trail_style_id(style_id);
+}
+
+tfx_library tfx_GetTrailLibrary(void) {
+	if (!tfxCurrentContext) {
+		return nullptr;
+	}
+	return tfxStore->trail_library;
+}
+
+tfxINTERNAL inline tfxU32 tfx__trail_tessellation_cost(tfx_stage stage, tfxU32 tessellation) {
+	const tfxU32 stage_tessellation = stage->info.ribbon_tessellation > 0u ? stage->info.ribbon_tessellation : 1u;
+	return (tessellation + stage_tessellation - 1u) / stage_tessellation;
+}
+
+tfxINTERNAL tfx_trail_bucket_t *tfx__get_or_create_trail_bucket(tfx_stage stage, tfxU32 segment_count, tfxU32 tessellation, tfxU32 trail_points, tfxU32 sort_key, tfxU32 layer) {
+	const tfxU32 points_log2 = tfx__trail_points_log2(trail_points);
+	const tfxKey key = tfx__trail_bucket_key(segment_count, tessellation, points_log2, sort_key, layer);
+	if (stage->trail_buckets.ValidKey(key)) {
+		return &stage->trail_buckets.At(key);
+	}
+	tfx_trail_bucket_t empty{};
+	tfx_trail_bucket_t &bucket = stage->trail_buckets.Insert(key, empty);
+	bucket.trail_points = trail_points;
+	bucket.sort_key = sort_key;
+	bucket.layer = layer;
+	bucket.globals.segment_count = segment_count;
+	bucket.globals.tessellation = tessellation;
+	bucket.buffer_info = tfx_GenerateRibbonBufferInfo(tessellation);
+	//Set index_count explicitly so bucket index math cannot underflow on 0
+	bucket.buffer_info.index_count = segment_count * bucket.buffer_info.indices_per_segment;
+	bucket.buffer_info.total_segments = segment_count;
+	bucket.ribbons.init();
+	bucket.ribbons.set_alignment(16);
+	bucket.states.init();
+	bucket.segments.init();
+	bucket.segments.set_alignment(16);
+	return &bucket;
+}
+
+tfxINTERNAL tfxU32 tfx__grab_trail_row(tfx_stage stage, tfx_trail_bucket_t *bucket, tfxTrailStyleID style_id, tfxU32 handle_slot) {
+	const tfxU32 points = bucket->trail_points;
+	const tfxU32 row = bucket->ribbons.current_size;
+	const tfxU32 start_index = row * points;
+	if (start_index >= tfxRIBBON_START_INDEX_MASK) {
+		return tfxINVALID;
+	}
+	const tfxU32 spine_cost = bucket->globals.segment_count * tfx__trail_tessellation_cost(stage, bucket->globals.tessellation);
+	if (!tfx__reserve_ribbon_budget(&stage->ribbon_rows_allocated, 1u, stage->info.max_ribbons)) {
+		return tfxINVALID;
+	}
+	if (!tfx__reserve_ribbon_budget(&stage->ribbon_path_samples_allocated, points, stage->info.max_ribbon_segments)) {
+		tfx_AtomicAdd32(&stage->ribbon_rows_allocated, 0u - 1u);
+		return tfxINVALID;
+	}
+	if (!tfx__reserve_ribbon_budget(&stage->ribbon_spine_segments_allocated, spine_cost, stage->info.max_ribbon_segments)) {
+		tfx_AtomicAdd32(&stage->ribbon_path_samples_allocated, 0u - points);
+		tfx_AtomicAdd32(&stage->ribbon_rows_allocated, 0u - 1u);
+		return tfxINVALID;
+	}
+
+	tfx_ribbon_t empty_ribbon{};
+	empty_ribbon.start_index_flags = tfx__pack_ribbon_start_index_flags(start_index, tfxTrailGPUFlags_active);
+	bucket->ribbons.push_back_copy(empty_ribbon);
+
+	tfx_trail_state_t empty_state{};
+	empty_state.handle_slot = handle_slot;
+	empty_state.style_id = style_id;
+	bucket->states.push_back_copy(empty_state);
+
+	bucket->segments.resize(start_index + points);
+	memset((void *)(bucket->segments.data + start_index), 0, (size_t)points * sizeof(tfx_ribbon_segment_t));
+	stage->active_trail_count++;
+	return row;
+}
+
+tfxINTERNAL void tfx__swap_pop_trail_row(tfx_stage stage, tfx_trail_bucket_t *bucket, tfxU32 row) {
+	const tfxU32 points = bucket->trail_points;
+	TFX_ASSERT(row < bucket->ribbons.current_size);
+	TFX_ASSERT(bucket->ribbons.current_size == bucket->states.current_size);
+	TFX_ASSERT(bucket->segments.current_size == bucket->ribbons.current_size * points);
+	const tfxU32 last = bucket->ribbons.current_size - 1u;
+	if (row != last) {
+		bucket->ribbons[row] = bucket->ribbons[last];
+		bucket->states[row] = bucket->states[last];
+		memcpy((void *)(bucket->segments.data + (size_t)row * points), (const void *)(bucket->segments.data + (size_t)last * points), (size_t)points * sizeof(tfx_ribbon_segment_t));
+		bucket->ribbons[row].start_index_flags = (bucket->ribbons[row].start_index_flags & ~tfxRIBBON_START_INDEX_MASK) | ((row * points) & tfxRIBBON_START_INDEX_MASK);
+		const tfxU32 moved_slot = bucket->states[row].handle_slot;
+		if (moved_slot != tfxINVALID) {
+			TFX_ASSERT(moved_slot < stage->active_trail_handles.current_size);
+			stage->active_trail_handles[moved_slot].dense_row = row;
+		}
+	}
+	bucket->ribbons.current_size = last;
+	bucket->states.current_size = last;
+	bucket->segments.current_size = last * points;
+
+	const tfxU32 spine_cost = bucket->globals.segment_count * tfx__trail_tessellation_cost(stage, bucket->globals.tessellation);
+	tfx_AtomicAdd32(&stage->ribbon_rows_allocated, 0u - 1u);
+	tfx_AtomicAdd32(&stage->ribbon_path_samples_allocated, 0u - points);
+	tfx_AtomicAdd32(&stage->ribbon_spine_segments_allocated, 0u - spine_cost);
+	TFX_ASSERT(stage->active_trail_count > 0u);
+	stage->active_trail_count--;
+	if (stage->active_trail_count == 0u) {
+		stage->gpu_trail_styles.clear();
+	}
+}
+
+tfxINTERNAL void tfx__clear_trails(tfx_stage stage, bool free_buckets) {
+	const tfxU32 cleared_trails = stage->active_trail_count;
+	for (tfx_trail_bucket_t &bucket : stage->trail_buckets.data) {
+		const tfxU32 count = bucket.ribbons.current_size;
+		if (count > 0u) {
+			const tfxU32 spine_cost = bucket.globals.segment_count * tfx__trail_tessellation_cost(stage, bucket.globals.tessellation);
+			tfx_AtomicAdd32(&stage->ribbon_rows_allocated, 0u - count);
+			tfx_AtomicAdd32(&stage->ribbon_path_samples_allocated, 0u - count * bucket.trail_points);
+			tfx_AtomicAdd32(&stage->ribbon_spine_segments_allocated, 0u - count * spine_cost);
+		}
+		if (free_buckets) {
+			//Free vectors before storage_map::Clear because the next Insert overwrites slots via memcpy
+			bucket.ribbons.free();
+			bucket.states.free();
+			bucket.segments.free();
+		} else {
+			bucket.ribbons.clear();
+			bucket.states.clear();
+			bucket.segments.clear();
+		}
+		bucket.globals.ribbon_count = 0u;
+		bucket.globals.segment_offset = 0u;
+		bucket.globals.ribbon_offset = 0u;
+	}
+	if (free_buckets) {
+		stage->trail_buckets.Clear();
+	}
+	stage->trail_buckets.iterator_index = 0u;
+	stage->gpu_trail_styles.clear();
+	stage->trail_style_to_gpu_slot.clear();
+
+	for (tfxU32 slot = 0u; slot != stage->requested_trails.current_size; ++slot) {
+		tfx_trail_request_t &request = stage->requested_trails[slot];
+		if (request.pending_flags & tfxTrailRequestFlags_occupied) {
+			request.pending_flags = tfxTrailRequestFlags_none;
+			tfx__bump_trail_generation(&stage->trail_generations[slot]);
+			stage->free_trail_slots.push_back(slot);
+		} else {
+			request.pending_flags = tfxTrailRequestFlags_none;
+		}
+	}
+	while (stage->pending_free_trail_slots.current_size > 0u) {
+		stage->free_trail_slots.push_back(stage->pending_free_trail_slots.pop_back());
+	}
+	stage->dirty_trail_slots.clear();
+	for (tfx_trail_handle_entry_t &entry : stage->active_trail_handles) {
+		entry.occupied = false;
+		entry.dormant = false;
+		entry.dense_row = tfxINVALID;
+		entry.pending_break = false;
+		entry.has_target = false;
+	}
+	stage->active_trail_handle_count = 0u;
+	stage->active_trail_count = 0u;
+	stage->trails_dirty = false;
+	stage->trail_dispatch_phase = false;
+
+	if (!free_buckets && cleared_trails > 0u) {
+		stage->current_ribbon_count = stage->current_ribbon_count > cleared_trails ? (stage->current_ribbon_count - cleared_trails) : 0u;
+		bool has_path_ribbons = false;
+		for (const tfx_ribbon_bucket_t &bucket : stage->ribbon_segment_buckets.data) {
+			if (bucket.active_ribbons > 0u) {
+				has_path_ribbons = true;
+				break;
+			}
+		}
+		if (!has_path_ribbons) {
+			stage->flags &= ~tfxStageFlags_has_ribbons_to_draw;
+		}
+	}
+}
+
+tfxINTERNAL void tfx__free_stage_trails(tfx_stage stage) {
+	for (tfx_trail_bucket_t &bucket : stage->trail_buckets.data) {
+		bucket.ribbons.free();
+		bucket.states.free();
+		bucket.segments.free();
+	}
+	stage->trail_buckets.FreeAll();
+	stage->gpu_trail_styles.free();
+	stage->trail_style_to_gpu_slot.free();
+	stage->requested_trails.free();
+	stage->dirty_trail_slots.free();
+	stage->free_trail_slots.free();
+	stage->pending_free_trail_slots.free();
+	stage->trail_generations.free();
+	stage->active_trail_handles.free();
+}
+
+void tfx_ClearTrails(tfx_stage stage) {
+	TFX_ASSERT_HANDLE(stage);	//Not a valid stage handle
+	tfx__wait_for_external_recording(stage);
+	tfx__wait_for_stage_update(stage);
+	tfx__clear_trails(stage, false);
+}
+
+tfxINTERNAL void tfx__blade_pose(const float hilt[3], const float tip[3], tfx_vec3_t *out_centre, tfx_vec3_t *out_axis, float *out_width) {
+	const float delta_x = tip[0] - hilt[0];
+	const float delta_y = tip[1] - hilt[1];
+	const float delta_z = tip[2] - hilt[2];
+	const float width = sqrtf(delta_x * delta_x + delta_y * delta_y + delta_z * delta_z);
+	*out_centre = tfx_vec3_t((hilt[0] + tip[0]) * 0.5f, (hilt[1] + tip[1]) * 0.5f, (hilt[2] + tip[2]) * 0.5f);
+	if (width > 1e-6f) {
+		const float inverse_width = 1.f / width;
+		*out_axis = tfx_vec3_t(delta_x * inverse_width, delta_y * inverse_width, delta_z * inverse_width);
+	} else {
+		*out_axis = tfx_vec3_t(0.f, 1.f, 0.f);
+	}
+	*out_width = width;
+}
+
+tfxINTERNAL inline void tfx__mark_trail_slot_dirty(tfx_stage stage, tfxU32 slot) {
+	tfx_trail_request_t &request = stage->requested_trails[slot];
+	if (!(request.pending_flags & tfxTrailRequestFlags_queued)) {
+		request.pending_flags |= tfxTrailRequestFlags_queued;
+		stage->dirty_trail_slots.push_back(slot);
+	}
+	stage->trails_dirty = true;
+}
+
+tfxINTERNAL void tfx__detach_trail_handle_ring(tfx_stage stage, tfx_trail_handle_entry_t *entry) {
+	if (entry->dense_row != tfxINVALID && stage->trail_buckets.ValidKey(entry->bucket_key)) {
+		tfx_trail_bucket_t &bucket = stage->trail_buckets.At(entry->bucket_key);
+		TFX_ASSERT(entry->dense_row < bucket.states.current_size);
+		tfx_trail_state_t &state = bucket.states[entry->dense_row];
+		state.handle_slot = tfxINVALID;
+		state.flags &= ~tfxTrailStateFlags_attached;
+		bucket.ribbons[entry->dense_row].start_index_flags |= ((tfxU32)tfxTrailGPUFlags_detached << tfxRIBBON_FLAGS_SHIFT);
+	}
+	entry->dense_row = tfxINVALID;
+	entry->dormant = true;
+}
+
+tfxINTERNAL void tfx__free_trail_handle_ring(tfx_stage stage, tfx_trail_handle_entry_t *entry) {
+	if (entry->dense_row != tfxINVALID && stage->trail_buckets.ValidKey(entry->bucket_key)) {
+		tfx_trail_bucket_t &bucket = stage->trail_buckets.At(entry->bucket_key);
+		tfx__swap_pop_trail_row(stage, &bucket, entry->dense_row);
+	}
+	entry->dense_row = tfxINVALID;
+	entry->dormant = false;
+}
+
+tfxINTERNAL tfxTrailID tfx__create_trail_request(tfx_stage stage, tfxTrailStyleID style_id, const tfx_vec3_t &centre, const tfx_vec3_t &axis, float width, bool blade) {
+	TFX_ASSERT_HANDLE(stage);	//Not a valid stage handle
+	TFX_VALIDATE_TRAIL_STYLE(style_id, tfxINVALID);
+
+	tfxU32 slot = 0u;
+	if (stage->free_trail_slots.current_size > 0u) {
+		slot = stage->free_trail_slots.pop_back();
+	} else if (stage->requested_trails.current_size < tfxTRAIL_MAX_HANDLES) {
+		slot = stage->requested_trails.current_size;
+		tfx_trail_request_t empty_request{};
+		stage->requested_trails.push_back_copy(empty_request);
+		stage->trail_generations.push_back(1u);
+	} else {
+		tfxTIP("Stage already has %u active trail handles (maximum %u). Detach or free unused trails first.", (tfxU32)tfxTRAIL_MAX_HANDLES, (tfxU32)tfxTRAIL_MAX_HANDLES);
+		return tfxINVALID;
+	}
+
+	tfx_trail_request_t &request = stage->requested_trails[slot];
+	const tfxU32 preserved_queued = request.pending_flags & tfxTrailRequestFlags_queued;
+	request.generation = stage->trail_generations[slot];
+	request.pending_flags = preserved_queued | tfxTrailRequestFlags_occupied | tfxTrailRequestFlags_created | (blade ? tfxTrailRequestFlags_blade : 0u);
+	request.style_id = style_id;
+	request.position = centre;
+	request.axis = axis;
+	request.width = width;
+	request.intensity = 1.f;
+	request.hue_turns = 0.f;
+	request.scale = 1.f;
+	//Store creation pose in break_* so a same-frame tfx_UpdateTrail before the first tick spans create -> update
+	request.break_position = centre;
+	request.break_axis = axis;
+	request.break_width = width;
+	request.width_overridden = false;
+	tfx__mark_trail_slot_dirty(stage, slot);
+	return tfx__make_trail_id(slot, request.generation);
+}
+
+tfxINTERNAL void tfx__retire_trail_request(tfx_stage stage, tfxTrailID trail_id, tfxU32 retire_flag) {
+	TFX_ASSERT_HANDLE(stage);	//Not a valid stage handle
+	TFX_VALIDATE_TRAIL(stage, trail_id, );
+	const tfxU32 slot = tfx__trail_slot(trail_id);
+	tfx_trail_request_t &request = stage->requested_trails[slot];
+	tfx__bump_trail_generation(&stage->trail_generations[slot]);
+	if (request.pending_flags & tfxTrailRequestFlags_created) {
+		//Never applied to active_trail_handles yet; recycle immediately while preserving queued status
+		request.pending_flags &= tfxTrailRequestFlags_queued;
+		stage->free_trail_slots.push_back(slot);
+		return;
+	}
+	request.pending_flags = (request.pending_flags & tfxTrailRequestFlags_queued) | retire_flag;
+	tfx__mark_trail_slot_dirty(stage, slot);
+	//Hold slot until tfx__apply_trails detaches or frees the worker-side ring
+	stage->pending_free_trail_slots.push_back(slot);
+}
+
+tfxTrailID tfx_CreateTrail(tfx_stage stage, tfxTrailStyleID style_id, const float position[3]) {
+	TFX_ASSERT_HANDLE(stage);	//Not a valid stage handle
+	TFX_ASSERT(position);		//Position array must not be null
+	if (!position) return tfxINVALID;
+	TFX_VALIDATE_TRAIL_STYLE(style_id, tfxINVALID);
+	const tfx_trail_style_t &style = tfxStore->trail_styles[tfx__trail_style_slot(style_id)];
+	return tfx__create_trail_request(stage, style_id, tfx_vec3_t(position[0], position[1], position[2]), tfx_vec3_t(0.f, 1.f, 0.f), style.width, false);
+}
+
+tfxTrailID tfx_CreateBladeTrail(tfx_stage stage, tfxTrailStyleID style_id, const float hilt[3], const float tip[3]) {
+	TFX_ASSERT_HANDLE(stage);	//Not a valid stage handle
+	TFX_ASSERT(hilt && tip);	//Hilt and tip arrays must not be null
+	if (!hilt || !tip) return tfxINVALID;
+	tfx_vec3_t centre(0.f, 0.f, 0.f);
+	tfx_vec3_t axis(0.f, 1.f, 0.f);
+	float width = 0.f;
+	tfx__blade_pose(hilt, tip, &centre, &axis, &width);
+	return tfx__create_trail_request(stage, style_id, centre, axis, width, true);
+}
+
+void tfx_UpdateTrail(tfx_stage stage, tfxTrailID trail_id, const float position[3]) {
+	TFX_ASSERT_HANDLE(stage);	//Not a valid stage handle
+	TFX_ASSERT(position);		//Position array must not be null
+	if (!position) return;
+	TFX_VALIDATE_TRAIL(stage, trail_id, );
+	const tfxU32 slot = tfx__trail_slot(trail_id);
+	tfx_trail_request_t &request = stage->requested_trails[slot];
+	request.position = tfx_vec3_t(position[0], position[1], position[2]);
+	request.pending_flags |= tfxTrailRequestFlags_updated;
+	tfx__mark_trail_slot_dirty(stage, slot);
+}
+
+void tfx_UpdateBladeTrail(tfx_stage stage, tfxTrailID trail_id, const float hilt[3], const float tip[3]) {
+	TFX_ASSERT_HANDLE(stage);	//Not a valid stage handle
+	TFX_ASSERT(hilt && tip);	//Hilt and tip arrays must not be null
+	if (!hilt || !tip) return;
+	TFX_VALIDATE_TRAIL(stage, trail_id, );
+	const tfxU32 slot = tfx__trail_slot(trail_id);
+	tfx_trail_request_t &request = stage->requested_trails[slot];
+	tfx__blade_pose(hilt, tip, &request.position, &request.axis, &request.width);
+	request.pending_flags |= tfxTrailRequestFlags_updated | tfxTrailRequestFlags_blade;
+	tfx__mark_trail_slot_dirty(stage, slot);
+}
+
+void tfx_BreakTrail(tfx_stage stage, tfxTrailID trail_id, const float position[3]) {
+	TFX_ASSERT_HANDLE(stage);	//Not a valid stage handle
+	TFX_ASSERT(position);		//Position array must not be null
+	if (!position) return;
+	TFX_VALIDATE_TRAIL(stage, trail_id, );
+	const tfxU32 slot = tfx__trail_slot(trail_id);
+	tfx_trail_request_t &request = stage->requested_trails[slot];
+	request.break_position = tfx_vec3_t(position[0], position[1], position[2]);
+	request.break_axis = request.axis;
+	request.break_width = request.width;
+	request.position = request.break_position;
+	request.pending_flags = (request.pending_flags & ~tfxTrailRequestFlags_updated) | tfxTrailRequestFlags_broken;
+	tfx__mark_trail_slot_dirty(stage, slot);
+}
+
+void tfx_BreakBladeTrail(tfx_stage stage, tfxTrailID trail_id, const float hilt[3], const float tip[3]) {
+	TFX_ASSERT_HANDLE(stage);	//Not a valid stage handle
+	TFX_ASSERT(hilt && tip);	//Hilt and tip arrays must not be null
+	if (!hilt || !tip) return;
+	TFX_VALIDATE_TRAIL(stage, trail_id, );
+	const tfxU32 slot = tfx__trail_slot(trail_id);
+	tfx_trail_request_t &request = stage->requested_trails[slot];
+	tfx__blade_pose(hilt, tip, &request.break_position, &request.break_axis, &request.break_width);
+	request.position = request.break_position;
+	request.axis = request.break_axis;
+	request.width = request.break_width;
+	request.pending_flags = (request.pending_flags & ~tfxTrailRequestFlags_updated) | tfxTrailRequestFlags_broken | tfxTrailRequestFlags_blade;
+	tfx__mark_trail_slot_dirty(stage, slot);
+}
+
+void tfx_DetachTrail(tfx_stage stage, tfxTrailID trail_id) {
+	tfx__retire_trail_request(stage, trail_id, tfxTrailRequestFlags_detached);
+}
+
+void tfx_FreeTrail(tfx_stage stage, tfxTrailID trail_id) {
+	tfx__retire_trail_request(stage, trail_id, tfxTrailRequestFlags_freed);
+}
+
+bool tfx_TrailIDIsValid(tfxTrailID trail_id) {
+	return tfx__trail_id_in_range(trail_id);
+}
+
+void tfx_SetTrailWidth(tfx_stage stage, tfxTrailID trail_id, float width) {
+	TFX_ASSERT_HANDLE(stage);	//Not a valid stage handle
+	TFX_VALIDATE_TRAIL(stage, trail_id, );
+	const tfxU32 slot = tfx__trail_slot(trail_id);
+	tfx_trail_request_t &request = stage->requested_trails[slot];
+	request.width = width > 0.f ? width : 0.f;
+	request.width_overridden = true;
+	tfx__mark_trail_slot_dirty(stage, slot);
+}
+
+void tfx_SetTrailIntensity(tfx_stage stage, tfxTrailID trail_id, float intensity) {
+	TFX_ASSERT_HANDLE(stage);	//Not a valid stage handle
+	TFX_VALIDATE_TRAIL(stage, trail_id, );
+	const tfxU32 slot = tfx__trail_slot(trail_id);
+	stage->requested_trails[slot].intensity = intensity > 0.f ? intensity : 0.f;
+	tfx__mark_trail_slot_dirty(stage, slot);
+}
+
+void tfx_SetTrailHue(tfx_stage stage, tfxTrailID trail_id, float hue_degrees) {
+	TFX_ASSERT_HANDLE(stage);	//Not a valid stage handle
+	TFX_VALIDATE_TRAIL(stage, trail_id, );
+	const tfxU32 slot = tfx__trail_slot(trail_id);
+	stage->requested_trails[slot].hue_turns = hue_degrees * (1.f / 360.f);
+	tfx__mark_trail_slot_dirty(stage, slot);
+}
+
+void tfx_SetTrailScale(tfx_stage stage, tfxTrailID trail_id, float scale) {
+	TFX_ASSERT_HANDLE(stage);	//Not a valid stage handle
+	TFX_VALIDATE_TRAIL(stage, trail_id, );
+	const tfxU32 slot = tfx__trail_slot(trail_id);
+	stage->requested_trails[slot].scale = scale > 0.f ? scale : 0.f;
+	tfx__mark_trail_slot_dirty(stage, slot);
+}
+
+tfxINTERNAL void tfx__apply_trails(tfx_stage stage) {
+	if (!stage->trails_dirty) {
+		return;
+	}
+	if (stage->active_trail_handles.current_size < stage->requested_trails.current_size) {
+		tfx_trail_handle_entry_t empty_entry{};
+		empty_entry.dense_row = tfxINVALID;
+		empty_entry.last_axis = tfx_vec3_t(0.f, 1.f, 0.f);
+		empty_entry.break_axis = tfx_vec3_t(0.f, 1.f, 0.f);
+		empty_entry.target_axis = tfx_vec3_t(0.f, 1.f, 0.f);
+		stage->active_trail_handles.resize(stage->requested_trails.current_size, empty_entry);
+	}
+	for (tfxU32 dirty_index = 0u; dirty_index != stage->dirty_trail_slots.current_size; ++dirty_index) {
+		const tfxU32 slot = stage->dirty_trail_slots[dirty_index];
+		tfx_trail_request_t &request = stage->requested_trails[slot];
+		const tfxU32 pending = request.pending_flags;
+		request.pending_flags &= tfxTrailRequestFlags_occupied | tfxTrailRequestFlags_blade;
+		tfx_trail_handle_entry_t &entry = stage->active_trail_handles[slot];
+
+		if (pending & tfxTrailRequestFlags_freed) {
+			if (entry.occupied) {
+				tfx__free_trail_handle_ring(stage, &entry);
+				entry.occupied = false;
+				entry.pending_break = false;
+				entry.has_target = false;
+				stage->active_trail_handle_count--;
+			}
+			continue;
+		}
+		if (pending & tfxTrailRequestFlags_detached) {
+			if (entry.occupied) {
+				tfx__detach_trail_handle_ring(stage, &entry);
+				entry.occupied = false;
+				entry.dormant = false;
+				entry.pending_break = false;
+				entry.has_target = false;
+				stage->active_trail_handle_count--;
+			}
+			continue;
+		}
+		if (pending & tfxTrailRequestFlags_created) {
+			if (entry.occupied) {
+				tfx__free_trail_handle_ring(stage, &entry);
+			} else {
+				stage->active_trail_handle_count++;
+			}
+			entry = tfx_trail_handle_entry_t{};
+			entry.dense_row = tfxINVALID;
+			entry.generation = request.generation;
+			entry.style_id = request.style_id;
+			entry.occupied = true;
+			entry.dormant = true;
+			entry.blade = (pending & tfxTrailRequestFlags_blade) != 0u;
+			entry.last_position = request.break_position;
+			entry.last_axis = request.break_axis;
+			entry.last_width = request.width_overridden && !entry.blade ? request.width : request.break_width;
+			entry.target_position = request.position;
+			entry.target_axis = request.axis;
+			entry.target_width = request.width;
+			entry.has_target = (pending & tfxTrailRequestFlags_updated) != 0u;
+			entry.intensity = request.intensity;
+			entry.hue_turns = request.hue_turns;
+			entry.scale = request.scale;
+			continue;
+		}
+		if (!entry.occupied) {
+			continue;
+		}
+		entry.blade = (pending & tfxTrailRequestFlags_blade) != 0u;
+		entry.intensity = request.intensity;
+		entry.hue_turns = request.hue_turns;
+		entry.scale = request.scale;
+		if (pending & tfxTrailRequestFlags_broken) {
+			entry.pending_break = true;
+			entry.break_position = request.break_position;
+			entry.break_axis = request.break_axis;
+			entry.break_width = request.width_overridden && !entry.blade ? request.width : request.break_width;
+			entry.target_position = request.position;
+			entry.target_axis = request.axis;
+			entry.target_width = request.width;
+			entry.has_target = (pending & tfxTrailRequestFlags_updated) != 0u;
+		} else if (pending & tfxTrailRequestFlags_updated) {
+			entry.target_position = request.position;
+			entry.target_axis = request.axis;
+			entry.target_width = request.width;
+			entry.has_target = true;
+		} else {
+			entry.last_width = request.width;
+			entry.target_width = request.width;
+			if (entry.dense_row != tfxINVALID && stage->trail_buckets.ValidKey(entry.bucket_key)) {
+				tfx_trail_state_t &state = stage->trail_buckets.At(entry.bucket_key).states[entry.dense_row];
+				state.width = request.width;
+				state.intensity = request.intensity;
+				state.hue_turns = request.hue_turns;
+				state.scale = request.scale;
+			}
+		}
+	}
+	stage->dirty_trail_slots.clear();
+	while (stage->pending_free_trail_slots.current_size > 0u) {
+		stage->free_trail_slots.push_back(stage->pending_free_trail_slots.pop_back());
+	}
+	stage->trails_dirty = false;
+}
+
+tfxINTERNAL tfx_vec3_t tfx__nlerp_directed_axis(const tfx_vec3_t &first, const tfx_vec3_t &second, float factor) {
+	const tfx_vec3_t blended(
+		first.x + (second.x - first.x) * factor,
+		first.y + (second.y - first.y) * factor,
+		first.z + (second.z - first.z) * factor);
+	const float length_squared = blended.x * blended.x + blended.y * blended.y + blended.z * blended.z;
+	if (length_squared >= 1e-8f) {
+		const float inverse_length = 1.f / sqrtf(length_squared);
+		return tfx_vec3_t(blended.x * inverse_length, blended.y * inverse_length, blended.z * inverse_length);
+	}
+	//Antiparallel axes without hemisphere flip: pick a deterministic orthogonal unit vector
+	const tfx_vec3_t reference = fabsf(first.y) < 0.9f ? tfx_vec3_t(0.f, 1.f, 0.f) : tfx_vec3_t(1.f, 0.f, 0.f);
+	const tfx_vec3_t orthogonal(
+		first.y * reference.z - first.z * reference.y,
+		first.z * reference.x - first.x * reference.z,
+		first.x * reference.y - first.y * reference.x);
+	const float orthogonal_length_squared = orthogonal.x * orthogonal.x + orthogonal.y * orthogonal.y + orthogonal.z * orthogonal.z;
+	if (orthogonal_length_squared >= 1e-12f) {
+		const float inverse_orthogonal = 1.f / sqrtf(orthogonal_length_squared);
+		return tfx_vec3_t(orthogonal.x * inverse_orthogonal, orthogonal.y * inverse_orthogonal, orthogonal.z * inverse_orthogonal);
+	}
+	return tfx_vec3_t(0.f, 1.f, 0.f);
+}
+
+tfxINTERNAL inline void tfx__write_trail_point(tfx_ribbon_segment_t *ring, tfxU32 slot, const tfx_vec3_t &position, const tfx_vec3_t &axis, bool blade) {
+	ring[slot].position = position;
+	ring[slot].frame = blade ? tfx__pack_octahedral_normal(axis) : 0u;
+}
+
+tfxINTERNAL void tfx__commit_trail_points(tfx_trail_bucket_t *bucket, tfxU32 row, const tfx_vec3_t &start_position, const tfx_vec3_t &start_axis, const tfx_vec3_t &end_position, const tfx_vec3_t &end_axis, float frame_length, bool blade) {
+	const tfxU32 points = bucket->trail_points;
+	const tfxU32 mask = points - 1u;
+	const tfxU32 max_committed = points - 1u;
+	tfx_trail_state_t &state = bucket->states[row];
+	tfx_ribbon_segment_t *ring = bucket->segments.data + (size_t)row * points;
+	const float interval = state.interval;
+	float since_commit = tfx__Min(state.since_commit + frame_length, interval * (float)max_committed);
+	tfxU32 commits = 0u;
+	//0.1% wobble tolerance matches tfx__update_ribbon_lag_ring so fixed-step hosts commit steadily
+	while (since_commit >= interval * 0.999f && commits < max_committed) {
+		since_commit = tfx__Max(since_commit - interval, 0.f);
+		const float tween = tfx__clamp_unit_float(1.f - since_commit / frame_length);
+		const tfx_vec3_t committed_position(
+			start_position.x + (end_position.x - start_position.x) * tween,
+			start_position.y + (end_position.y - start_position.y) * tween,
+			start_position.z + (end_position.z - start_position.z) * tween);
+		const tfx_vec3_t committed_axis = blade ? tfx__nlerp_directed_axis(start_axis, end_axis, tween) : tfx_vec3_t(0.f, 1.f, 0.f);
+		state.newest = (state.newest + 1u) & mask;
+		if (state.count < max_committed) {
+			state.count++;
+		}
+		tfx__write_trail_point(ring, state.newest, committed_position, committed_axis, blade);
+		commits++;
+	}
+	if (since_commit >= interval) {
+		since_commit = fmodf(since_commit, interval);
+	}
+	state.since_commit = since_commit;
+	//Slot immediately after newest holds the current live head for GPU render interpolation
+	tfx__write_trail_point(ring, (state.newest + 1u) & mask, end_position, end_axis, blade);
+}
+
+tfxINTERNAL tfxU32 tfx__resolve_trail_start_frame(tfx_stage stage, const tfx_trail_style_t &style) {
+	tfx_library library = style.library;
+	tfxU32 local_shape_index = 0u;
+	if (style.shape_hash != 0 && library->particle_shapes.ValidKey(style.shape_hash)) {
+		local_shape_index = library->particle_shapes.At(style.shape_hash).compute_shape_index;
+	} else if (style.shape_index < library->particle_shapes.data.current_size) {
+		local_shape_index = library->particle_shapes.data[style.shape_index].compute_shape_index;
+	}
+	return local_shape_index + tfx__stage_shape_base(stage, library);
+}
+
+tfxINTERNAL tfx_gpu_ribbon_emitter_t tfx__build_gpu_trail_style_row(tfx_stage stage, const tfx_trail_style_t &style, tfxU32 trail_points, float frame_length) {
+	tfx_gpu_ribbon_emitter_t row{};
+	row.lookup_offset = style.gpu_lookup_offset;
+	tfxU32 mapped_angle_type = tfxRibbonShader_always_face_camera;
+	switch (style.angle_type) {
+		case tfxTrailAngle_face_camera: mapped_angle_type = tfxRibbonShader_always_face_camera; break;
+		case tfxTrailAngle_half_pipe:   mapped_angle_type = tfxRibbonShader_half_pipe;          break;
+		case tfxTrailAngle_blade:       mapped_angle_type = tfxRibbonShader_fixed_angle;        break;
+	}
+	const tfxU32 unlit_layer = (style.library->layers[style.layer].flags & tfxLayerFlags_lit) ? 0u : tfxLIGHTING_UNLIT_LAYER;
+	row.angle_type = mapped_angle_type | ((style.lighting | unlit_layer) << 8);
+	row.position.x = style.uv_offset;
+	row.position.y = style.uv_scale;
+	row.position.z = frame_length;
+	row.age = 1e-8f;	//min_segment_length_squared matching 1e-4 jitter epsilon
+	row.captured_position.x = style.min_speed;
+	row.captured_position.y = style.full_width_speed > style.min_speed ? (1.f / (style.full_width_speed - style.min_speed)) : 0.f;
+	row.captured_position.z = style.min_width_scale;
+	tfxU32 gpu_flags = tfxTrailStyleGPUFlags_none;
+	if (style.overlength_follows_live) {
+		gpu_flags |= tfxTrailStyleGPUFlags_by_length;
+	}
+	if (style.uv_type == tfxTrailUV_tile_by_time) {
+		gpu_flags |= tfxTrailStyleGPUFlags_tile_uv;
+	}
+	if (style.flags & tfxTrailStyleFlags_library_uv_graphs) {
+		gpu_flags |= tfxTrailStyleGPUFlags_use_library_uv_graphs;
+	}
+	if (style.angle_type == tfxTrailAngle_blade) {
+		gpu_flags |= tfxTrailStyleGPUFlags_blade;
+	}
+	row.sample_count_noise = (trail_points & 0x00FFFFFFu) | (gpu_flags << 24);
+	row.start_frame_index = tfx__resolve_trail_start_frame(stage, style);
+	row.lag_time = style.trail_time;
+	row.alpha_threshold = style.alpha_threshold;
+	return row;
+}
+
+tfxINTERNAL void tfx__update_trails(tfx_stage stage) {
+	if ((stage->flags & tfxStageFlags_warming_up) || (stage->active_trail_count == 0u && stage->active_trail_handle_count == 0u)) {
+		return;
+	}
+	const float frame_length = (float)stage->frame_length;
+
+	//Pass 1: advance handles, spread movement across multi-step updates, gate dormancy and commit ring points
+	if (frame_length > 0.f && stage->active_trail_handle_count > 0u) {
+		const float step_fraction = stage->steps_remaining > 1u ? (1.f / (float)stage->steps_remaining) : 1.f;
+		const float inverse_seconds = 1000.f / frame_length;
+		const float jitter_epsilon = 1e-4f;
+		for (tfxU32 slot = 0u; slot != stage->active_trail_handles.current_size; ++slot) {
+			tfx_trail_handle_entry_t &entry = stage->active_trail_handles[slot];
+			if (!entry.occupied) {
+				continue;
+			}
+			if (!tfx__valid_trail_style_id(entry.style_id)) {
+				if (entry.dense_row != tfxINVALID) {
+					tfx__free_trail_handle_ring(stage, &entry);
+				}
+				entry.dormant = true;
+				entry.pending_break = false;
+				entry.has_target = false;
+				continue;
+			}
+			const tfx_trail_style_t &style = tfxStore->trail_styles[tfx__trail_style_slot(entry.style_id)];
+			if (!style.library) {
+				if (entry.dense_row != tfxINVALID) {
+					tfx__free_trail_handle_ring(stage, &entry);
+				}
+				entry.dormant = true;
+				entry.pending_break = false;
+				entry.has_target = false;
+				continue;
+			}
+
+			//Honour BreakTrail on the first step only, detaching the old ring in place and re-seeding dormant
+			if (entry.pending_break) {
+				entry.pending_break = false;
+				tfx__detach_trail_handle_ring(stage, &entry);
+				entry.last_position = entry.break_position;
+				entry.last_axis = entry.break_axis;
+				entry.last_width = entry.break_width;
+				entry.dormant = true;
+			}
+
+			const bool is_blade = entry.blade || style.angle_type == tfxTrailAngle_blade;
+			const tfx_vec3_t start_position = entry.last_position;
+			const tfx_vec3_t start_axis = entry.last_axis;
+			const float start_width = entry.last_width;
+			tfx_vec3_t end_position = start_position;
+			tfx_vec3_t end_axis = start_axis;
+			float end_width = start_width;
+			if (entry.has_target) {
+				if (stage->steps_remaining <= 1u) {
+					end_position = entry.target_position;
+					end_axis = entry.target_axis;
+					end_width = entry.target_width;
+					entry.has_target = false;
+				} else {
+					end_position = tfx_vec3_t(
+						start_position.x + (entry.target_position.x - start_position.x) * step_fraction,
+						start_position.y + (entry.target_position.y - start_position.y) * step_fraction,
+						start_position.z + (entry.target_position.z - start_position.z) * step_fraction);
+					end_axis = is_blade ? tfx__nlerp_directed_axis(start_axis, entry.target_axis, step_fraction) : entry.target_axis;
+					end_width = start_width + (entry.target_width - start_width) * step_fraction;
+				}
+			}
+
+			float distance_moved = 0.f;
+			if (is_blade) {
+				const float start_half = start_width * 0.5f;
+				const float end_half = end_width * 0.5f;
+				const tfx_vec3_t hilt_delta(
+					(end_position.x - end_axis.x * end_half) - (start_position.x - start_axis.x * start_half),
+					(end_position.y - end_axis.y * end_half) - (start_position.y - start_axis.y * start_half),
+					(end_position.z - end_axis.z * end_half) - (start_position.z - start_axis.z * start_half));
+				const tfx_vec3_t tip_delta(
+					(end_position.x + end_axis.x * end_half) - (start_position.x + start_axis.x * start_half),
+					(end_position.y + end_axis.y * end_half) - (start_position.y + start_axis.y * start_half),
+					(end_position.z + end_axis.z * end_half) - (start_position.z + start_axis.z * start_half));
+				const float hilt_squared = hilt_delta.x * hilt_delta.x + hilt_delta.y * hilt_delta.y + hilt_delta.z * hilt_delta.z;
+				const float tip_squared = tip_delta.x * tip_delta.x + tip_delta.y * tip_delta.y + tip_delta.z * tip_delta.z;
+				distance_moved = sqrtf(tfx__Max(hilt_squared, tip_squared));
+			} else {
+				const tfx_vec3_t delta(
+					end_position.x - start_position.x,
+					end_position.y - start_position.y,
+					end_position.z - start_position.z);
+				distance_moved = sqrtf(delta.x * delta.x + delta.y * delta.y + delta.z * delta.z);
+			}
+			const float speed = distance_moved * inverse_seconds;
+			const bool has_min_speed = style.min_speed > 0.f;
+			const bool above_wake = has_min_speed ? (speed >= style.min_speed) : (distance_moved >= jitter_epsilon);
+			const bool below_stop = has_min_speed ? (speed < style.min_speed * 0.8f) : (distance_moved < jitter_epsilon);
+			const float effective_grace = has_min_speed ? style.stop_grace_time : 0.f;
+
+			if (entry.dense_row == tfxINVALID) {
+				if (above_wake) {
+					const tfxU32 points = tfx__sanitize_trail_points(style.max_points, style.trail_time, frame_length);
+					const tfxKey bucket_key = tfx__trail_bucket_key(style.segment_count, style.tessellation, tfx__trail_points_log2(points), style.sort_key, style.layer);
+					tfx_trail_bucket_t *bucket = tfx__get_or_create_trail_bucket(stage, style.segment_count, style.tessellation, points, style.sort_key, style.layer);
+					const tfxU32 row = tfx__grab_trail_row(stage, bucket, entry.style_id, slot);
+					if (row != tfxINVALID) {
+						entry.bucket_key = bucket_key;
+						entry.dense_row = row;
+						entry.dormant = false;
+						tfx_trail_state_t &state = bucket->states[row];
+						state.newest = 0u;
+						state.count = 1u;
+						state.since_commit = 0.f;
+						state.interval = style.trail_time / (float)(points - 2u);
+						state.released = 0.f;
+						state.age = 0.f;
+						state.uv_phase = 0.f;
+						state.idle_time = 0.f;
+						state.width = end_width;
+						state.intensity = entry.intensity;
+						state.hue_turns = entry.hue_turns;
+						state.scale = entry.scale;
+						state.previous_head_position = start_position;
+						state.previous_head_axis = start_axis;
+						state.live_head_position = end_position;
+						state.live_head_axis = end_axis;
+						state.flags = tfxTrailStateFlags_attached | (is_blade ? tfxTrailStateFlags_blade : 0u);
+						tfx_ribbon_segment_t *ring = bucket->segments.data + (size_t)row * points;
+						tfx__write_trail_point(ring, 0u, start_position, start_axis, is_blade);
+						tfx__commit_trail_points(bucket, row, start_position, start_axis, end_position, end_axis, frame_length, is_blade);
+					}
+				}
+			} else {
+				tfx_trail_bucket_t *bucket = &stage->trail_buckets.At(entry.bucket_key);
+				tfx_trail_state_t &state = bucket->states[entry.dense_row];
+				state.width = end_width;
+				state.intensity = entry.intensity;
+				state.hue_turns = entry.hue_turns;
+				state.scale = entry.scale;
+				if (below_stop) {
+					state.idle_time += frame_length;
+					if (state.idle_time >= effective_grace) {
+						tfx__detach_trail_handle_ring(stage, &entry);
+					} else {
+						state.previous_head_position = start_position;
+						state.previous_head_axis = start_axis;
+						state.live_head_position = end_position;
+						state.live_head_axis = end_axis;
+						tfx__commit_trail_points(bucket, entry.dense_row, start_position, start_axis, end_position, end_axis, frame_length, is_blade);
+					}
+				} else {
+					state.idle_time = 0.f;
+					state.previous_head_position = start_position;
+					state.previous_head_axis = start_axis;
+					state.live_head_position = end_position;
+					state.live_head_axis = end_axis;
+					tfx__commit_trail_points(bucket, entry.dense_row, start_position, start_axis, end_position, end_axis, frame_length, is_blade);
+				}
+			}
+
+			entry.last_position = end_position;
+			entry.last_axis = end_axis;
+			entry.last_width = end_width;
+		}
+	}
+
+	//Pass 2: expire detached or freed-style rings via swap-pop, build dense gpu_trail_styles, and pack tfx_ribbon_t rows
+	stage->gpu_trail_styles.clear();
+	if (stage->active_trail_count == 0u) {
+		return;
+	}
+	const tfxU32 style_pool_size = tfxStore->trail_styles.current_size;
+	if (style_pool_size > 0u) {
+		stage->trail_style_to_gpu_slot.resize(style_pool_size);
+		memset(stage->trail_style_to_gpu_slot.data, 0xFF, (size_t)style_pool_size * sizeof(tfxU32));
+	}
+	const tfxU32 max_trail_styles = stage->info.max_ribbon_emitters > stage->gpu_ribbon_emitters.current_size
+		? (stage->info.max_ribbon_emitters - stage->gpu_ribbon_emitters.current_size) : 0u;
+
+	for (tfx_trail_bucket_t &bucket : stage->trail_buckets.data) {
+		tfxU32 row = 0u;
+		while (row < bucket.ribbons.current_size) {
+			tfx_trail_state_t &state = bucket.states[row];
+			if (!tfx__valid_trail_style_id(state.style_id)) {
+				if (state.handle_slot != tfxINVALID) {
+					stage->active_trail_handles[state.handle_slot].dense_row = tfxINVALID;
+					stage->active_trail_handles[state.handle_slot].dormant = true;
+				}
+				tfx__swap_pop_trail_row(stage, &bucket, row);
+				continue;
+			}
+			const tfxU32 style_slot = tfx__trail_style_slot(state.style_id);
+			const tfx_trail_style_t &style = tfxStore->trail_styles[style_slot];
+			if (!style.library) {
+				if (state.handle_slot != tfxINVALID) {
+					stage->active_trail_handles[state.handle_slot].dense_row = tfxINVALID;
+					stage->active_trail_handles[state.handle_slot].dormant = true;
+				}
+				tfx__swap_pop_trail_row(stage, &bucket, row);
+				continue;
+			}
+
+			const bool attached = (state.flags & tfxTrailStateFlags_attached) != 0u;
+			if (frame_length > 0.f) {
+				state.age += frame_length;
+				if (style.uv_type == tfxTrailUV_tile_by_time) {
+					state.uv_phase = fmodf(state.uv_phase + (frame_length / style.trail_time) * style.uv_scale, 2.f);
+					if (state.uv_phase < 0.f) {
+						state.uv_phase += 2.f;
+					}
+				} else if (style.uv_scroll != 0.f) {
+					state.uv_phase = fmodf(state.uv_phase + (frame_length * 0.001f) * style.uv_scroll, 2.f);
+					if (state.uv_phase < 0.f) {
+						state.uv_phase += 2.f;
+					}
+				}
+				if (!attached) {
+					//Keep since_commit frozen in [0, interval) so unorm16 packing stays full precision; released carries drain age
+					state.released += frame_length;
+					if (state.released >= style.trail_time) {
+						tfx__swap_pop_trail_row(stage, &bucket, row);
+						continue;
+					}
+				}
+			}
+
+			tfxU32 gpu_style_slot = stage->trail_style_to_gpu_slot[style_slot];
+			if (gpu_style_slot == tfxINVALID || (stage->gpu_trail_styles[gpu_style_slot].sample_count_noise & 0x00FFFFFFu) != bucket.trail_points) {
+				//Search if another auto-sized trail_points variant for this style was already emitted
+				tfxU32 matched_slot = tfxINVALID;
+				if (gpu_style_slot != tfxINVALID) {
+					const tfx_gpu_ribbon_emitter_t candidate = tfx__build_gpu_trail_style_row(stage, style, bucket.trail_points, frame_length);
+					for (tfxU32 existing = 0u; existing != stage->gpu_trail_styles.current_size; ++existing) {
+						if (memcmp(&stage->gpu_trail_styles[existing], &candidate, sizeof(candidate)) == 0) {
+							matched_slot = existing;
+							break;
+						}
+					}
+				}
+				if (matched_slot != tfxINVALID) {
+					gpu_style_slot = matched_slot;
+				} else {
+					if (stage->gpu_trail_styles.current_size >= max_trail_styles) {
+						if (state.handle_slot != tfxINVALID) {
+							stage->active_trail_handles[state.handle_slot].dense_row = tfxINVALID;
+							stage->active_trail_handles[state.handle_slot].dormant = true;
+						}
+						tfx__swap_pop_trail_row(stage, &bucket, row);
+						continue;
+					}
+					const tfx_gpu_ribbon_emitter_t gpu_style = tfx__build_gpu_trail_style_row(stage, style, bucket.trail_points, frame_length);
+					const tfxU32 new_slot = stage->gpu_trail_styles.current_size;
+					stage->gpu_trail_styles.push_back_copy(gpu_style);
+					if (gpu_style_slot == tfxINVALID) {
+						stage->trail_style_to_gpu_slot[style_slot] = new_slot;
+					}
+					gpu_style_slot = new_slot;
+				}
+			}
+
+			tfxU32 animation_frame = 0u;
+			if ((style.flags & tfxTrailStyleFlags_has_source_ribbon) && style.source_ribbon) {
+				const tfx_common_state_properties_t &source_state = style.source_ribbon->state_properties;
+				if (source_state.end_frame > 0.f && source_state.image_frame_rate > 0.f) {
+					const float total_frames = source_state.end_frame + 1.f;
+					float frame = state.age * 0.001f * source_state.image_frame_rate;
+					frame = (source_state.shared_flags & tfxSharedEmitterPropertyFlags_play_once) ? tfx__Min(frame, source_state.end_frame) : fmodf(frame, total_frames);
+					if (source_state.shared_flags & tfxSharedEmitterPropertyFlags_reverse_animation) {
+						frame = tfx__Max(source_state.end_frame - frame, 0.f);
+					}
+					animation_frame = (tfxU32)frame;
+				}
+			}
+
+			const tfxU32 released_unorm = tfx__pack_ribbon_age(tfx__clamp_unit_float(state.released / style.trail_time)) & 0xFFFFu;
+			const tfxU32 width_half = tfx__pack_half_pair(0.f, state.width) & 0xFFFF0000u;
+			const tfxU32 quat_low = (state.newest & 0xFFFFu) | ((state.count & 0xFFFFu) << 16);
+			const float since_fraction = state.interval > 0.f ? (state.since_commit / state.interval) : 0.f;
+			const tfxU32 since_unorm = tfx__pack_ribbon_age(tfx__clamp_unit_float(since_fraction)) & 0xFFFFu;
+			const tfxU32 uv_phase_unorm = tfx__pack_ribbon_age(tfx__clamp_unit_float(state.uv_phase * 0.5f)) & 0xFFFFu;
+			const tfxU32 quat_high = since_unorm | (uv_phase_unorm << 16);
+			const tfxU32 gpu_flags = tfxTrailGPUFlags_active | (attached ? 0u : tfxTrailGPUFlags_detached);
+			const tfxU32 ramp_layer = tfx__stage_ramp_layer(stage, style.library, tfxColorRampLayer(style.ramp_id));
+			const tfxU32 ramp_row = tfxColorRampIndex(style.ramp_id);
+			const float clamped_intensity = tfx__Min(style.intensity * state.intensity, 128.f);
+
+			tfx_ribbon_t &ribbon = bucket.ribbons[row];
+			ribbon.position = state.previous_head_position;
+			ribbon.age_width = released_unorm | width_half;
+			ribbon.quaternion = (tfxU64)quat_low | ((tfxU64)quat_high << 32);
+			ribbon.start_index_flags = tfx__pack_ribbon_start_index_flags(row * bucket.trail_points, gpu_flags);
+			ribbon.emitter_index_phase_seed = gpu_style_slot & 0xFFFFu;
+			ribbon.texture_indexes = ((ramp_row & 0xFFu) << 24) | ((ramp_layer & 0xFFu) << 16) | (animation_frame & 0x1FFFu);
+			ribbon.intensity_gradient_map = tfx__pack16bit_sscaled(clamped_intensity, 1.f, 128.f);
+			ribbon.curved_alpha = tfx__pack16bit_sscaled(1.f, 1.f, 128.f);
+			ribbon.scale = tfx__pack_half_pair(state.scale, state.hue_turns);
+			row++;
+		}
+	}
 }
 
 tfx_version_t tfx_GetVersion() {

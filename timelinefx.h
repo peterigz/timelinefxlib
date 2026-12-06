@@ -84,6 +84,7 @@
 		-[Library_functions]			Functions for loading and accessing timelinefx libraries
 		-[Particle_Manager_functions]	Create and update functions for stages where the main work is done to update particles every frame
 		-[Global_forces]				Stage-level global force fields (wind, attract/repel, vortex, shockwave) updated in real time
+		-[Ribbon_trails]				Lightweight host ribbon trails and blade swipes (tfxTrailStyleID, tfxTrailID)
 		-[Animation_manager]			Animation manager functions for playing pre-recorded effect data
 		-[Effect_templates]				Functions for working with effect templates which help modify effects in the library without actually changing the base effect in the library.
 		-[Editing_graphs]				Functions to configure effect/emitter graphs
@@ -155,6 +156,8 @@ typedef uint64_t tfxU64;
 typedef int64_t tfxS64;
 typedef tfxU32 tfxEffectID;
 typedef tfxU32 tfxGlobalForceID;
+typedef tfxU32 tfxTrailStyleID;
+typedef tfxU32 tfxTrailID;
 typedef tfxU32 tfxAnimationID;
 typedef tfxU64 tfxSpawnLocationID;
 #define tfxINVALID_SPAWN_LOCATION 0xFFFFFFFFFFFFFFFFull
@@ -760,6 +763,65 @@ typedef struct tfx_global_force_info_s {
 	bool profile_is_bezier;				//False for linear from->to, true for cubic bezier. Default false
 } tfx_global_force_info_t;
 
+#define tfxTRAIL_MAX_COLOR_STOPS 8
+
+typedef enum {
+	tfxRibbonDispatchFlags_none  = 0,
+	tfxRibbonDispatchFlags_trail = 1 << 0,	//Dispatch with tfx_trail_compute instead of tfx_ribbon_compute
+} tfx_ribbon_dispatch_flag_bits;
+
+typedef tfxU32 tfxRibbonDispatchFlags;		//tfx_ribbon_dispatch_flag_bits
+
+typedef enum {
+	tfxTrailAngle_face_camera,
+	tfxTrailAngle_half_pipe,
+	tfxTrailAngle_blade,					//Direct hilt-to-tip width axis, no orthogonalisation against forward
+} tfx_trail_angle_type;
+
+typedef enum {
+	tfxTrailUV_stretch,						//Stretch over trail_time (or live span with overlength_follows_live)
+	tfxTrailUV_tile_by_time,				//Emit UV from head at uv_scale tiles per trail_time (ping-pong wrap)
+} tfx_trail_uv_type;
+
+typedef struct tfx_trail_color_stop_s {
+	float position;							//Normalised 0 (head) to 1 (tail)
+	float color[4];							//Linear RGBA (HDR RGB allowed; alpha 0 = additive glow, 1 = alpha blend)
+} tfx_trail_color_stop_t;
+
+typedef struct tfx_trail_style_info_s {
+	tfx_library library;					//Optional loaded library for shapes/ramps; NULL for built-in white standalone library
+	tfx_effect_descriptor source_ribbon;	//Optional ribbon descriptor inside library to copy graphs, shape, ramp and layer from
+	tfxU32 shape_index;						//Shape index inside library when source_ribbon is NULL. Default 0
+	float trail_time;						//Trail lifetime in milliseconds, clamped >= 1. Default 400
+	tfxU32 max_points;						//Power-of-two ring slots 8..256, or 0 for auto (up to 32 at 60 Hz). Default 0
+	tfxU32 segment_count;					//Rendered segments along the trail, 2..1024. Default 32
+	tfxU32 tessellation;					//Half-pipe cross-section subdivisions, 1..4 (forced to 1 otherwise). Default 1
+	tfx_trail_angle_type angle_type;		//Default tfxTrailAngle_face_camera
+	tfx_trail_uv_type uv_type;				//Default tfxTrailUV_stretch
+	bool overlength_follows_live;			//Remap over-length curves across current visible span [a0, a1]. Default false
+	float width;							//Default trail width (overridden by length(tip - hilt) for blade trails). Default 1
+	float intensity;						//Base intensity multiplier. Default 1
+	float uv_offset;						//Base UV offset along length. Default 0
+	float uv_scale;							//UV tiles along trail_time. Default 1
+	float uv_scroll;						//Continuous UV offset speed in tiles/sec (stretch mode). Default 0
+	float min_speed;						//Minimum movement speed in units/sec to keep emitting (0 = jitter epsilon only). Default 0
+	float full_width_speed;					//Speed in units/sec that reaches full width (0 = disabled, constant width). Default 0
+	float min_width_scale;					//Width multiplier at min_speed, 0..1, when full_width_speed > min_speed. Default 0
+	float stop_grace_time;					//Milliseconds below 0.8 * min_speed before auto-detaching. Default 35
+	float alpha_threshold;					//Cutout alpha threshold 0..1. Default 0.5
+	float roundness;						//Lit/half-pipe normal roundness 0..1. Default 0
+	tfxU32 layer;							//Stage render layer 0..63. Default 0
+	tfxU32 sort_key;						//Dispatch sort key. Default 0
+	float width_profile[4];					//{from, curve1, curve2, to}. Default {1, 1, 1, 1}
+	bool width_profile_is_bezier;			//Default false
+	float alpha_profile[4];					//Drives curved_alpha_overlength (sharpness 0). Default {1, 0, 0, 0}
+	bool alpha_profile_is_bezier;			//Default false
+	float intensity_profile[4];				//{from, curve1, curve2, to}. Default {1, 1, 1, 1}
+	bool intensity_profile_is_bezier;		//Default false
+	tfx_trail_color_stop_t color_stops[tfxTRAIL_MAX_COLOR_STOPS];
+	tfxU32 color_stop_count;				//0 = solid white ramp (1, 1, 1, 1). Default 0
+} tfx_trail_style_info_t;
+
 typedef struct tfx_ribbon_dispatch_s {
 	tfx_ribbon_bucket_t *ribbon_data;
 	tfxU32 index_offset;
@@ -777,7 +839,7 @@ typedef struct tfx_ribbon_dispatch_s {
 	tfxU32 layer;							//The layer of every ribbon emitter in this bucket. Draw it with your depth pipeline when tfx_GetLayerFlags says the layer writes depth
 	tfx_ribbon_bucket_globals_t *globals;	//This bucket's push constants, which tfx_GetRibbonDispatchGlobals returns
 	tfxU32 next_bucket;						//Where tfx_NextAnimationRibbonDispatch carries on from, unused for a stage
-	tfxU32 flags;							//Reserved for future dispatch flags, always 0 for path ribbons
+	tfxRibbonDispatchFlags flags;			//tfx_ribbon_dispatch_flag_bits, 0 for path ribbons
 } tfx_ribbon_dispatch_t;
 
 //Every instance on one layer with one sort key, see tfx_GetNextInstanceKeyRange. Both starts index the instance buffer you draw from
@@ -4091,6 +4153,181 @@ silent no-ops. Safe to call from the stage-driving thread while tfx_UpdateStage 
 * @param force_id        Handle returned by tfx_AddGlobalForce
 */
 tfxAPI void tfx_TriggerGlobalForce(tfx_stage stage, tfxGlobalForceID force_id);
+
+
+//--------------------------------
+//Ribbon_trails
+//--------------------------------
+
+/*
+Return a tfx_trail_style_info_t populated with default values (400 ms lifetime, 32 segments, camera-facing, stretch UVs,
+width 1, intensity 1, alpha fading linearly from 1 to 0, solid white ramp, stop_grace_time 35 ms). Safe to call from any thread.
+* @returns               Default-initialised tfx_trail_style_info_t
+*/
+tfxAPI tfx_trail_style_info_t tfx_CreateTrailStyleInfo(void);
+
+/*
+Create a reusable ribbon trail style owned by the current TimelineFX context. Pass info->library == NULL (and source_ribbon == NULL)
+to use the lazy standalone internal library (see tfx_GetTrailLibrary), or pass a loaded library and optional source_ribbon descriptor
+to borrow its shape, ramp, layer and over-length graphs. May bump tfx_GetGPUGraphLookupsVersion and the target library's color ramp
+version (and global layout if the standalone library is created for the first time). Not thread-safe with concurrent stage updates
+or library refreshes; call from the main thread when no conflicting update is running.
+* @param info            Style configuration, starting from tfx_CreateTrailStyleInfo()
+* @returns               Generational tfxTrailStyleID, or an invalid id on failure or when all 4095 style slots are full (check with tfx_TrailStyleIDIsValid)
+*/
+tfxAPI tfxTrailStyleID tfx_CreateTrailStyle(const tfx_trail_style_info_t *info);
+
+/*
+Free a trail style and recycle its slot, custom color ramp row and 25-row GPU graph lookup block. Stale handles are silent no-ops;
+malformed ids assert in debug builds. Not thread-safe with concurrent stage updates; call from the main thread.
+* @param style_id        Handle returned by tfx_CreateTrailStyle
+*/
+tfxAPI void tfx_FreeTrailStyle(tfxTrailStyleID style_id);
+
+/*
+Check whether a trail style handle is currently valid and occupied in the active TimelineFX context.
+* @param style_id        Handle returned by tfx_CreateTrailStyle
+* @returns               True if the id refers to a live trail style
+*/
+tfxAPI bool tfx_TrailStyleIDIsValid(tfxTrailStyleID style_id);
+
+/*
+Return the lazily allocated internal library backing standalone (library == NULL) trail styles, or NULL until the first standalone
+style is created. Single-library hosts (global_library_indexes == false) can upload its color ramp bitmaps and bind a 1x1 white
+RGBA8 texture to shape 0 via tfx_SetImagePointer / tfx_SetLibraryUVLookup / tfx_UpdateLibraryGPUImageData. Hosts with
+global_library_indexes == true pick it up automatically on tfx_UpdateGlobalGPUData(). Owned by TimelineFX and freed by
+tfx_EndTimelineFX; do not pass it to tfx_FreeLibrary. Pointer stays valid until tfx_EndTimelineFX.
+* @returns               Internal tfx_library handle, or NULL if no standalone trail style has been created yet
+*/
+tfxAPI tfx_library tfx_GetTrailLibrary(void);
+
+/*
+Remove all active and draining trails on a stage, refund their ribbon budget counts, and retire every existing tfxTrailID
+handle on that stage. Waits for any in-flight tfx_UpdateStage on the stage to finish before clearing.
+* @param stage           Handle to a valid tfx_stage
+*/
+tfxAPI void tfx_ClearTrails(tfx_stage stage);
+
+/*
+Create a point ribbon trail on a stage, seeded at position. Safe to call from the stage-driving thread while tfx_UpdateStage
+is in flight; applied at the next tfx_UpdateStage join point. Stays dormant (zero GPU budget) until movement exceeds min_speed.
+* @param stage           Handle to a valid tfx_stage
+* @param style_id        Valid handle returned by tfx_CreateTrailStyle
+* @param position        Initial world XYZ position in stage units
+* @returns               Generational tfxTrailID, or an invalid id on failure or when 65535 handles are active (check with tfx_TrailIDIsValid)
+*/
+tfxAPI tfxTrailID tfx_CreateTrail(tfx_stage stage, tfxTrailStyleID style_id, const float position[3]);
+
+/*
+Create a blade (sword swipe) ribbon trail on a stage from hilt and tip world positions (centre = midpoint, width = length(tip - hilt),
+directed axis = normalise(tip - hilt) with v = 0 at hilt and v = 1 at tip). Safe to call from the stage-driving thread while
+tfx_UpdateStage is in flight; applied at the next tfx_UpdateStage join point.
+* @param stage           Handle to a valid tfx_stage
+* @param style_id        Valid handle returned by tfx_CreateTrailStyle (use tfxTrailAngle_blade for direct blade edges)
+* @param hilt            Initial world XYZ position of the blade hilt
+* @param tip             Initial world XYZ position of the blade tip
+* @returns               Generational tfxTrailID, or an invalid id on failure (check with tfx_TrailIDIsValid)
+*/
+tfxAPI tfxTrailID tfx_CreateBladeTrail(tfx_stage stage, tfxTrailStyleID style_id, const float hilt[3], const float tip[3]);
+
+/*
+Move a point trail's head to a new world position. During multi-step updates, movement is spread evenly across steps.
+Stale handles are silent no-ops; malformed ids assert in debug builds. Safe to call while tfx_UpdateStage is in flight.
+* @param stage           Handle to a valid tfx_stage
+* @param trail_id        Handle returned by tfx_CreateTrail
+* @param position        Target world XYZ position in stage units
+*/
+tfxAPI void tfx_UpdateTrail(tfx_stage stage, tfxTrailID trail_id, const float position[3]);
+
+/*
+Move a blade trail's hilt and tip to new world positions. During multi-step updates, midpoint, width and directed axis
+are interpolated evenly across steps without flipping axis sign. Stale handles are silent no-ops; malformed ids assert
+in debug builds. Safe to call while tfx_UpdateStage is in flight.
+* @param stage           Handle to a valid tfx_stage
+* @param trail_id        Handle returned by tfx_CreateBladeTrail
+* @param hilt            Target world XYZ position of the blade hilt
+* @param tip             Target world XYZ position of the blade tip
+*/
+tfxAPI void tfx_UpdateBladeTrail(tfx_stage stage, tfxTrailID trail_id, const float hilt[3], const float tip[3]);
+
+/*
+Detach any currently active ring to drain out in place and re-seed the same trail handle at position without bridging a gap
+(e.g. on teleport). In multi-step updates the break applies only on the first step. Stale handles are silent no-ops; malformed
+ids assert in debug builds. Safe to call while tfx_UpdateStage is in flight.
+* @param stage           Handle to a valid tfx_stage
+* @param trail_id        Handle returned by tfx_CreateTrail
+* @param position        New world XYZ position in stage units
+*/
+tfxAPI void tfx_BreakTrail(tfx_stage stage, tfxTrailID trail_id, const float position[3]);
+
+/*
+Blade variant of tfx_BreakTrail: detaches any live ring to drain in place and re-seeds the handle at hilt and tip.
+Stale handles are silent no-ops; malformed ids assert in debug builds. Safe to call while tfx_UpdateStage is in flight.
+* @param stage           Handle to a valid tfx_stage
+* @param trail_id        Handle returned by tfx_CreateBladeTrail
+* @param hilt            New world XYZ position of the blade hilt
+* @param tip             New world XYZ position of the blade tip
+*/
+tfxAPI void tfx_BreakBladeTrail(tfx_stage stage, tfxTrailID trail_id, const float hilt[3], const float tip[3]);
+
+/*
+Release ownership of a trail, retiring its handle immediately while letting any active ring drain out over trail_time.
+Stale handles are silent no-ops; malformed ids assert in debug builds. Safe to call while tfx_UpdateStage is in flight.
+* @param stage           Handle to a valid tfx_stage
+* @param trail_id        Handle returned by tfx_CreateTrail or tfx_CreateBladeTrail
+*/
+tfxAPI void tfx_DetachTrail(tfx_stage stage, tfxTrailID trail_id);
+
+/*
+Retire a trail handle immediately and remove its active ring on the next tfx_UpdateStage without waiting for it to drain.
+Stale handles are silent no-ops; malformed ids assert in debug builds. Safe to call while tfx_UpdateStage is in flight.
+* @param stage           Handle to a valid tfx_stage
+* @param trail_id        Handle returned by tfx_CreateTrail or tfx_CreateBladeTrail
+*/
+tfxAPI void tfx_FreeTrail(tfx_stage stage, tfxTrailID trail_id);
+
+/*
+Check whether a trail id is structurally valid (not 0 or the invalid sentinel returned when creation fails).
+* @param trail_id        Handle returned by tfx_CreateTrail or tfx_CreateBladeTrail
+* @returns               True if the id is structurally valid
+*/
+tfxAPI bool tfx_TrailIDIsValid(tfxTrailID trail_id);
+
+/*
+Override the world-space width of a live point trail (clamped >= 0). Stale handles are silent no-ops; malformed ids assert
+in debug builds. Safe to call while tfx_UpdateStage is in flight.
+* @param stage           Handle to a valid tfx_stage
+* @param trail_id        Handle returned by tfx_CreateTrail
+* @param width           New width in stage units (>= 0)
+*/
+tfxAPI void tfx_SetTrailWidth(tfx_stage stage, tfxTrailID trail_id, float width);
+
+/*
+Set the per-trail intensity multiplier (multiplied with the style's base intensity, clamped >= 0). Stale handles are silent
+no-ops; malformed ids assert in debug builds. Safe to call while tfx_UpdateStage is in flight.
+* @param stage           Handle to a valid tfx_stage
+* @param trail_id        Handle returned by tfx_CreateTrail or tfx_CreateBladeTrail
+* @param intensity       Intensity multiplier (default 1.0)
+*/
+tfxAPI void tfx_SetTrailIntensity(tfx_stage stage, tfxTrailID trail_id, float intensity);
+
+/*
+Set the per-trail render-time hue shift in degrees (converted to turns and packed into tfx_ribbon_t::scale high 16 bits).
+Stale handles are silent no-ops; malformed ids assert in debug builds. Safe to call while tfx_UpdateStage is in flight.
+* @param stage           Handle to a valid tfx_stage
+* @param trail_id        Handle returned by tfx_CreateTrail or tfx_CreateBladeTrail
+* @param hue_degrees     Hue shift in degrees (default 0.0)
+*/
+tfxAPI void tfx_SetTrailHue(tfx_stage stage, tfxTrailID trail_id, float hue_degrees);
+
+/*
+Set the per-trail overall scale multiplier (clamped >= 0). Stale handles are silent no-ops; malformed ids assert in debug
+builds. Safe to call while tfx_UpdateStage is in flight.
+* @param stage           Handle to a valid tfx_stage
+* @param trail_id        Handle returned by tfx_CreateTrail or tfx_CreateBladeTrail
+* @param scale           Overall scale multiplier (default 1.0)
+*/
+tfxAPI void tfx_SetTrailScale(tfx_stage stage, tfxTrailID trail_id, float scale);
 
 
 //--------------------------------
