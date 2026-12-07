@@ -1143,6 +1143,10 @@ void tfx_store_ribbon_triangle(uint buffer_index, uint row, uint3 triangle) {
 	tfx_fixed_ribbon_index_output.Store3(row * 4, triangle);
 }
 
+void tfx_store_ribbon_index4(uint buffer_index, uint row, uint4 indices) {
+	tfx_fixed_ribbon_index_output.Store4(row * 4, indices);
+}
+
 uint tfx_load_offset(uint buffer_index, uint row) {
 	return tfx_fixed_offsets.Load<uint>(row * 4);
 }
@@ -1248,6 +1252,13 @@ TFX_BINDLESS_ACCESS void tfx_store_ribbon_triangle(uint buffer_index, uint row, 
 	tfx_ribbon_index_buffers[buffer_index][row] = triangle.x;
 	tfx_ribbon_index_buffers[buffer_index][row + 1] = triangle.y;
 	tfx_ribbon_index_buffers[buffer_index][row + 2] = triangle.z;
+}
+
+TFX_BINDLESS_ACCESS void tfx_store_ribbon_index4(uint buffer_index, uint row, uint4 indices) {
+	tfx_ribbon_index_buffers[buffer_index][row] = indices.x;
+	tfx_ribbon_index_buffers[buffer_index][row + 1] = indices.y;
+	tfx_ribbon_index_buffers[buffer_index][row + 2] = indices.z;
+	tfx_ribbon_index_buffers[buffer_index][row + 3] = indices.w;
 }
 
 TFX_BINDLESS_ACCESS uint tfx_load_offset(uint buffer_index, uint row) {
@@ -4892,9 +4903,9 @@ TFX_BINDLESS_ACCESS tfx_trail_style_frame tfx_load_trail_style(uint buffer_index
 }
 #endif
 
-struct tfx_trail_point {
+struct tfx_trail_raw_point {
 	float3 position;
-	float3 axis;
+	uint packed_axis;
 };
 
 struct tfx_trail_polyline {
@@ -4905,11 +4916,9 @@ struct tfx_trail_polyline {
 	uint first_committed;
 	uint total_points;
 	bool has_virtual_head;
-	bool is_blade;
 	float head_span;
 	float interval;
 	float3 head_position;
-	float3 head_axis;
 };
 
 //Mirrors tfx__nlerp_directed_axis: interpolates directed hilt-to-tip axes without a hemisphere sign flip
@@ -4928,57 +4937,67 @@ float3 tfx_nlerp_directed_axis(float3 first, float3 second, float factor) {
 	return float3(0.0, 1.0, 0.0);
 }
 
-//Centripetal knot interval sqrt(length(second - first)) without pow(0, 0.25) traps
-float tfx_catmull_rom_knot_delta(float3 first, float3 second) {
-	const float3 delta = second - first;
-	return max(sqrt(sqrt(max(dot(delta, delta), 0.0))), 1e-4);
+//Centripetal knot interval sqrt(length(delta)) clamped at 1e-4 without pow(0, 0.25) traps
+float tfx_catmull_rom_knot_delta(float3 delta) {
+	return sqrt(sqrt(max(dot(delta, delta), 1e-16)));
 }
 
-//Barry-Goldman centripetal Catmull-Rom evaluation (alpha = 0.5) on [point1, point2]
-float3 tfx_eval_centripetal_catmull_rom(float3 point0, float3 point1, float3 point2, float3 point3, float fraction) {
-	const float delta0 = tfx_catmull_rom_knot_delta(point0, point1);
-	const float delta1 = tfx_catmull_rom_knot_delta(point1, point2);
-	const float delta2 = tfx_catmull_rom_knot_delta(point2, point3);
+//Scalar-basis Barry-Goldman centripetal Catmull-Rom (alpha = 0.5) on [point1, point1 + d12] with optional exact analytical tangent dC/du.
+//Takes precomputed chord differences (d01, d12, d23) so callers reuse them for tangent fallbacks and speed-width without keeping point0..3 live.
+float3 tfx_eval_centripetal_catmull_rom(float3 point1, float3 d01, float3 d12, float3 d23, float fraction, bool need_tangent, out float3 out_tangent) {
+	const float delta0 = tfx_catmull_rom_knot_delta(d01);
+	const float delta1 = tfx_catmull_rom_knot_delta(d12);
+	const float delta2 = tfx_catmull_rom_knot_delta(d23);
 
-	const float knot0 = 0.0;
-	const float knot1 = delta0;
-	const float knot2 = knot1 + delta1;
-	const float knot3 = knot2 + delta2;
-	const float parameter = lerp(knot1, knot2, fraction);
+	const float r0 = delta1 / delta0;
+	const float r2 = delta1 / delta2;
+	const float dw1 = delta1 / (delta0 + delta1);
+	const float dw2 = delta1 / (delta1 + delta2);
 
-	const float3 level_a1 = ((knot1 - parameter) * point0 + (parameter - knot0) * point1) / delta0;
-	const float3 level_a2 = ((knot2 - parameter) * point1 + (parameter - knot1) * point2) / delta1;
-	const float3 level_a3 = ((knot3 - parameter) * point2 + (parameter - knot2) * point3) / delta2;
+	const float one_minus_u = 1.0 - fraction;
+	const float w1 = (delta0 + fraction * delta1) / (delta0 + delta1);
+	const float w2 = fraction * dw2;
 
-	const float3 level_b1 = ((knot2 - parameter) * level_a1 + (parameter - knot0) * level_a2) / (knot2 - knot0);
-	const float3 level_b2 = ((knot3 - parameter) * level_a2 + (parameter - knot1) * level_a3) / (knot3 - knot1);
+	const float b1_0 = -(1.0 - w1) * (fraction * r0);
+	const float b1_2 = w1 * fraction;
+	const float b2_1 = (1.0 - w2) * one_minus_u;
+	const float b2_3 = -w2 * (one_minus_u * r2);
+	const float b2_2 = 1.0 - b2_1 - b2_3;
 
-	return ((knot2 - parameter) * level_b1 + (parameter - knot1) * level_b2) / delta1;
+	const float c0 = one_minus_u * b1_0;
+	const float c2 = one_minus_u * b1_2 + fraction * b2_2;
+	const float c3 = fraction * b2_3;
+
+	if (need_tangent) {
+		const float db1_0 = (dw1 * fraction - (1.0 - w1)) * r0;
+		const float db1_2 = dw1 * fraction + w1;
+		const float db2_1 = -dw2 * one_minus_u - (1.0 - w2);
+		const float db2_3 = (w2 - dw2 * one_minus_u) * r2;
+		const float db2_2 = -db2_1 - db2_3;
+
+		const float dc0 = one_minus_u * db1_0 - b1_0;
+		const float dc2 = one_minus_u * db1_2 - b1_2 + fraction * db2_2 + b2_2;
+		const float dc3 = fraction * db2_3 + b2_3;
+		out_tangent = (-dc0) * d01 + (dc2 + dc3) * d12 + dc3 * d23;
+	} else {
+		out_tangent = float3(0.0, 0.0, 0.0);
+	}
+	return point1 + (-c0) * d01 + (c2 + c3) * d12 + c3 * d23;
 }
 
-tfx_trail_point tfx_load_trail_point(tfx_trail_polyline polyline, uint virtual_index) {
-	tfx_trail_point result;
+tfx_trail_raw_point tfx_load_trail_raw_point(tfx_trail_polyline polyline, uint virtual_index) {
+	tfx_trail_raw_point result;
 	if (polyline.has_virtual_head && virtual_index == 0u) {
 		result.position = polyline.head_position;
-		result.axis = polyline.head_axis;
+		result.packed_axis = 0u;
 		return result;
 	}
 	const uint committed_offset = polyline.has_virtual_head ? (virtual_index - 1u) : virtual_index;
 	const uint ring_slot = (polyline.newest - (polyline.first_committed + committed_offset)) & polyline.ring_mask;
 	const uint4 row = tfx_load_ribbon_segment_row(polyline.segments_index, polyline.base_segment_index + ring_slot);
 	result.position = asfloat(row.xyz);
-	result.axis = polyline.is_blade ? tfx_unpack_octahedral_normal(row.w) : float3(0.0, 1.0, 0.0);
+	result.packed_axis = row.w;
 	return result;
-}
-
-float3 tfx_load_trail_position(tfx_trail_polyline polyline, uint virtual_index) {
-	if (polyline.has_virtual_head && virtual_index == 0u) {
-		return polyline.head_position;
-	}
-	const uint committed_offset = polyline.has_virtual_head ? (virtual_index - 1u) : virtual_index;
-	const uint ring_slot = (polyline.newest - (polyline.first_committed + committed_offset)) & polyline.ring_mask;
-	const uint4 row = tfx_load_ribbon_segment_row(polyline.segments_index, polyline.base_segment_index + ring_slot);
-	return asfloat(row.xyz);
 }
 
 //Maps an age measured backward from virtual point 0 onto span (span_index, span_index + 1) and local_fraction in [0, 1]
@@ -4996,383 +5015,471 @@ float tfx_resolve_trail_span(tfx_trail_polyline polyline, float local_age, out u
 	return saturate(steps - float(step));
 }
 
-float3 tfx_sample_trail_position(tfx_trail_polyline polyline, float local_age) {
-	uint first_index;
-	const float local_fraction = tfx_resolve_trail_span(polyline, local_age, first_index);
-	const uint second_index = first_index + 1u;
-	const float3 point1 = tfx_load_trail_position(polyline, first_index);
-	const float3 point2 = tfx_load_trail_position(polyline, second_index);
-	if (polyline.total_points < 3u) {
-		return lerp(point1, point2, local_fraction);
+float tfx_trail_edge_speed(float3 center_delta, float3 first_axis, float3 second_axis, float half_width, float inverse_delta_seconds, bool is_blade) {
+	float distance_squared = dot(center_delta, center_delta);
+	if (is_blade) {
+		//max(|c - a|^2, |c + a|^2) == |c|^2 + |a|^2 + 2 * |dot(c, a)|
+		const float3 axis_delta = (second_axis - first_axis) * half_width;
+		distance_squared += dot(axis_delta, axis_delta) + 2.0 * abs(dot(center_delta, axis_delta));
 	}
-	const float3 point0 = first_index > 0u ? tfx_load_trail_position(polyline, first_index - 1u) : (point1 + (point1 - point2));
-	const float3 point3 = (second_index + 1u) < polyline.total_points ? tfx_load_trail_position(polyline, second_index + 1u) : (point2 + (point2 - point1));
-	return tfx_eval_centripetal_catmull_rom(point0, point1, point2, point3, local_fraction);
+	return sqrt(distance_squared) * inverse_delta_seconds;
 }
 
-float tfx_trail_edge_speed(float3 first_position, float3 first_axis, float3 second_position, float3 second_axis, float half_width, float delta_seconds, bool is_blade) {
-	if (is_blade) {
-		const float3 hilt_delta = (second_position - second_axis * half_width) - (first_position - first_axis * half_width);
-		const float3 tip_delta = (second_position + second_axis * half_width) - (first_position + first_axis * half_width);
-		return sqrt(max(dot(hilt_delta, hilt_delta), dot(tip_delta, tip_delta))) / delta_seconds;
-	}
-	return length(second_position - first_position) / delta_seconds;
+//tfx_pack_octahedral_normal divides by L1 norm directly, so orthogonal unit face_normal/right need no rsqrt normalize
+uint tfx_pack_bent_trail_normal(float3 face_normal, float3 right, float angle) {
+	float bend_sin;
+	float bend_cos;
+	sincos(angle, bend_sin, bend_cos);
+	return tfx_pack_octahedral_normal(face_normal * bend_cos + right * bend_sin);
 }
+
+//16 KB SoA workgroup staging (256 segments x 64 bytes, within WebGPU's 16 KB workgroup storage minimum) so all 256 threads expand and write vertices in 100% coalesced bursts with 1 barrier and zero LDS bank conflicts
+groupshared uint4 tfx_trail_lds_position_width[tfx_ribbon_group_size];
+groupshared uint4 tfx_trail_lds_right_meta[tfx_ribbon_group_size];
+groupshared uint4 tfx_trail_lds_normal_bulge[tfx_ribbon_group_size];
+groupshared uint4 tfx_trail_lds_uv_ribbon_flat[tfx_ribbon_group_size];
 
 void tfx_build_trail_segment(tfx_ribbon_bucket_globals push, uint global_index) {
-	if (global_index >= push.segment_count * push.ribbon_count || push.tessellation == 0 || push.segment_count < 2) return;
+	const bool valid_dispatch = push.tessellation != 0u && push.segment_count >= 2u && push.ribbon_count != 0u;
+	const uint total_segments = push.segment_count * push.ribbon_count;
+	const uint vertices_per_segment = (push.tessellation + 1u) * 2u;
+	const uint side_stride = push.tessellation + 1u;
+	const uint group_base = global_index & ~(tfx_ribbon_group_size - 1u);
+	const uint local_lane = global_index & (tfx_ribbon_group_size - 1u);
 
-	const uint local_ribbon_index = global_index / push.segment_count;
-	const uint global_ribbon_index = local_ribbon_index + push.ribbon_offset;
-	const uint local_segment_index = global_index % push.segment_count;
-	const bool has_next = local_segment_index < push.segment_count - 1u;
-	const bool has_previous = local_segment_index > 0u;
-	const float inverse_segment_span = 1.0 / float(push.segment_count - 1u);
-	const float segment_fraction = float(local_segment_index) * inverse_segment_span;
+	if (valid_dispatch && global_index < total_segments) {
+		const uint local_ribbon_index = global_index / push.segment_count;
+		const uint global_ribbon_index = local_ribbon_index + push.ribbon_offset;
+		const uint local_segment_index = global_index - local_ribbon_index * push.segment_count;
+		const float inverse_segment_span = 1.0 / float(push.segment_count - 1u);
+		const float segment_fraction = float(local_segment_index) * inverse_segment_span;
 
-	const tfx_ribbon ribbon = tfx_load_ribbon(push.ribbons_index, global_ribbon_index);
-	const uint style_index = (ribbon.emitter_index_phase_seed & 0xFFFFu) + push.emitter_offset;
-	const tfx_trail_style_frame style = tfx_load_trail_style(push.emitters_index, style_index);
+		const tfx_ribbon ribbon = tfx_load_ribbon(push.ribbons_index, global_ribbon_index);
+		const uint style_index = (ribbon.emitter_index_phase_seed & 0xFFFFu) + push.emitter_offset;
+		const tfx_trail_style_frame style = tfx_load_trail_style(push.emitters_index, style_index);
 
-	const float trail_time = max(style.trail_time, 1.0);
-	const uint trail_points = style.sample_count_noise & 0xFFFFFFu;
-	const uint style_flags = style.sample_count_noise >> 24;
-	const uint ring_mask = max(trail_points, 1u) - 1u;
-	const float interval = trail_time / float(max(int(trail_points) - 2, 1));
+		const float trail_time = max(style.trail_time, 1.0);
+		const float inverse_trail_time = 1.0 / trail_time;
+		const uint trail_points = style.sample_count_noise & 0xFFFFFFu;
+		const uint style_flags = style.sample_count_noise >> 24;
+		const uint ring_mask = max(trail_points, 1u) - 1u;
+		const float interval = trail_time / float(max(int(trail_points) - 2, 1));
 
-	const float release_fraction = float(ribbon.age_width & 0xFFFFu) * (1.0 / 65535.0);
-	const float released = release_fraction * trail_time;
-	const float base_width = tfx_half_to_float(ribbon.age_width >> 16);
-	const float overall_scale = tfx_half_to_float(ribbon.scale & 0xFFFFu);
+		const uint ribbon_age_width = ribbon.age_width;
+		const uint ribbon_scale_packed = ribbon.scale;
+		const uint newest = ribbon.quaternion.x & 0xFFFFu;
+		const uint count = ribbon.quaternion.x >> 16;
+		const float since_commit = float(ribbon.quaternion.y & 0xFFFFu) * (1.0 / 65535.0) * interval;
+		const float uv_phase = float(ribbon.quaternion.y >> 16) * (2.0 / 65535.0);
 
-	const uint newest = ribbon.quaternion.x & 0xFFFFu;
-	const uint count = ribbon.quaternion.x >> 16;
-	const float since_commit = float(ribbon.quaternion.y & 0xFFFFu) * (1.0 / 65535.0) * interval;
-	const float uv_phase = float(ribbon.quaternion.y >> 16) * (2.0 / 65535.0);
+		const uint trail_flags = ribbon.start_index_flags >> tfx_ribbon_flags_shift;
+		const bool trail_active = (trail_flags & tfx_trail_flag_active) != 0u;
+		const bool detached = (trail_flags & tfx_trail_flag_detached) != 0u;
+		const uint base_segment_index = push.segment_offset + (ribbon.start_index_flags & tfx_ribbon_start_index_mask);
 
-	const uint trail_flags = ribbon.start_index_flags >> tfx_ribbon_flags_shift;
-	const bool trail_active = (trail_flags & tfx_trail_flag_active) != 0u;
-	const bool detached = (trail_flags & tfx_trail_flag_detached) != 0u;
-	const uint base_segment_index = push.segment_offset + (ribbon.start_index_flags & tfx_ribbon_start_index_mask);
+		const uint angle_type = style.angle_type & 0xFFu;
+		const bool half_pipe = angle_type == tfx_angle_type_half_pipe;
+		const bool is_blade = (style_flags & tfx_trail_style_blade) != 0u || angle_type == tfx_angle_type_fixed_angle;
+		const bool by_length = (style_flags & tfx_trail_style_by_length) != 0u;
+		const bool tile_uv = (style_flags & tfx_trail_style_tile_uv) != 0u;
+		const bool use_library_uv_graphs = (style_flags & tfx_trail_style_use_library_uv_graphs) != 0u;
 
-	const uint angle_type = style.angle_type & 0xFFu;
-	const bool half_pipe = angle_type == tfx_angle_type_half_pipe;
-	const bool is_blade = (style_flags & tfx_trail_style_blade) != 0u || angle_type == tfx_angle_type_fixed_angle;
-	const bool by_length = (style_flags & tfx_trail_style_by_length) != 0u;
-	const bool tile_uv = (style_flags & tfx_trail_style_tile_uv) != 0u;
-	const bool use_library_uv_graphs = (style_flags & tfx_trail_style_use_library_uv_graphs) != 0u;
+		const uint lighting = style.angle_type >> 8;
+		const bool lit = (lighting & tfx_lighting_unlit_layer) == 0u;
+		const uint roundness_byte = (lighting >> 8) & 0xFFu;
 
-	const uint lighting = style.angle_type >> 8;
-	const bool lit = (lighting & tfx_lighting_unlit_layer) == 0u;
-	const float roundness = float((lighting >> 8) & 0xFFu) * (1.0 / 255.0);
-	const float quarter_turn = tfx_two_pi * 0.25;
+		//Slot (newest + 1) holds the current live head (or final head on detach). Load unconditionally so every lane in a wave stays coherent.
+		const uint live_slot = (newest + 1u) & ring_mask;
+		const uint4 live_row = tfx_load_ribbon_segment_row(push.ribbon_segments_index, base_segment_index + live_slot);
+		const float3 live_position = asfloat(live_row.xyz);
 
-	//Slot (newest + 1) holds the current live head (or final head on detach)
-	const uint live_slot = (newest + 1u) & ring_mask;
-	const uint4 live_row = tfx_load_ribbon_segment_row(push.ribbon_segments_index, base_segment_index + live_slot);
-	const float3 live_position = asfloat(live_row.xyz);
-	const float3 live_axis = is_blade ? tfx_unpack_octahedral_normal(live_row.w) : float3(0.0, 1.0, 0.0);
+		const float shift = (1.0 - push.lerp) * style.frame_length;
+		const bool speed_width_enabled = style.inverse_speed_range > 0.0;
+		const bool can_use_frame_speed = !detached && style.frame_length > 1e-4;
+		float3 head_position = live_position;
+		float3 head_axis = float3(0.0, 1.0, 0.0);
+		float frame_speed = 0.0;
+		float head_render_age = 0.0;
+		float head_span = since_commit;
+		float age_start = 0.0;
+		float oldest_age = 0.0;
+		uint first_committed = 0u;
 
-	const float shift = (1.0 - push.lerp) * style.frame_length;
-	float3 head_position = live_position;
-	float3 head_axis = live_axis;
-	float head_render_age = 0.0;
-	float head_span = since_commit;
-	float age_start = 0.0;
-	float oldest_age = 0.0;
-	uint first_committed = 0u;
-
-	if (detached) {
-		//since_commit stays frozen in [0, interval) after detach; add released so short trails drain over full trail_time
-		head_render_age = released - shift;
-		age_start = max(head_render_age, 0.0);
-		oldest_age = released + since_commit + float(max(int(count) - 1, 0)) * interval - shift;
-	} else {
-		head_position = lerp(ribbon.position, live_position, push.lerp);
-		oldest_age = since_commit + float(max(int(count) - 1, 0)) * interval - shift;
-		if (shift <= since_commit) {
-			first_committed = 0u;
-			head_span = since_commit - shift;
-			if (is_blade && count > 0u) {
-				const float3 newest_axis = tfx_unpack_octahedral_normal(tfx_load_ribbon_segment_frame(push.ribbon_segments_index, base_segment_index + (newest & ring_mask)));
-				const float axis_fraction = since_commit > 1e-5 ? saturate(1.0 - shift / since_commit) : 1.0;
-				head_axis = tfx_nlerp_directed_axis(newest_axis, live_axis, axis_fraction);
+		if (detached) {
+			//since_commit stays frozen in [0, interval) after detach; add released so short trails drain over full trail_time
+			const float released = float(ribbon_age_width & 0xFFFFu) * (1.0 / 65535.0) * trail_time;
+			head_render_age = released - shift;
+			age_start = max(head_render_age, 0.0);
+			oldest_age = released + since_commit + float(max(int(count) - 1, 0)) * interval - shift;
+			if (is_blade) {
+				head_axis = tfx_unpack_octahedral_normal(live_row.w);
 			}
 		} else {
-			//Skip commits written after render time (tick_end - shift) so lerp stays monotonic across tick boundaries
-			first_committed = uint((shift - since_commit) / interval) + 1u;
-			head_span = since_commit + float(first_committed) * interval - shift;
-			if (is_blade && first_committed < count) {
-				const uint older_slot = (newest - first_committed) & ring_mask;
-				const uint newer_slot = (newest - (first_committed - 1u)) & ring_mask;
-				const float3 older_axis = tfx_unpack_octahedral_normal(tfx_load_ribbon_segment_frame(push.ribbon_segments_index, base_segment_index + older_slot));
-				const float3 newer_axis = tfx_unpack_octahedral_normal(tfx_load_ribbon_segment_frame(push.ribbon_segments_index, base_segment_index + newer_slot));
-				head_axis = tfx_nlerp_directed_axis(older_axis, newer_axis, saturate(head_span / interval));
+			const float3 frame_delta = live_position - ribbon.position;
+			head_position = ribbon.position + frame_delta * push.lerp;
+			if (speed_width_enabled && can_use_frame_speed) {
+				frame_speed = length(frame_delta) * (1000.0 / style.frame_length);
 			}
-		}
-	}
-
-	const float age_end = min(trail_time, oldest_age);
-	const uint committed_count = count > first_committed ? (count - first_committed) : 0u;
-	const bool has_virtual_head = head_span > 1e-5;
-	const uint total_points = committed_count + (has_virtual_head ? 1u : 0u);
-	const bool collapsed = !trail_active || count == 0u || trail_points < 2u || first_committed >= count || age_end <= age_start || total_points < 2u;
-
-	float3 current_position = head_position;
-	float3 right = float3(0.0, 0.0, 0.0);
-	float3 face_normal = float3(0.0, 0.0, 1.0);
-	float ribbon_lerp = 0.0;
-	float width = 0.0;
-	float2 uv_offset_scale = float2(0.0, 0.0);
-
-	if (!collapsed) {
-		tfx_trail_polyline polyline;
-		polyline.segments_index = push.ribbon_segments_index;
-		polyline.base_segment_index = base_segment_index;
-		polyline.newest = newest;
-		polyline.ring_mask = ring_mask;
-		polyline.first_committed = first_committed;
-		polyline.total_points = total_points;
-		polyline.has_virtual_head = has_virtual_head;
-		polyline.is_blade = is_blade;
-		polyline.head_span = head_span;
-		polyline.interval = interval;
-		polyline.head_position = head_position;
-		polyline.head_axis = head_axis;
-
-		const float segment_age = lerp(age_start, age_end, segment_fraction);
-		const float local_age = segment_age - head_render_age;
-		ribbon_lerp = by_length ? segment_fraction : saturate(segment_age / trail_time);
-
-		uint first_index;
-		const float local_fraction = tfx_resolve_trail_span(polyline, local_age, first_index);
-		const uint second_index = first_index + 1u;
-		const bool has_previous_point = first_index > 0u;
-		const bool has_next_point = (second_index + 1u) < total_points;
-
-		const tfx_trail_point point1 = tfx_load_trail_point(polyline, first_index);
-		const tfx_trail_point point2 = tfx_load_trail_point(polyline, second_index);
-		tfx_trail_point point0;
-		if (has_previous_point) {
-			point0 = tfx_load_trail_point(polyline, first_index - 1u);
-		} else {
-			point0.position = point1.position + (point1.position - point2.position);
-			point0.axis = point1.axis;
-		}
-		tfx_trail_point point3;
-		if (has_next_point) {
-			point3 = tfx_load_trail_point(polyline, second_index + 1u);
-		} else {
-			point3.position = point2.position + (point2.position - point1.position);
-			point3.axis = point2.axis;
-		}
-
-		if (total_points >= 3u) {
-			current_position = tfx_eval_centripetal_catmull_rom(point0.position, point1.position, point2.position, point3.position, local_fraction);
-		} else {
-			current_position = lerp(point1.position, point2.position, local_fraction);
-		}
-
-		float3 forward = float3(0.0, 0.0, 1.0);
-		bool degenerate_tangent = false;
-		if (!is_blade || lit || half_pipe) {
-			const float span_start = (has_virtual_head && first_index == 0u)
-				? 0.0
-				: (has_virtual_head ? (head_span + float(first_index - 1u) * interval) : (float(first_index) * interval));
-			const float span_duration = (has_virtual_head && first_index == 0u) ? head_span : interval;
-			const float inverse_span_duration = 1.0 / max(span_duration, 1e-6);
-
-			bool found_tangent = false;
-			if (has_next) {
-				const float next_local_age = lerp(age_start, age_end, float(local_segment_index + 1u) * inverse_segment_span) - head_render_age;
-				float3 next_position;
-				if (next_local_age <= span_start + span_duration) {
-					const float next_fraction = saturate((next_local_age - span_start) * inverse_span_duration);
-					next_position = total_points >= 3u
-						? tfx_eval_centripetal_catmull_rom(point0.position, point1.position, point2.position, point3.position, next_fraction)
-						: lerp(point1.position, point2.position, next_fraction);
-				} else {
-					next_position = tfx_sample_trail_position(polyline, next_local_age);
+			oldest_age = since_commit + float(max(int(count) - 1, 0)) * interval - shift;
+			if (shift <= since_commit) {
+				first_committed = 0u;
+				head_span = since_commit - shift;
+				if (is_blade && count > 0u) {
+					const float3 live_axis = tfx_unpack_octahedral_normal(live_row.w);
+					const float3 newest_axis = tfx_unpack_octahedral_normal(tfx_load_ribbon_segment_frame(push.ribbon_segments_index, base_segment_index + (newest & ring_mask)));
+					const float axis_fraction = since_commit > 1e-5 ? saturate(1.0 - shift / since_commit) : 1.0;
+					head_axis = tfx_nlerp_directed_axis(newest_axis, live_axis, axis_fraction);
 				}
-				const float3 next_delta = next_position - current_position;
-				const float next_length_squared = dot(next_delta, next_delta);
-				if (next_length_squared > style.min_segment_length_squared) {
-					forward = next_delta * rsqrt(next_length_squared);
-					found_tangent = true;
-				}
-			}
-			if (!found_tangent && has_previous) {
-				const float previous_local_age = lerp(age_start, age_end, float(local_segment_index - 1u) * inverse_segment_span) - head_render_age;
-				float3 previous_position;
-				if (previous_local_age >= span_start) {
-					const float previous_fraction = saturate((previous_local_age - span_start) * inverse_span_duration);
-					previous_position = total_points >= 3u
-						? tfx_eval_centripetal_catmull_rom(point0.position, point1.position, point2.position, point3.position, previous_fraction)
-						: lerp(point1.position, point2.position, previous_fraction);
-				} else {
-					previous_position = tfx_sample_trail_position(polyline, previous_local_age);
-				}
-				const float3 previous_delta = current_position - previous_position;
-				const float previous_length_squared = dot(previous_delta, previous_delta);
-				if (previous_length_squared > style.min_segment_length_squared) {
-					forward = previous_delta * rsqrt(previous_length_squared);
-					found_tangent = true;
-				}
-			}
-			degenerate_tangent = !found_tangent;
-		}
-
-		if (is_blade) {
-			//Blade trails use the directed hilt-to-tip axis verbatim with no orthogonalisation against forward
-			right = tfx_nlerp_directed_axis(point1.axis, point2.axis, local_fraction);
-		} else if (!degenerate_tangent) {
-			const float3 to_camera = tfx_safe_normalize(push.camera_position.xyz - current_position);
-			const float3 half_vector = tfx_safe_normalize(to_camera + forward);
-			const float3 raw_right = cross(forward, half_vector);
-			const float right_length_squared = dot(raw_right, raw_right);
-			if (right_length_squared > 1e-12) {
-				right = raw_right * rsqrt(right_length_squared);
 			} else {
-				const float3 fallback_up = abs(forward.y) < 0.9 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
-				right = tfx_safe_normalize(cross(forward, fallback_up));
+				//Skip commits written after render time (tick_end - shift) so lerp stays monotonic across tick boundaries
+				first_committed = uint((shift - since_commit) / interval) + 1u;
+				head_span = since_commit + float(first_committed) * interval - shift;
+				if (is_blade && first_committed < count) {
+					const uint older_slot = (newest - first_committed) & ring_mask;
+					const uint newer_slot = (newest - (first_committed - 1u)) & ring_mask;
+					const float3 older_axis = tfx_unpack_octahedral_normal(tfx_load_ribbon_segment_frame(push.ribbon_segments_index, base_segment_index + older_slot));
+					const float3 newer_axis = tfx_unpack_octahedral_normal(tfx_load_ribbon_segment_frame(push.ribbon_segments_index, base_segment_index + newer_slot));
+					head_axis = tfx_nlerp_directed_axis(older_axis, newer_axis, saturate(head_span / interval));
+				}
 			}
 		}
 
-		if (half_pipe || lit) {
-			const float3 raw_normal = cross(right, forward);
-			const float normal_length_squared = dot(raw_normal, raw_normal);
-			if (normal_length_squared > 1e-12) {
-				face_normal = raw_normal * rsqrt(normal_length_squared);
-				face_normal *= dot(face_normal, push.camera_position.xyz - current_position) < 0.0 ? -1.0 : 1.0;
+		const float age_end = min(trail_time, oldest_age);
+		const uint committed_count = count > first_committed ? (count - first_committed) : 0u;
+		const bool has_virtual_head = head_span > 1e-5;
+		const uint total_points = committed_count + (has_virtual_head ? 1u : 0u);
+		const bool collapsed = !trail_active || count == 0u || trail_points < 2u || first_committed >= count || age_end <= age_start || total_points < 2u;
+
+		float3 current_position = head_position;
+		float3 right = float3(0.0, 0.0, 0.0);
+		float3 face_normal = float3(0.0, 0.0, 1.0);
+		float2 uv_offset_scale = float2(0.0, 0.0);
+		float width = 0.0;
+		float ribbon_lerp = 0.0;
+
+		if (!collapsed) {
+			tfx_trail_polyline polyline;
+			polyline.segments_index = push.ribbon_segments_index;
+			polyline.base_segment_index = base_segment_index;
+			polyline.newest = newest;
+			polyline.ring_mask = ring_mask;
+			polyline.first_committed = first_committed;
+			polyline.total_points = total_points;
+			polyline.has_virtual_head = has_virtual_head;
+			polyline.head_span = head_span;
+			polyline.interval = interval;
+			polyline.head_position = head_position;
+
+			const float segment_age = lerp(age_start, age_end, segment_fraction);
+			const float local_age = segment_age - head_render_age;
+			ribbon_lerp = by_length ? segment_fraction : saturate(segment_age * inverse_trail_time);
+
+			uint first_index;
+			const float local_fraction = tfx_resolve_trail_span(polyline, local_age, first_index);
+			const uint second_index = first_index + 1u;
+			const bool has_previous_point = first_index > 0u;
+			const bool has_next_point = (second_index + 1u) < total_points;
+			const bool head_is_point1 = has_virtual_head && first_index == 0u;
+			const bool head_is_point0 = has_virtual_head && first_index == 1u;
+
+			const tfx_trail_raw_point point1 = tfx_load_trail_raw_point(polyline, first_index);
+			const tfx_trail_raw_point point2 = tfx_load_trail_raw_point(polyline, second_index);
+			const float3 d12 = point2.position - point1.position;
+			float3 d01 = d12;
+			uint packed_axis0 = point1.packed_axis;
+			if (has_previous_point) {
+				const tfx_trail_raw_point point0 = tfx_load_trail_raw_point(polyline, first_index - 1u);
+				d01 = point1.position - point0.position;
+				packed_axis0 = point0.packed_axis;
+			}
+			float3 d23 = d12;
+			uint packed_axis3 = point2.packed_axis;
+			if (has_next_point) {
+				const tfx_trail_raw_point point3 = tfx_load_trail_raw_point(polyline, second_index + 1u);
+				d23 = point3.position - point2.position;
+				packed_axis3 = point3.packed_axis;
+			}
+
+			const bool need_tangent = !is_blade || lit || half_pipe;
+			float3 raw_tangent;
+			if (total_points >= 3u) {
+				current_position = tfx_eval_centripetal_catmull_rom(point1.position, d01, d12, d23, local_fraction, need_tangent, raw_tangent);
 			} else {
-				face_normal = tfx_safe_normalize(push.camera_position.xyz - current_position);
+				current_position = point1.position + d12 * local_fraction;
+				raw_tangent = d12;
 			}
-		}
 
-		float speed_width_scale = 1.0;
-		if (style.inverse_speed_range > 0.0) {
-			//Average adjacent segment speeds at knots point1 and point2 so 180-degree reversals never pinch to zero
-			const float half_width = base_width * 0.5;
-			const float interval_seconds = max(interval * 0.001, 1e-6);
-			const float head_seconds = max(head_span * 0.001, 1e-6);
-			const bool short_head = has_virtual_head && head_span < 0.25 * interval;
-			const bool can_use_frame_speed = !detached && style.frame_length > 1e-4;
-			const float fallback_head_speed = can_use_frame_speed
-				? (length(live_position - ribbon.position) / (style.frame_length * 0.001))
-				: 0.0;
-
-			float speed_12;
-			if (has_virtual_head && first_index == 0u) {
-				if (short_head) {
-					if ((is_blade || !can_use_frame_speed) && has_next_point) {
-						speed_12 = tfx_trail_edge_speed(point2.position, point2.axis, point3.position, point3.axis, half_width, interval_seconds, is_blade);
-					} else if (can_use_frame_speed) {
-						speed_12 = fallback_head_speed;
+			float3 forward = float3(0.0, 0.0, 1.0);
+			bool degenerate_tangent = false;
+			if (need_tangent) {
+				const float tangent_length_squared = dot(raw_tangent, raw_tangent);
+				if (tangent_length_squared > style.min_segment_length_squared) {
+					forward = raw_tangent * rsqrt(tangent_length_squared);
+				} else {
+					const float3 forward_fallback = d12 + d23;
+					const float forward_fallback_sq = dot(forward_fallback, forward_fallback);
+					if (forward_fallback_sq > style.min_segment_length_squared) {
+						forward = forward_fallback * rsqrt(forward_fallback_sq);
 					} else {
-						speed_12 = tfx_trail_edge_speed(point1.position, point1.axis, point2.position, point2.axis, half_width, head_seconds, is_blade);
+						const float3 back_fallback = d01 + d12;
+						const float back_fallback_sq = dot(back_fallback, back_fallback);
+						if (back_fallback_sq > style.min_segment_length_squared) {
+							forward = back_fallback * rsqrt(back_fallback_sq);
+						} else {
+							degenerate_tangent = true;
+						}
+					}
+				}
+			}
+
+			//Finish all reads of chord deltas and head_axis right here so their VGPRs die before graph sampling and stores
+			float3 point1_axis = float3(0.0, 1.0, 0.0);
+			float3 point2_axis = float3(0.0, 1.0, 0.0);
+			if (is_blade) {
+				//Blade trails use the directed hilt-to-tip axis verbatim with no orthogonalisation against forward
+				point1_axis = head_is_point1 ? head_axis : tfx_unpack_octahedral_normal(point1.packed_axis);
+				point2_axis = tfx_unpack_octahedral_normal(point2.packed_axis);
+				right = tfx_nlerp_directed_axis(point1_axis, point2_axis, local_fraction);
+			}
+
+			const float base_width = tfx_half_to_float(ribbon_age_width >> 16);
+			float speed_width_scale = 1.0;
+			if (speed_width_enabled) {
+				//Average adjacent segment speeds at knots point1 and point2 so 180-degree reversals never pinch to zero
+				const float half_width = base_width * 0.5;
+				const float inverse_interval_seconds = 1000.0 / max(interval, 1e-3);
+				const float inverse_head_seconds = 1000.0 / max(head_span, 1e-3);
+				const bool short_head = has_virtual_head && head_span < 0.25 * interval;
+				const float3 point0_axis = (is_blade && has_previous_point)
+					? (head_is_point0 ? head_axis : tfx_unpack_octahedral_normal(packed_axis0))
+					: point1_axis;
+				const float3 point3_axis = (is_blade && has_next_point)
+					? tfx_unpack_octahedral_normal(packed_axis3)
+					: point2_axis;
+
+				float speed_12;
+				if (head_is_point1) {
+					if (short_head) {
+						if ((is_blade || !can_use_frame_speed) && has_next_point) {
+							speed_12 = tfx_trail_edge_speed(d23, point2_axis, point3_axis, half_width, inverse_interval_seconds, is_blade);
+						} else if (can_use_frame_speed) {
+							speed_12 = frame_speed;
+						} else {
+							speed_12 = tfx_trail_edge_speed(d12, point1_axis, point2_axis, half_width, inverse_head_seconds, is_blade);
+						}
+					} else {
+						speed_12 = tfx_trail_edge_speed(d12, point1_axis, point2_axis, half_width, inverse_head_seconds, is_blade);
 					}
 				} else {
-					speed_12 = tfx_trail_edge_speed(point1.position, point1.axis, point2.position, point2.axis, half_width, head_seconds, is_blade);
+					speed_12 = tfx_trail_edge_speed(d12, point1_axis, point2_axis, half_width, inverse_interval_seconds, is_blade);
 				}
-			} else {
-				speed_12 = tfx_trail_edge_speed(point1.position, point1.axis, point2.position, point2.axis, half_width, interval_seconds, is_blade);
+
+				float knot1_speed = speed_12;
+				if (has_previous_point) {
+					float speed_01;
+					if (head_is_point0) {
+						speed_01 = short_head
+							? ((is_blade || !can_use_frame_speed) ? speed_12 : frame_speed)
+							: tfx_trail_edge_speed(d01, point0_axis, point1_axis, half_width, inverse_head_seconds, is_blade);
+					} else {
+						speed_01 = tfx_trail_edge_speed(d01, point0_axis, point1_axis, half_width, inverse_interval_seconds, is_blade);
+					}
+					knot1_speed = 0.5 * (speed_01 + speed_12);
+				}
+
+				float knot2_speed = speed_12;
+				if (has_next_point) {
+					const float speed_23 = tfx_trail_edge_speed(d23, point2_axis, point3_axis, half_width, inverse_interval_seconds, is_blade);
+					knot2_speed = 0.5 * (speed_12 + speed_23);
+				}
+
+				const float local_speed = lerp(knot1_speed, knot2_speed, local_fraction);
+				speed_width_scale = lerp(style.min_width_scale, 1.0, saturate((local_speed - style.min_speed) * style.inverse_speed_range));
 			}
 
-			float knot1_speed = speed_12;
-			if (has_previous_point) {
-				float speed_01;
-				if (has_virtual_head && first_index == 1u) {
-					speed_01 = short_head
-						? ((is_blade || !can_use_frame_speed) ? speed_12 : fallback_head_speed)
-						: tfx_trail_edge_speed(point0.position, point0.axis, point1.position, point1.axis, half_width, head_seconds, is_blade);
+			const float3 to_camera_raw = push.camera_position.xyz - current_position;
+			if (!is_blade && !degenerate_tangent) {
+				const float3 raw_right = cross(forward, to_camera_raw);
+				const float right_length_squared = dot(raw_right, raw_right);
+				const float to_camera_length_squared = dot(to_camera_raw, to_camera_raw);
+				if (right_length_squared > 1e-12 * to_camera_length_squared) {
+					right = raw_right * rsqrt(right_length_squared);
 				} else {
-					speed_01 = tfx_trail_edge_speed(point0.position, point0.axis, point1.position, point1.axis, half_width, interval_seconds, is_blade);
+					const float3 fallback_up = abs(forward.y) < 0.9 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+					right = tfx_safe_normalize(cross(forward, fallback_up));
 				}
-				knot1_speed = 0.5 * (speed_01 + speed_12);
 			}
 
-			float knot2_speed = speed_12;
-			if (has_next_point) {
-				const float speed_23 = tfx_trail_edge_speed(point2.position, point2.axis, point3.position, point3.axis, half_width, interval_seconds, is_blade);
-				knot2_speed = 0.5 * (speed_12 + speed_23);
+			if (half_pipe || lit) {
+				const float3 raw_normal = cross(right, forward);
+				const float normal_length_squared = dot(raw_normal, raw_normal);
+				if (normal_length_squared > 1e-12) {
+					face_normal = raw_normal * rsqrt(normal_length_squared);
+					face_normal *= dot(face_normal, to_camera_raw) < 0.0 ? -1.0 : 1.0;
+				} else {
+					face_normal = tfx_safe_normalize(to_camera_raw);
+				}
 			}
 
-			const float local_speed = lerp(knot1_speed, knot2_speed, local_fraction);
-			speed_width_scale = lerp(style.min_width_scale, 1.0, saturate((local_speed - style.min_speed) * style.inverse_speed_range));
+			const float release_fraction = float(ribbon_age_width & 0xFFFFu) * (1.0 / 65535.0);
+			if (is_blade || !degenerate_tangent) {
+				const float overall_scale = tfx_half_to_float(ribbon_scale_packed & 0xFFFFu);
+				const float width_overlength = tfx_ribbon_emitter_graph(push.graphs_index, style.lookup_offset, tfx_ribbon_graph_width_overlength, ribbon_lerp);
+				const float width_overtime = use_library_uv_graphs
+					? tfx_ribbon_emitter_graph(push.graphs_index, style.lookup_offset, tfx_ribbon_graph_width, release_fraction)
+					: 1.0;
+				width = base_width * speed_width_scale * width_overlength * width_overtime * overall_scale;
+			}
+
+			if (tile_uv) {
+				//Back-date uv_phase by shift so tiled textures stay locked in world space across sub-frame render interpolation
+				const float coord = uv_phase - ((segment_age + shift) * inverse_trail_time) * style.uv_scale + style.uv_offset;
+				uv_offset_scale = float2(coord, 0.0);
+			} else if (use_library_uv_graphs) {
+				const float library_offset = tfx_ribbon_emitter_graph(push.graphs_index, style.lookup_offset, tfx_ribbon_graph_uv_offset_y, release_fraction);
+				const float library_scale = tfx_ribbon_emitter_graph(push.graphs_index, style.lookup_offset, tfx_ribbon_graph_uv_scale_y, release_fraction);
+				uv_offset_scale = float2(library_offset + style.uv_offset + uv_phase, library_scale * style.uv_scale);
+			} else {
+				uv_offset_scale = float2(style.uv_offset + uv_phase, style.uv_scale);
+			}
 		}
 
-		if (is_blade || !degenerate_tangent) {
-			const float width_overlength = tfx_ribbon_emitter_graph(push.graphs_index, style.lookup_offset, tfx_ribbon_graph_width_overlength, ribbon_lerp);
-			const float width_overtime = use_library_uv_graphs
-				? tfx_ribbon_emitter_graph(push.graphs_index, style.lookup_offset, tfx_ribbon_graph_width, release_fraction)
-				: 1.0;
-			width = base_width * speed_width_scale * width_overlength * width_overtime * overall_scale;
-		}
+		const uint ribbon_lerp_packed = uint(clamp(ribbon_lerp, 0.0, 1.0) * 2047.0);
+		const bool draw_half_pipe = half_pipe && !collapsed;
+		const bool draw_lit = lit && !collapsed;
+		const bool bent_lit_normals = draw_lit && roundness_byte != 0u;
+		const uint flat_normal = (draw_lit && !bent_lit_normals) ? tfx_pack_octahedral_normal(face_normal) : 0u;
+		const float half_width = 0.5 * width;
+		const uint packed_meta = ribbon_lerp_packed | (roundness_byte << 11) | (draw_half_pipe ? (1u << 19) : 0u) | (bent_lit_normals ? (1u << 20) : 0u);
 
-		if (tile_uv) {
-			//Back-date uv_phase by shift so tiled textures stay locked in world space across sub-frame render interpolation
-			const float coord = uv_phase - ((segment_age + shift) / trail_time) * style.uv_scale + style.uv_offset;
-			uv_offset_scale = float2(coord, 0.0);
-		} else if (use_library_uv_graphs) {
-			const float library_offset = tfx_ribbon_emitter_graph(push.graphs_index, style.lookup_offset, tfx_ribbon_graph_uv_offset_y, release_fraction);
-			const float library_scale = tfx_ribbon_emitter_graph(push.graphs_index, style.lookup_offset, tfx_ribbon_graph_uv_scale_y, release_fraction);
-			uv_offset_scale = float2(library_offset + style.uv_offset + uv_phase, library_scale * style.uv_scale);
-		} else {
-			uv_offset_scale = float2(style.uv_offset + uv_phase, style.uv_scale);
+		tfx_trail_lds_position_width[local_lane] = uint4(asuint(current_position.x), asuint(current_position.y), asuint(current_position.z), asuint(half_width));
+		tfx_trail_lds_right_meta[local_lane] = uint4(asuint(right.x), asuint(right.y), asuint(right.z), packed_meta);
+		tfx_trail_lds_uv_ribbon_flat[local_lane] = uint4(asuint(uv_offset_scale.x), asuint(uv_offset_scale.y), global_ribbon_index, flat_normal);
+		if (draw_half_pipe || bent_lit_normals) {
+			const float bulge = draw_half_pipe ? abs(half_width) * (float(roundness_byte) * (1.0 / 255.0)) : 0.0;
+			tfx_trail_lds_normal_bulge[local_lane] = uint4(asuint(face_normal.x), asuint(face_normal.y), asuint(face_normal.z), asuint(bulge));
 		}
 	}
 
-	const uint ribbon_lerp_packed = uint(clamp(ribbon_lerp, 0.0, 1.0) * 2047.0);
-	tfx_ribbon_vertex_row vertex;
-	vertex.uv_offset_scale = uv_offset_scale;
-	vertex.ribbon_index = global_ribbon_index;
-	vertex.normal = 0u;
+	GroupMemoryBarrierWithGroupSync();
+	if (!valid_dispatch) return;
 
-	const float bulge = half_pipe ? abs(width) * 0.5 * roundness : 0.0;
-	const float3 bend_right = width < 0.0 ? -right : right;
+	//All 256 threads expand vertices in parallel and write in 100% unit-stride coalesced global bursts
+	const uint valid_group_threads = total_segments > group_base ? min(tfx_ribbon_group_size, total_segments - group_base) : 0u;
+	const uint total_group_verts = valid_group_threads * vertices_per_segment;
+	const uint dst_vert_base = group_base * vertices_per_segment + push.vertex_offset;
+	const float quarter_turn = tfx_two_pi * 0.25;
+	const float inverse_tessellation = 1.0 / float(push.tessellation);
+	const uint step_lanes = tfx_ribbon_group_size / vertices_per_segment;
+	const uint step_rem = tfx_ribbon_group_size - step_lanes * vertices_per_segment;
+	uint lane = local_lane / vertices_per_segment;
+	uint slot = local_lane - lane * vertices_per_segment;
 
-	const uint vertices_per_segment = (push.tessellation + 1u) * 2u;
-	const uint vertex_base_index = local_ribbon_index * push.segment_count * vertices_per_segment + local_segment_index * vertices_per_segment + push.vertex_offset;
-	for (uint tessellation_step = 0u; tessellation_step <= push.tessellation; tessellation_step++) {
-		const float step_fraction = float(tessellation_step) / float(push.tessellation);
+	for (uint vert = local_lane; vert < total_group_verts; vert += tfx_ribbon_group_size) {
+		const uint4 pos_width = tfx_trail_lds_position_width[lane];
+		const uint4 right_meta = tfx_trail_lds_right_meta[lane];
+		const uint4 uv_ribbon_flat = tfx_trail_lds_uv_ribbon_flat[lane];
+
+		const float3 v_position = asfloat(pos_width.xyz);
+		const float v_half_width = asfloat(pos_width.w);
+		const float3 v_right = asfloat(right_meta.xyz);
+		const uint v_meta = right_meta.w;
+		const uint v_ribbon_lerp_packed = v_meta & 0x7FFu;
+		const bool v_draw_half_pipe = (v_meta & (1u << 19)) != 0u;
+		const bool v_bent_lit_normals = (v_meta & (1u << 20)) != 0u;
+
+		const bool is_side1 = slot >= side_stride;
+		const uint tessellation_step = is_side1 ? (slot - side_stride) : slot;
+		const float step_fraction = float(tessellation_step) * inverse_tessellation;
 		const float angle = lerp(quarter_turn, 0.0, step_fraction);
-		float2 across = float2(1.0 - step_fraction, step_fraction);
-		float2 depth_offset = float2(0.0, 0.0);
-		if (half_pipe) {
-			float angle_sin;
-			float angle_cos;
-			sincos(angle, angle_sin, angle_cos);
-			across = float2(angle_sin, angle_cos);
-			depth_offset = float2(angle_cos, angle_sin) * bulge;
-		}
-		vertex.position = current_position + right * (across.x * 0.5 * width) + face_normal * depth_offset.x;
-		vertex.segment_index = tfx_pack_segment_data(ribbon_lerp_packed, push.tessellation, tessellation_step, 0u);
-		if (lit) {
-			vertex.normal = tfx_bent_ribbon_normal(face_normal, bend_right, angle * roundness);
-		}
-		tfx_store_ribbon_vertex(push.vertexes_index, vertex_base_index + tessellation_step, vertex);
 
-		vertex.position = current_position - right * (across.y * 0.5 * width) + face_normal * depth_offset.y;
-		vertex.segment_index = tfx_pack_segment_data(ribbon_lerp_packed, push.tessellation, tessellation_step, 1u);
-		if (lit) {
-			vertex.normal = tfx_bent_ribbon_normal(face_normal, bend_right, (angle - quarter_turn) * roundness);
+		float signed_across = is_side1 ? (-step_fraction) : (1.0 - step_fraction);
+		float3 v_face_normal = float3(0.0, 0.0, 1.0);
+		float depth_offset = 0.0;
+		uint v_normal = uv_ribbon_flat.w;
+
+		if (v_draw_half_pipe || v_bent_lit_normals) {
+			const uint4 normal_bulge = tfx_trail_lds_normal_bulge[lane];
+			v_face_normal = asfloat(normal_bulge.xyz);
+			if (v_draw_half_pipe) {
+				float angle_sin;
+				float angle_cos;
+				sincos(angle, angle_sin, angle_cos);
+				signed_across = is_side1 ? (-angle_cos) : angle_sin;
+				depth_offset = (is_side1 ? angle_sin : angle_cos) * asfloat(normal_bulge.w);
+			}
+			if (v_bent_lit_normals) {
+				const float v_roundness = float((v_meta >> 11) & 0xFFu) * (1.0 / 255.0);
+				const float3 v_bend_right = v_half_width < 0.0 ? -v_right : v_right;
+				const float bend_angle = (is_side1 ? (angle - quarter_turn) : angle) * v_roundness;
+				v_normal = tfx_pack_bent_trail_normal(v_face_normal, v_bend_right, bend_angle);
+			}
 		}
-		tfx_store_ribbon_vertex(push.vertexes_index, vertex_base_index + push.tessellation + 1u + tessellation_step, vertex);
+
+		tfx_ribbon_vertex_row out_vertex;
+		out_vertex.position = v_position + v_right * (signed_across * v_half_width);
+		if (v_draw_half_pipe) {
+			out_vertex.position += v_face_normal * depth_offset;
+		}
+		out_vertex.segment_index = tfx_pack_segment_data(v_ribbon_lerp_packed, push.tessellation, tessellation_step, is_side1 ? 1u : 0u);
+		out_vertex.uv_offset_scale = asfloat(uv_ribbon_flat.xy);
+		out_vertex.ribbon_index = uv_ribbon_flat.z;
+		out_vertex.normal = v_normal;
+		tfx_store_ribbon_vertex(push.vertexes_index, dst_vert_base + vert, out_vertex);
+
+		lane += step_lanes;
+		slot += step_rem;
+		if (slot >= vertices_per_segment) {
+			slot -= vertices_per_segment;
+			lane += 1u;
+		}
 	}
 
-	if (has_next) {
-		const uint indexes_per_segment = push.tessellation * 12u;
-		const uint indexes_per_ribbon = push.segment_count * indexes_per_segment - indexes_per_segment;
-		const uint index_base = push.index_offset + local_ribbon_index * indexes_per_ribbon + local_segment_index * indexes_per_segment;
-		const uint next_base_vertex = vertex_base_index + vertices_per_segment;
-		for (uint quad = 0u; quad < push.tessellation; quad++) {
-			const uint quad_index = index_base + quad * 12u;
-			const uint4 first_side = uint4(vertex_base_index + quad, vertex_base_index + quad + 1u, next_base_vertex + quad, next_base_vertex + quad + 1u);
-			const uint4 second_side = first_side + push.tessellation + 1u;
-			tfx_store_ribbon_triangle(push.indexes_index, quad_index, first_side.xyz);
-			tfx_store_ribbon_triangle(push.indexes_index, quad_index + 3u, first_side.zyw);
-			tfx_store_ribbon_triangle(push.indexes_index, quad_index + 6u, second_side.xyz);
-			tfx_store_ribbon_triangle(push.indexes_index, quad_index + 9u, second_side.zyw);
+	//Write index quads in unit-stride 16-byte coalesced uint4 bursts across the 256-thread workgroup with zero in-loop variable divides
+	const uint v4_per_seg = push.tessellation * 3u;
+	const uint v4_per_ribbon = (push.segment_count - 1u) * v4_per_seg;
+	const uint total_v4s = push.ribbon_count * v4_per_ribbon;
+	const uint group_v4_base = group_base * v4_per_seg;
+	const uint seg_q = tfx_ribbon_group_size / v4_per_seg;
+	const uint seg_r = tfx_ribbon_group_size - seg_q * v4_per_seg;
+	const uint rib_q = tfx_ribbon_group_size / v4_per_ribbon;
+	const uint rib_r = tfx_ribbon_group_size - rib_q * v4_per_ribbon;
+	uint v4_index = group_v4_base + local_lane;
+	uint seg_linear = v4_index / v4_per_seg;
+	uint rem_seg = v4_index - seg_linear * v4_per_seg;
+	uint rib = v4_index / v4_per_ribbon;
+	uint rem_rib = v4_index - rib * v4_per_ribbon;
+
+	for (uint pass = 0u; pass < v4_per_seg; pass++) {
+		if (v4_index >= total_v4s) {
+			break;
+		}
+		const uint quad = rem_seg / 3u;
+		const uint part = rem_seg - quad * 3u;
+		const uint a = (seg_linear + rib) * vertices_per_segment + push.vertex_offset + quad;
+		const uint b = a + vertices_per_segment;
+		uint4 indices;
+		if (part == 0u) {
+			indices = uint4(a, a + 1u, b, b);
+		} else if (part == 1u) {
+			indices = uint4(a + 1u, b + 1u, a + side_stride, a + side_stride + 1u);
+		} else {
+			indices = uint4(b + side_stride, b + side_stride, a + side_stride + 1u, b + side_stride + 1u);
+		}
+		tfx_store_ribbon_index4(push.indexes_index, push.index_offset + v4_index * 4u, indices);
+
+		v4_index += tfx_ribbon_group_size;
+		seg_linear += seg_q;
+		rem_seg += seg_r;
+		if (rem_seg >= v4_per_seg) {
+			rem_seg -= v4_per_seg;
+			seg_linear += 1u;
+		}
+		rib += rib_q;
+		rem_rib += rib_r;
+		if (rem_rib >= v4_per_ribbon) {
+			rem_rib -= v4_per_ribbon;
+			rib += 1u;
 		}
 	}
 }

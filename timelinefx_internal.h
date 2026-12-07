@@ -6324,28 +6324,28 @@ typedef enum {
 	tfxTrailRequestFlags_queued   = 1 << 7,			//Already present in stage->dirty_trail_slots
 } tfx_trail_request_flag_bits;
 
-//CPU trail state parallel to tfx_trail_bucket_t::ribbons
+//CPU trail state parallel to tfx_trail_bucket_t::ribbons (64 bytes: one cache line)
 typedef struct tfx_trail_state_s {
 	tfxU32 handle_slot;								//Index into stage->active_trail_handles, tfxINVALID once detached
 	tfxTrailStyleID style_id;
-	tfxU32 newest;									//Ring slot of newest committed point; live head is (newest + 1) & (P - 1)
-	tfxU32 count;									//Committed points, 0..P-1
+	tfxU16 newest;									//Ring slot of newest committed point; live head is (newest + 1) & (P - 1)
+	tfxU16 count;									//Committed points, 0..P-1
+	tfxU32 flags;									//tfx_trail_state_flag_bits
 	float since_commit;								//Milliseconds since newest commit
 	float interval;									//Milliseconds between commits: trail_time / (P - 2)
-	float released;									//Milliseconds since detach, 0 while attached
-	float age;										//Milliseconds since ring creation (drives uv_scroll and animation frame)
+	union {
+		float idle_time;							//Milliseconds continuously below stop_speed while attached
+		float released;								//Milliseconds since detach (0 while attached)
+	};
+	float age;										//Milliseconds since ring creation (drives animation frame)
 	float uv_phase;									//Tile-by-time UV phase kept in [0, 2) for ping-pong wrap
-	float idle_time;								//Milliseconds continuously below stop_speed while attached
 	float width;									//Current width (or blade length)
 	float intensity;								//Multiplier, default 1.0
 	float hue_turns;								//Hue shift in turns, default 0.0
 	float scale;									//Overall scale multiplier, default 1.0
-	tfx_vec3_t live_head_position;
-	tfx_vec3_t live_head_axis;						//Unpacked unit hilt->tip vector for blade trails
 	tfx_vec3_t previous_head_position;
-	tfx_vec3_t previous_head_axis;
-	tfxU32 flags;									//tfx_trail_state_flag_bits
 } tfx_trail_state_t;
+tfx__static_assert(sizeof(tfx_trail_state_t) == 64);
 
 //Dense swap-popped trail bucket; plain vectors avoid tfx_soa_buffer_t self-pointer relocation hazards
 typedef struct tfx_trail_bucket_s {
@@ -6354,10 +6354,29 @@ typedef struct tfx_trail_bucket_s {
 	tfxU32 trail_points;							//Power-of-two ring slots per trail, 8..256
 	tfxU32 sort_key;
 	tfxU32 layer;
+	tfxU32 detached_count;							//Number of detached rows currently draining in this bucket
+	tfxTrailStyleID single_style_id;				//Common style_id when all rows share one style, tfxINVALID when empty or mixed
+	tfxU32 gpu_style_slot;							//Resolved stage->gpu_trail_styles slot for the current tick's fused single-style path
 	tfx_vector_t<tfx_ribbon_t> ribbons;
 	tfx_vector_t<tfx_trail_state_t> states;
 	tfx_vector_t<tfx_ribbon_segment_t> segments;
 } tfx_trail_bucket_t;
+
+//Per-tick Pass 1 + Pass 2 cache indexed by style pool slot to avoid touching large tfx_trail_style_t rows per trail
+typedef struct tfx_trail_style_tick_cache_s {
+	tfxTrailStyleID style_id;						//tfxINVALID until validated and populated this tick
+	tfxU32 gpu_style_slot;							//Index in stage->gpu_trail_styles, tfxINVALID until a live row needs it
+	tfxU32 trail_points;							//Bucket ring size that gpu_style_slot was built for
+	tfxU32 ramp_index_bits;							//((ramp_row & 0xFF) << 24) | ((ramp_layer & 0xFF) << 16)
+	float trail_time;
+	float inverse_trail_time;
+	float intensity;
+	float uv_delta;									//Per-tick uv_phase delta (0 when UV does not advance)
+	float wake_distance_squared;					//Squared movement threshold to wake from dormancy
+	float stop_distance_squared;					//Squared movement threshold to start idle grace / detach
+	float effective_grace;							//stop_grace_time when min_speed > 0, else 0
+	tfxU32 flags;									//Bit 0: blade angle type, Bit 1: animated source_ribbon
+} tfx_trail_style_tick_cache_t;
 
 //Main-thread pending trail request slot, applied by tfx__apply_trails at the tfx_UpdateStage join point
 typedef struct tfx_trail_request_s {
@@ -6376,11 +6395,10 @@ typedef struct tfx_trail_request_s {
 	bool width_overridden;
 } tfx_trail_request_t;
 
-//Update-thread active trail handle entry parallel to stage->requested_trails
+//Update-thread active trail handle entry parallel to stage->requested_trails; hot non-blade fields packed into the first 64 bytes
 typedef struct tfx_trail_handle_entry_s {
-	tfxKey bucket_key;
+	tfxU32 bucket_index;							//Index into stage->trail_buckets.data, tfxINVALID while dormant or unoccupied
 	tfxU32 dense_row;								//Index into bucket->ribbons/states, tfxINVALID while dormant or unoccupied
-	tfxU32 generation;
 	tfxTrailStyleID style_id;
 	bool occupied;
 	bool dormant;
@@ -6388,17 +6406,18 @@ typedef struct tfx_trail_handle_entry_s {
 	bool pending_break;								//Honoured only on the first step of a multi-step update
 	bool has_target;								//True while spreading movement toward target_* across steps_remaining
 	tfx_vec3_t last_position;
-	tfx_vec3_t last_axis;
-	float last_width;
-	tfx_vec3_t break_position;
-	tfx_vec3_t break_axis;
-	float break_width;
 	tfx_vec3_t target_position;
-	tfx_vec3_t target_axis;
+	float last_width;
 	float target_width;
 	float intensity;
 	float hue_turns;
 	float scale;
+	tfxU32 generation;
+	tfx_vec3_t last_axis;
+	tfx_vec3_t target_axis;
+	tfx_vec3_t break_position;
+	tfx_vec3_t break_axis;
+	float break_width;
 } tfx_trail_handle_entry_t;
 
 
@@ -7103,17 +7122,20 @@ typedef struct tfx_stage_s {
 	//Stage lightweight ribbon trails: main thread writes requested_trails, tfx__apply_trails snapshots at the update join point
 	tfx_storage_map_t<tfx_trail_bucket_t> trail_buckets;
 	tfx_vector_t<tfx_gpu_ribbon_emitter_t> gpu_trail_styles;
-	tfx_vector_t<tfxU32> trail_style_to_gpu_slot;
+	tfx_vector_t<tfx_trail_style_tick_cache_t> trail_style_cache;
 	tfx_vector_t<tfx_trail_request_t> requested_trails;
 	tfx_vector_t<tfxU32> dirty_trail_slots;			//Slots modified since last tfx__apply_trails
 	tfx_vector_t<tfxU32> free_trail_slots;
 	tfx_vector_t<tfxU32> pending_free_trail_slots;	//Retired slots waiting for tfx__apply_trails before reuse
 	tfx_vector_t<tfxU32> trail_generations;
 	tfx_vector_t<tfx_trail_handle_entry_t> active_trail_handles;
+	tfx_vector_t<tfx_size> active_trail_handle_bits;	//Bitset of handles that are attached, have a pending target, or have a pending break
+	tfx_vector_t<tfx_size> deferred_trail_handle_bits;	//Bitset of handles deferred by parallel Pass 1 for serial wake/break/detach/free
 	tfxU32 active_trail_handle_count;				//Occupied entries in active_trail_handles (attached + dormant)
 	tfxU32 active_trail_count;						//Total live trail rows across trail_buckets (attached + draining)
 	bool trails_dirty;
 	bool trail_dispatch_phase;
+	bool has_pending_trail_breaks;
 } tfx_stage_t;
 #endif
 
@@ -7415,7 +7437,7 @@ tfxINTERNAL inline tfxU32 tfx__sanitize_trail_points(tfxU32 max_points, float tr
 	const float wanted = (trail_time / step) + 2.f;
 	return wanted > 16.f ? 32u : 16u;
 }
-tfxINTERNAL tfx_trail_bucket_t *tfx__get_or_create_trail_bucket(tfx_stage stage, tfxU32 segment_count, tfxU32 tessellation, tfxU32 trail_points, tfxU32 sort_key, tfxU32 layer);
+tfxINTERNAL tfx_trail_bucket_t *tfx__get_or_create_trail_bucket(tfx_stage stage, tfxU32 segment_count, tfxU32 tessellation, tfxU32 trail_points, tfxU32 sort_key, tfxU32 layer, tfxU32 *out_bucket_index);
 tfxINTERNAL tfxU32 tfx__grab_trail_row(tfx_stage stage, tfx_trail_bucket_t *bucket, tfxTrailStyleID style_id, tfxU32 handle_slot);
 tfxINTERNAL void tfx__swap_pop_trail_row(tfx_stage stage, tfx_trail_bucket_t *bucket, tfxU32 row);
 tfxINTERNAL void tfx__clear_trails(tfx_stage stage, bool free_buckets);
