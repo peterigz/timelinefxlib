@@ -380,6 +380,7 @@ bool tfx_impl_sdlgpu_Init(tfx_impl_sdlgpu_t *renderer, SDL_GPUDevice *device, SD
 	}
 	renderer->particle_kernel = tfx_impl_sdlgpu__create_compute_pipeline(device, shader_folder, "simulate_particles", 2, 2, 256);
 	renderer->ribbon_compute_pipeline = tfx_impl_sdlgpu__create_compute_pipeline(device, shader_folder, "tfx_ribbon_compute", 4, 2, TFX_IMPL_SDLGPU_RIBBON_GROUP_SIZE);
+	renderer->trail_compute_pipeline = tfx_impl_sdlgpu__create_compute_pipeline(device, shader_folder, "tfx_trail_compute", 4, 2, TFX_IMPL_SDLGPU_RIBBON_GROUP_SIZE);
 	renderer->sprite_playback_pipeline = tfx_impl_sdlgpu__create_compute_pipeline(device, shader_folder, "tfx_sprite_playback", 4, 1, 128);
 	renderer->ribbon_playback_pipeline = tfx_impl_sdlgpu__create_compute_pipeline(device, shader_folder, "tfx_ribbon_playback", 4, 1, 128);
 
@@ -398,7 +399,7 @@ bool tfx_impl_sdlgpu_Init(tfx_impl_sdlgpu_t *renderer, SDL_GPUDevice *device, SD
 	sampler_info.max_lod = 0.f;
 	renderer->color_ramp_sampler = SDL_CreateGPUSampler(device, &sampler_info);
 
-	if (!pipelines_created || !renderer->baked_billboard_pipeline || !renderer->particle_kernel || !renderer->ribbon_compute_pipeline
+	if (!pipelines_created || !renderer->baked_billboard_pipeline || !renderer->particle_kernel || !renderer->ribbon_compute_pipeline || !renderer->trail_compute_pipeline
 		|| !renderer->sprite_playback_pipeline || !renderer->ribbon_playback_pipeline || !renderer->atlas_sampler || !renderer->color_ramp_sampler) {
 		tfx_Print("Could not create the TimelineFX pipelines and samplers");
 		return false;
@@ -876,8 +877,15 @@ static void tfx_impl_sdlgpu__build_ribbon_geometry(tfx_impl_sdlgpu_t *renderer, 
 	SDL_BindGPUComputeStorageBuffers(compute_pass, 0, reads, 4);
 
 	//One dispatch per bucket, each with the bucket's own globals
+	bool bound_trail = false;
 	tfx_ribbon_dispatch_t dispatch = tfx_impl_sdlgpu__create_ribbon_dispatch(set);
 	while (tfx_impl_sdlgpu__next_ribbon_dispatch(set, &dispatch)) {
+		bool is_trail = (dispatch.flags & tfxRibbonDispatchFlags_trail) != 0;
+		if (is_trail != bound_trail) {
+			bound_trail = is_trail;
+			SDL_BindGPUComputePipeline(compute_pass, is_trail ? renderer->trail_compute_pipeline : renderer->ribbon_compute_pipeline);
+			SDL_BindGPUComputeStorageBuffers(compute_pass, 0, reads, 4);
+		}
 		tfx_ribbon_bucket_globals_t *globals = tfx_GetRibbonDispatchGlobals(&dispatch);
 		if (set->stage) {
 			globals->lerp = uniforms->timer_lerp;
@@ -1073,6 +1081,7 @@ void tfx_impl_sdlgpu_Shutdown(tfx_impl_sdlgpu_t *renderer) {
 	if (renderer->baked_billboard_pipeline) SDL_ReleaseGPUGraphicsPipeline(device, renderer->baked_billboard_pipeline);
 	if (renderer->particle_kernel) SDL_ReleaseGPUComputePipeline(device, renderer->particle_kernel);
 	if (renderer->ribbon_compute_pipeline) SDL_ReleaseGPUComputePipeline(device, renderer->ribbon_compute_pipeline);
+	if (renderer->trail_compute_pipeline) SDL_ReleaseGPUComputePipeline(device, renderer->trail_compute_pipeline);
 	if (renderer->sprite_playback_pipeline) SDL_ReleaseGPUComputePipeline(device, renderer->sprite_playback_pipeline);
 	if (renderer->ribbon_playback_pipeline) SDL_ReleaseGPUComputePipeline(device, renderer->ribbon_playback_pipeline);
 	free(renderer->color_ramp_layer_versions);

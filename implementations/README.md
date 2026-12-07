@@ -83,7 +83,7 @@ example_glfw_webgpu [updates per second] [--frames N] [--test-debug-output] [--g
 example_glfw_metal [updates per second] [--frames N] [--test-debug-output] [--gpu-validation]
 ```
 
-Space fires a burst of sparks, O pauses the camera orbit, L frees and reloads the second library, the mouse wheel
+Space fires a burst of sparks, O pauses the camera orbit, L frees and reloads the second library, T toggles the lightweight ribbon trails, the mouse wheel
 zooms and Escape quits. The window title shows the frame rate and the particle counts. In debug builds the D3D11
 debug layer's messages are repeated on the console, and so are the Vulkan validation layer's and the D3D12 debug
 layer's in the SDL3 example. The OpenGL example asks for a debug context and the backend prints the driver's messages,
@@ -103,6 +103,7 @@ any rate. The examples size the GPU rings for it with `tfx_SetGPUSizingUpdateRat
 | Burst Sparks | Fire and forget: every burst (every so often, and on Space) adds a new effect at a random spot, and each one frees itself once it's finished. Stretched sparks |
 | Leaf Explosion | One effect that spawns at user locations: every burst adds a location at a random spot, and each location removes itself once the effect has played out there. Cheaper than an effect per burst, and what Run on GPU effects need. Freely aligned, tumbling leaves, on layer 2, which writes depth and is lit |
 | Space Weed | Ribbons, on layer 2 with the leaves |
+| Ribbon Trails | Three lightweight host-driven trails (`tfx_CreateTrail` / `tfx_CreateBladeTrail`), toggled with `T`: a standalone (`library == NULL`) HDR gradient light trail with speed-scaled width, a textured `hilt` + `tip` diagonal sword swipe with `min_speed` auto-detach, and a hue-shifted `BreakTrail` teleport trail. Dispatched in the same `tfx_NextRibbonDispatch` walk using `tfx_trail_compute` when `(dispatch.flags & tfxRibbonDispatchFlags_trail) != 0` |
 | GPU Simulated | 100,000 particles simulated on the GPU, spawning at one location the scene moves around |
 | Burst | Baked sprite data playback, billboards and a ribbon: an animation instance every 250 ms at a random spot at the back, each one interpolated by a compute shader with no simulation at all |
 | Fireflies | From `example_second.tfx`. It shares the stage, the draw ranges and the buffers with the effects from `example.tfx`, see [Setting up a library](#setting-up-a-library) |
@@ -232,6 +233,7 @@ Rules the loop depends on:
   the pool, so never call `tfx_GetGPUParticleFrame` on a frame you won't dispatch.
 - **Effect ids are generational.** Keep the id `tfx_AddEffectTemplateToStage` returns and check it with
   `tfx_EffectIDIsValid`. A fire and forget effect's id goes stale once it frees itself.
+- **Lightweight ribbon trails.** Trails created with `tfx_CreateTrail` / `tfx_CreateBladeTrail` ride inside the same ribbon staging buffers (`segments`, `ribbons`, `emitters`) and `tfx_NextRibbonDispatch` walk as path ribbons. In the compute dispatch loop, bind `tfx_trail_compute` instead of `tfx_ribbon_compute` whenever `(dispatch.flags & tfxRibbonDispatchFlags_trail) != 0`; it shares the exact same bindings, layout, and `tfx_ribbon_bucket_globals_t` push constants, and writes standard `tfx_ribbon_vertex_t` / index rows so all ribbon draw loops stay unchanged. For standalone styles (`library == NULL`), pack a 1x1 white RGBA8 shape for `tfx_GetLibraryImage(tfx_GetTrailLibrary(), 0)` and call `tfx_SetLibraryUVLookup` + `tfx_UpdateLibraryGPUImageData(tfx_GetTrailLibrary())` before `tfx_UpdateGlobalGPUData()`.
 - **Sync before updating stages.** Call `tfx_UpdateGlobalGPUData` before `tfx_UpdateStage`, on the thread that loads
   and frees libraries, and never while another thread is loading one. Upload the global data on the frames you upload
   instances, because the instances drawn between updates were written with the layout you uploaded last.

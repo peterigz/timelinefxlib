@@ -117,6 +117,7 @@ typedef struct tfx_impl_dx11_s {
 	tfxU32 playback_ribbon_count;
 
 	ID3D11ComputeShader *ribbon_compute_shader;
+	ID3D11ComputeShader *trail_compute_shader;
 	ID3D11VertexShader *ribbon_vertex_shaders[2];
 	ID3D11PixelShader *ribbon_pixel_shaders[2][2];
 	ID3D11Buffer *ribbon_constants;	//A bucket's tfx_ribbon_bucket_globals_t at b2

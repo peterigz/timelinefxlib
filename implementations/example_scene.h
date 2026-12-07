@@ -82,6 +82,16 @@ typedef struct example_scene_s {
 	//Ribbons
 	tfx_effect_template ribbon_template;
 	tfxEffectID ribbon_id;
+	//Lightweight ribbon trails (toggleable with T)
+	tfxTrailStyleID light_trail_style;		//Standalone library == NULL HDR gradient trail
+	tfxTrailStyleID blade_trail_style;		//Library-backed textured hilt + tip blade trail
+	tfxTrailID light_trail_id;
+	tfxTrailID blade_trail_id;
+	tfxTrailID teleport_trail_id;
+	tfxU32 blade_cycle;
+	tfxU32 teleport_cycle;
+	bool trails_enabled;
+	bool trails_toggle_requested;
 	//Run on GPU emitters always spawn at user locations, this one has a single location that's moved around
 	tfx_effect_template gpu_template;
 	tfxEffectID gpu_id;
@@ -110,6 +120,7 @@ void example_scene_Start(example_scene_t *scene);
 void example_scene_Update(example_scene_t *scene, double elapsed_milliseconds, float screen_width, float screen_height, tfx_impl_clip_space_flags clip_space_flags, tfx_impl_frame_t *frame, tfx_impl_uniforms_t *uniforms);
 void example_scene_Burst(example_scene_t *scene);
 void example_scene_ToggleOrbit(example_scene_t *scene);
+void example_scene_ToggleTrails(example_scene_t *scene);
 //Frees the second library and loads it again into its own layers on the next update frame, while the first keeps playing
 void example_scene_ReloadSecondLibrary(example_scene_t *scene);
 //Positive steps zoom in

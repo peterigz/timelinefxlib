@@ -256,6 +256,7 @@ bool tfx_impl_dx11_Init(tfx_impl_dx11_t *renderer, ID3D11Device *device, ID3D11D
 		}
 	}
 	if (!tfx_impl_dx11__create_compute_shader(device, shader_folder, "tfx_ribbon_compute", &renderer->ribbon_compute_shader)
+		|| !tfx_impl_dx11__create_compute_shader(device, shader_folder, "tfx_trail_compute", &renderer->trail_compute_shader)
 		|| !tfx_impl_dx11__create_compute_shader(device, shader_folder, "tfx_sprite_playback", &renderer->sprite_playback_shader)
 		|| !tfx_impl_dx11__create_vertex_shader(device, shader_folder, "tfx_billboard_baked_vertex", &renderer->billboard_static_vertex_shader)
 		|| !tfx_impl_dx11__create_compute_shader(device, shader_folder, "tfx_ribbon_playback", &renderer->ribbon_playback_shader)
@@ -800,8 +801,14 @@ static void tfx_impl_dx11__build_ribbon_geometry(tfx_impl_dx11_t *renderer, cons
 	device_context->CSSetConstantBuffers(0, 1, &renderer->ribbon_constants);
 
 	//One dispatch per bucket, each with the bucket's own globals
+	bool bound_trail = false;
 	tfx_ribbon_dispatch_t dispatch = tfx_impl_dx11__create_ribbon_dispatch(set);
 	while (tfx_impl_dx11__next_ribbon_dispatch(set, &dispatch)) {
+		bool is_trail = (dispatch.flags & tfxRibbonDispatchFlags_trail) != 0;
+		if (is_trail != bound_trail) {
+			bound_trail = is_trail;
+			device_context->CSSetShader(is_trail ? renderer->trail_compute_shader : renderer->ribbon_compute_shader, NULL, 0);
+		}
 		tfx_ribbon_bucket_globals_t *globals = tfx_GetRibbonDispatchGlobals(&dispatch);
 		if (set->stage) {
 			globals->lerp = uniforms->timer_lerp;
@@ -1015,6 +1022,7 @@ void tfx_impl_dx11_Shutdown(tfx_impl_dx11_t *renderer) {
 	TFX_IMPL_DX11_RELEASE(renderer->depth_stencil_state);
 	TFX_IMPL_DX11_RELEASE(renderer->blend_state);
 	TFX_IMPL_DX11_RELEASE(renderer->ribbon_compute_shader);
+	TFX_IMPL_DX11_RELEASE(renderer->trail_compute_shader);
 	for (int lit = 0; lit != 2; ++lit) {
 		TFX_IMPL_DX11_RELEASE(renderer->billboard_vertex_shaders[lit]);
 		TFX_IMPL_DX11_RELEASE(renderer->ribbon_vertex_shaders[lit]);

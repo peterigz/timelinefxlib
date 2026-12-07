@@ -76,6 +76,7 @@ typedef struct tfx_impl_metal_s {
 	id<MTLRenderPipelineState> ribbon_pipelines[2][2];
 	id<MTLComputePipelineState> particle_kernel;			//simulate_particles from timelinefx.slang
 	id<MTLComputePipelineState> ribbon_compute_pipeline;
+	id<MTLComputePipelineState> trail_compute_pipeline;
 	id<MTLComputePipelineState> sprite_playback_pipeline;
 	id<MTLComputePipelineState> ribbon_playback_pipeline;
 	id<MTLDepthStencilState> depth_state;					//Tested, not written

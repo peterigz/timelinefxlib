@@ -115,6 +115,7 @@ typedef struct tfx_impl_vulkan_s {
 	VkPipeline baked_billboard_pipeline;
 	VkPipeline ribbon_pipelines[2][2];
 	VkPipeline ribbon_compute_pipeline;
+	VkPipeline trail_compute_pipeline;
 	VkPipeline sprite_playback_pipeline;
 	VkPipeline ribbon_playback_pipeline;
 

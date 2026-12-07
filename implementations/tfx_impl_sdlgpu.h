@@ -72,6 +72,7 @@ typedef struct tfx_impl_sdlgpu_s {
 	SDL_GPUGraphicsPipeline *ribbon_pipelines[2][2];
 	SDL_GPUComputePipeline *particle_kernel;		//simulate_particles from timelinefx.slang
 	SDL_GPUComputePipeline *ribbon_compute_pipeline;
+	SDL_GPUComputePipeline *trail_compute_pipeline;
 	SDL_GPUComputePipeline *sprite_playback_pipeline;
 	SDL_GPUComputePipeline *ribbon_playback_pipeline;
 	SDL_GPUSampler *atlas_sampler;

@@ -84,6 +84,8 @@ static void KeyCallback(GLFWwindow *window, int key, int scancode, int action, i
 		example_scene_ToggleOrbit(&example.scene);
 	} else if (key == GLFW_KEY_L) {
 		example_scene_ReloadSecondLibrary(&example.scene);
+	} else if (key == GLFW_KEY_T) {
+		example_scene_ToggleTrails(&example.scene);
 	}
 }
 

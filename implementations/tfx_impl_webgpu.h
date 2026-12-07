@@ -68,6 +68,7 @@ typedef struct tfx_impl_webgpu_s {
 	WGPURenderPipeline ribbon_pipelines[2][2];
 	WGPUComputePipeline particle_kernel;			//simulate_particles from timelinefx.slang
 	WGPUComputePipeline ribbon_compute_pipeline;
+	WGPUComputePipeline trail_compute_pipeline;
 	WGPUComputePipeline sprite_playback_pipeline;
 	WGPUComputePipeline ribbon_playback_pipeline;
 	WGPUSampler atlas_sampler;

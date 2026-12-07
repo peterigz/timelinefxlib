@@ -93,6 +93,7 @@ typedef struct tfx_impl_dx12_s {
 	ID3D12PipelineState *baked_billboard_pipeline;
 	ID3D12PipelineState *ribbon_pipelines[2][2];
 	ID3D12PipelineState *ribbon_compute_pipeline;
+	ID3D12PipelineState *trail_compute_pipeline;
 	ID3D12PipelineState *sprite_playback_pipeline;
 	ID3D12PipelineState *ribbon_playback_pipeline;
 

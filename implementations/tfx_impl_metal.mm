@@ -369,6 +369,7 @@ bool tfx_impl_metal_Init(tfx_impl_metal_t *renderer, id<MTLDevice> device, MTLPi
 	}
 	renderer->particle_kernel = tfx_impl_metal__create_compute_pipeline(device, shader_folder, "simulate_particles", TFX_IMPL_METAL_KERNEL_GROUP_SIZE);
 	renderer->ribbon_compute_pipeline = tfx_impl_metal__create_compute_pipeline(device, shader_folder, "tfx_ribbon_compute", TFX_IMPL_METAL_RIBBON_GROUP_SIZE);
+	renderer->trail_compute_pipeline = tfx_impl_metal__create_compute_pipeline(device, shader_folder, "tfx_trail_compute", TFX_IMPL_METAL_RIBBON_GROUP_SIZE);
 	renderer->sprite_playback_pipeline = tfx_impl_metal__create_compute_pipeline(device, shader_folder, "tfx_sprite_playback", TFX_IMPL_METAL_PLAYBACK_GROUP_SIZE);
 	renderer->ribbon_playback_pipeline = tfx_impl_metal__create_compute_pipeline(device, shader_folder, "tfx_ribbon_playback", TFX_IMPL_METAL_PLAYBACK_GROUP_SIZE);
 
@@ -389,7 +390,7 @@ bool tfx_impl_metal_Init(tfx_impl_metal_t *renderer, id<MTLDevice> device, MTLPi
 	renderer->atlas_sampler = [device newSamplerStateWithDescriptor:sampler_descriptor];
 	[sampler_descriptor release];
 
-	if (!pipelines_created || !renderer->baked_billboard_pipeline || !renderer->particle_kernel || !renderer->ribbon_compute_pipeline
+	if (!pipelines_created || !renderer->baked_billboard_pipeline || !renderer->particle_kernel || !renderer->ribbon_compute_pipeline || !renderer->trail_compute_pipeline
 		|| !renderer->sprite_playback_pipeline || !renderer->ribbon_playback_pipeline || !renderer->depth_state || !renderer->depth_write_state || !renderer->atlas_sampler) {
 		tfx_Print("Could not create the TimelineFX pipelines and samplers");
 		return false;
@@ -848,8 +849,14 @@ static void tfx_impl_metal__build_ribbon_geometry(tfx_impl_metal_t *renderer, id
 	[encoder setBuffer:set->instances.buffer offset:0 atIndex:TFX_IMPL_METAL_COMPUTE_READ_SLOT + 2];
 	[encoder setBuffer:set->segments.buffer offset:0 atIndex:TFX_IMPL_METAL_COMPUTE_READ_SLOT + 3];
 	//One dispatch per bucket, each with the bucket's own globals. Buckets write their own ranges, so they can overlap
+	bool bound_trail = false;
 	tfx_ribbon_dispatch_t dispatch = tfx_impl_metal__create_ribbon_dispatch(set);
 	while (tfx_impl_metal__next_ribbon_dispatch(set, &dispatch)) {
+		bool is_trail = (dispatch.flags & tfxRibbonDispatchFlags_trail) != 0;
+		if (is_trail != bound_trail) {
+			bound_trail = is_trail;
+			[encoder setComputePipelineState:(is_trail ? renderer->trail_compute_pipeline : renderer->ribbon_compute_pipeline)];
+		}
 		tfx_ribbon_bucket_globals_t *globals = tfx_GetRibbonDispatchGlobals(&dispatch);
 		if (set->stage) {
 			globals->lerp = uniforms->timer_lerp;
@@ -1048,6 +1055,7 @@ void tfx_impl_metal_Shutdown(tfx_impl_metal_t *renderer) {
 	[renderer->baked_billboard_pipeline release];
 	[renderer->particle_kernel release];
 	[renderer->ribbon_compute_pipeline release];
+	[renderer->trail_compute_pipeline release];
 	[renderer->sprite_playback_pipeline release];
 	[renderer->ribbon_playback_pipeline release];
 	[renderer->device release];

@@ -426,10 +426,11 @@ bool tfx_impl_gl_Init(tfx_impl_gl_t *renderer, tfx_impl_gl_loader loader, const 
 	}
 	renderer->particle_kernel = tfx_impl_gl__create_compute_program(shader_folder, "simulate_particles");
 	renderer->ribbon_compute_program = tfx_impl_gl__create_compute_program(shader_folder, "tfx_ribbon_compute");
+	renderer->trail_compute_program = tfx_impl_gl__create_compute_program(shader_folder, "tfx_trail_compute");
 	renderer->sprite_playback_program = tfx_impl_gl__create_compute_program(shader_folder, "tfx_sprite_playback");
 	renderer->ribbon_playback_program = tfx_impl_gl__create_compute_program(shader_folder, "tfx_ribbon_playback");
 	if (!linked || !renderer->billboard_baked_program || !renderer->particle_kernel
-		|| !renderer->ribbon_compute_program || !renderer->sprite_playback_program || !renderer->ribbon_playback_program) {
+		|| !renderer->ribbon_compute_program || !renderer->trail_compute_program || !renderer->sprite_playback_program || !renderer->ribbon_playback_program) {
 		return false;
 	}
 
@@ -865,8 +866,14 @@ static void tfx_impl_gl__build_ribbon_geometry(tfx_impl_gl_t *renderer, const tf
 	tfx_impl_gl__bind_storage(TFX_IMPL_GL_COMPUTE_WRITE_BINDING + 1, &set->indices);
 
 	//One dispatch per bucket, each with the bucket's own globals
+	bool bound_trail = false;
 	tfx_ribbon_dispatch_t dispatch = tfx_impl_gl__create_ribbon_dispatch(set);
 	while (tfx_impl_gl__next_ribbon_dispatch(set, &dispatch)) {
+		bool is_trail = (dispatch.flags & tfxRibbonDispatchFlags_trail) != 0;
+		if (is_trail != bound_trail) {
+			bound_trail = is_trail;
+			tfx_gl.UseProgram(is_trail ? renderer->trail_compute_program : renderer->ribbon_compute_program);
+		}
 		tfx_ribbon_bucket_globals_t *globals = tfx_GetRibbonDispatchGlobals(&dispatch);
 		if (set->stage) {
 			globals->lerp = uniforms->timer_lerp;
@@ -1092,6 +1099,7 @@ void tfx_impl_gl_Shutdown(tfx_impl_gl_t *renderer) {
 	tfx_impl_gl__delete_program(&renderer->billboard_baked_program);
 	tfx_impl_gl__delete_program(&renderer->particle_kernel);
 	tfx_impl_gl__delete_program(&renderer->ribbon_compute_program);
+	tfx_impl_gl__delete_program(&renderer->trail_compute_program);
 	tfx_impl_gl__delete_program(&renderer->sprite_playback_program);
 	tfx_impl_gl__delete_program(&renderer->ribbon_playback_program);
 	if (renderer->empty_vertex_array) {

@@ -479,6 +479,7 @@ bool tfx_impl_webgpu_Init(tfx_impl_webgpu_t *renderer, WGPUDevice device, WGPUTe
 	}
 	renderer->particle_kernel = tfx_impl_webgpu__create_compute_pipeline(device, shader_folder, "simulate_particles", renderer->particle_kernel_layout);
 	renderer->ribbon_compute_pipeline = tfx_impl_webgpu__create_compute_pipeline(device, shader_folder, "tfx_ribbon_compute", renderer->ribbon_compute_layout);
+	renderer->trail_compute_pipeline = tfx_impl_webgpu__create_compute_pipeline(device, shader_folder, "tfx_trail_compute", renderer->ribbon_compute_layout);
 	renderer->sprite_playback_pipeline = tfx_impl_webgpu__create_compute_pipeline(device, shader_folder, "tfx_sprite_playback", renderer->playback_layout);
 	renderer->ribbon_playback_pipeline = tfx_impl_webgpu__create_compute_pipeline(device, shader_folder, "tfx_ribbon_playback", renderer->playback_layout);
 
@@ -496,7 +497,7 @@ bool tfx_impl_webgpu_Init(tfx_impl_webgpu_t *renderer, WGPUDevice device, WGPUTe
 	wgpuDevicePopErrorScope(device, scope_callback);
 
 	if (renderer->init_scope_failed || !pipelines_created || !renderer->baked_billboard_pipeline || !renderer->particle_kernel
-		|| !renderer->ribbon_compute_pipeline || !renderer->sprite_playback_pipeline || !renderer->ribbon_playback_pipeline || !renderer->atlas_sampler
+		|| !renderer->ribbon_compute_pipeline || !renderer->trail_compute_pipeline || !renderer->sprite_playback_pipeline || !renderer->ribbon_playback_pipeline || !renderer->atlas_sampler
 		|| !tfx_impl_webgpu__ensure_uniform_blocks(renderer, TFX_IMPL_WEBGPU_INITIAL_UNIFORM_BLOCKS)) {
 		tfx_Print("Could not create the TimelineFX pipelines and samplers");
 		return false;
@@ -939,8 +940,14 @@ static tfxU32 tfx_impl_webgpu__build_ribbon_geometry(tfx_impl_webgpu_t *renderer
 	set->first_globals_block = block;
 
 	//One dispatch per bucket, each with the bucket's own globals, which the ribbon draw reads from the same block
+	bool bound_trail = false;
 	tfx_ribbon_dispatch_t dispatch = tfx_impl_webgpu__create_ribbon_dispatch(set);
 	while (tfx_impl_webgpu__next_ribbon_dispatch(set, &dispatch)) {
+		bool is_trail = (dispatch.flags & tfxRibbonDispatchFlags_trail) != 0;
+		if (is_trail != bound_trail) {
+			bound_trail = is_trail;
+			wgpuComputePassEncoderSetPipeline(compute_pass, is_trail ? renderer->trail_compute_pipeline : renderer->ribbon_compute_pipeline);
+		}
 		tfx_ribbon_bucket_globals_t *globals = tfx_GetRibbonDispatchGlobals(&dispatch);
 		if (set->stage) {
 			globals->lerp = uniforms->timer_lerp;
@@ -1192,6 +1199,7 @@ void tfx_impl_webgpu_Shutdown(tfx_impl_webgpu_t *renderer) {
 	if (renderer->baked_billboard_pipeline) wgpuRenderPipelineRelease(renderer->baked_billboard_pipeline);
 	if (renderer->particle_kernel) wgpuComputePipelineRelease(renderer->particle_kernel);
 	if (renderer->ribbon_compute_pipeline) wgpuComputePipelineRelease(renderer->ribbon_compute_pipeline);
+	if (renderer->trail_compute_pipeline) wgpuComputePipelineRelease(renderer->trail_compute_pipeline);
 	if (renderer->sprite_playback_pipeline) wgpuComputePipelineRelease(renderer->sprite_playback_pipeline);
 	if (renderer->ribbon_playback_pipeline) wgpuComputePipelineRelease(renderer->ribbon_playback_pipeline);
 	WGPUBindGroupLayout layouts[6] = { renderer->billboard_layout, renderer->baked_billboard_layout, renderer->ribbon_layout,

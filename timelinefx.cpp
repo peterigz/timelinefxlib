@@ -15271,6 +15271,16 @@ void tfx__update_ribbon_buffer_requirements(tfx_stage pm) {
 		bucket = pm->ribbon_segment_buckets.next_item();
 	}
 	pm->ribbon_buffer_requirements.emitter_buffer_size_in_bytes += pm->gpu_ribbon_emitters.size_in_bytes();
+	if (pm->active_trail_count > 0u) {
+		for (const tfx_trail_bucket_t &trail_bucket : pm->trail_buckets.data) {
+			if (trail_bucket.ribbons.current_size == 0u) {
+				continue;
+			}
+			pm->ribbon_buffer_requirements.segment_buffer_size_in_bytes += trail_bucket.segments.size_in_bytes();
+			pm->ribbon_buffer_requirements.ribbon_buffer_size_in_bytes += trail_bucket.ribbons.size_in_bytes();
+		}
+		pm->ribbon_buffer_requirements.emitter_buffer_size_in_bytes += pm->gpu_trail_styles.size_in_bytes();
+	}
 }
 
 bool tfx__next_ribbon_bucket(tfx_stage pm, tfx_ribbon_dispatch_t *ribbon_dispatch) {
@@ -15293,42 +15303,89 @@ static tfxU32 tfx__ribbon_bucket_index_count(tfx_ribbon_bucket_t *bucket) {
 	return (ribbon_count * bucket->buffer_info.index_count) - (ribbon_count * bucket->buffer_info.indices_per_segment);
 }
 
+tfxINTERNAL tfxU32 tfx__trail_bucket_vertex_count(const tfx_trail_bucket_t *bucket) {
+	return bucket->ribbons.current_size * bucket->buffer_info.vertices_per_segment * bucket->globals.segment_count;
+}
+
+tfxINTERNAL tfxU32 tfx__trail_bucket_index_count(const tfx_trail_bucket_t *bucket) {
+	return bucket->ribbons.current_size * (bucket->globals.segment_count - 1u) * bucket->buffer_info.indices_per_segment;
+}
+
 bool tfx_NextRibbonDispatch(tfx_stage pm, tfx_ribbon_dispatch_t *ribbon_dispatch) {
 	tfx__wait_for_stage_update(pm);
-	tfx_ribbon_bucket_t *bucket = pm->ribbon_segment_buckets.next_item();
-	while (bucket) {
-		if (bucket->active_ribbons == 0) {
-			bucket = pm->ribbon_segment_buckets.next_item();
-			continue;
+	if (!pm->trail_dispatch_phase) {
+		tfx_ribbon_bucket_t *bucket = pm->ribbon_segment_buckets.next_item();
+		while (bucket) {
+			if (bucket->active_ribbons == 0) {
+				bucket = pm->ribbon_segment_buckets.next_item();
+				continue;
+			}
+			tfxU32 ribbon_count = bucket->highest_ribbon_index - bucket->lowest_ribbon_index + 1;
+			ribbon_dispatch->ribbon_data = bucket;
+			ribbon_dispatch->globals = &bucket->globals;
+			ribbon_dispatch->sort_key = bucket->sort_key;
+			ribbon_dispatch->layer = bucket->layer;
+			ribbon_dispatch->flags = tfxRibbonDispatchFlags_none;
+			ribbon_dispatch->total_segments = ribbon_count * bucket->globals.segment_count;
+			ribbon_dispatch->index_offset = ribbon_dispatch->last_index_offset;
+			ribbon_dispatch->vertex_offset = ribbon_dispatch->last_vertex_offset;
+			ribbon_dispatch->index_count = tfx__ribbon_bucket_index_count(bucket);
+			ribbon_dispatch->vertex_count = tfx__ribbon_bucket_vertex_count(bucket);
+			ribbon_dispatch->ribbon_offset = ribbon_dispatch->last_ribbon_offset;
+			bucket->globals.camera_position = { pm->camera_position.x, pm->camera_position.y, pm->camera_position.z, 0.f };
+			bucket->globals.index_offset = ribbon_dispatch->index_offset;
+			bucket->globals.vertex_offset = ribbon_dispatch->vertex_offset;
+			bucket->globals.ribbon_offset = ribbon_dispatch->ribbon_offset;
+			bucket->globals.ribbon_count = ribbon_count;
+			ribbon_dispatch->last_index_offset += ribbon_dispatch->index_count;
+			ribbon_dispatch->last_vertex_offset += ribbon_dispatch->vertex_count;
+			ribbon_dispatch->last_ribbon_offset += ribbon_count;
+			ribbon_dispatch->last_segment_offset += bucket->highest_segment_index - bucket->lowest_segment_index;
+			return true;
 		}
-		tfxU32 ribbon_count = bucket->highest_ribbon_index - bucket->lowest_ribbon_index + 1;
-		ribbon_dispatch->ribbon_data = bucket;
-		ribbon_dispatch->globals = &bucket->globals;
-		ribbon_dispatch->sort_key = bucket->sort_key;
-		ribbon_dispatch->layer = bucket->layer;
-		ribbon_dispatch->flags = 0;
-		ribbon_dispatch->total_segments = ribbon_count * bucket->globals.segment_count;
-		ribbon_dispatch->index_offset = ribbon_dispatch->last_index_offset;
-		ribbon_dispatch->vertex_offset = ribbon_dispatch->last_vertex_offset;
-		ribbon_dispatch->index_count = tfx__ribbon_bucket_index_count(bucket);
-		ribbon_dispatch->vertex_count = tfx__ribbon_bucket_vertex_count(bucket);
-		ribbon_dispatch->ribbon_offset = ribbon_dispatch->last_ribbon_offset;
-		bucket->globals.camera_position = { pm->camera_position.x, pm->camera_position.y, pm->camera_position.z, 0.f };
-		bucket->globals.index_offset = ribbon_dispatch->index_offset;
-		bucket->globals.vertex_offset = ribbon_dispatch->vertex_offset;
-		bucket->globals.ribbon_offset = ribbon_dispatch->ribbon_offset;
-		bucket->globals.ribbon_count = ribbon_count;
-		ribbon_dispatch->last_index_offset += ribbon_dispatch->index_count;
-		ribbon_dispatch->last_vertex_offset += ribbon_dispatch->vertex_count;
-		ribbon_dispatch->last_ribbon_offset += ribbon_count;
-		ribbon_dispatch->last_segment_offset += bucket->segments.current_size;
-		return true;
+		pm->trail_dispatch_phase = true;
+		pm->trail_buckets.iterator_index = 0u;
 	}
+	if (pm->active_trail_count > 0u) {
+		tfx_trail_bucket_t *trail_bucket = pm->trail_buckets.next_item();
+		while (trail_bucket) {
+			const tfxU32 ribbon_count = trail_bucket->ribbons.current_size;
+			if (ribbon_count == 0u) {
+				trail_bucket = pm->trail_buckets.next_item();
+				continue;
+			}
+			ribbon_dispatch->ribbon_data = nullptr;
+			ribbon_dispatch->globals = &trail_bucket->globals;
+			ribbon_dispatch->sort_key = trail_bucket->sort_key;
+			ribbon_dispatch->layer = trail_bucket->layer;
+			ribbon_dispatch->flags = tfxRibbonDispatchFlags_trail;
+			ribbon_dispatch->total_segments = ribbon_count * trail_bucket->globals.segment_count;
+			ribbon_dispatch->index_offset = ribbon_dispatch->last_index_offset;
+			ribbon_dispatch->vertex_offset = ribbon_dispatch->last_vertex_offset;
+			ribbon_dispatch->index_count = tfx__trail_bucket_index_count(trail_bucket);
+			ribbon_dispatch->vertex_count = tfx__trail_bucket_vertex_count(trail_bucket);
+			ribbon_dispatch->ribbon_offset = ribbon_dispatch->last_ribbon_offset;
+			ribbon_dispatch->segment_offset = ribbon_dispatch->last_segment_offset;
+			trail_bucket->globals.camera_position = { pm->camera_position.x, pm->camera_position.y, pm->camera_position.z, 0.f };
+			trail_bucket->globals.index_offset = ribbon_dispatch->index_offset;
+			trail_bucket->globals.vertex_offset = ribbon_dispatch->vertex_offset;
+			trail_bucket->globals.ribbon_offset = ribbon_dispatch->ribbon_offset;
+			trail_bucket->globals.ribbon_count = ribbon_count;
+			ribbon_dispatch->last_index_offset += ribbon_dispatch->index_count;
+			ribbon_dispatch->last_vertex_offset += ribbon_dispatch->vertex_count;
+			ribbon_dispatch->last_ribbon_offset += ribbon_count;
+			ribbon_dispatch->last_segment_offset += trail_bucket->segments.current_size;
+			return true;
+		}
+	}
+	pm->trail_dispatch_phase = false;
 	return false;
 }
 
 void tfx_ResetRibbonDispatchIterator(tfx_stage pm) {
 	pm->ribbon_segment_buckets.iterator_index = 0;
+	pm->trail_buckets.iterator_index = 0;
+	pm->trail_dispatch_phase = false;
 }
 
 tfx_ribbon_bucket_globals_t *tfx_GetRibbonDispatchGlobals(tfx_ribbon_dispatch_t *ribbon_dispatch) {
@@ -15396,12 +15453,29 @@ bool tfx_AddStageToRibbonBatch(tfx_ribbon_batch_t *batch, tfx_stage stage, tfx_r
 		stage_counts.vertex_offset += tfx__ribbon_bucket_vertex_count(&bucket);
 		stage_counts.index_offset += tfx__ribbon_bucket_index_count(&bucket);
 	}
-	stage_counts.emitter_offset = stage->gpu_ribbon_emitters.size();
+	tfxU32 path_emitter_count = stage->gpu_ribbon_emitters.current_size;
+	const tfxU32 trail_emitter_count = stage->active_trail_count > 0u ? stage->gpu_trail_styles.current_size : 0u;
+	if (stage->active_trail_count > 0u) {
+		for (const tfx_trail_bucket_t &trail_bucket : stage->trail_buckets.data) {
+			if (trail_bucket.ribbons.current_size == 0u) {
+				continue;
+			}
+			stage_counts.segment_offset += trail_bucket.segments.current_size;
+			stage_counts.ribbon_offset += trail_bucket.ribbons.current_size;
+			stage_counts.vertex_offset += tfx__trail_bucket_vertex_count(&trail_bucket);
+			stage_counts.index_offset += tfx__trail_bucket_index_count(&trail_bucket);
+		}
+		//If a ribbon effect was added after the last update, its appended emitter slot has no live ribbons yet; keep total within max_ribbon_emitters
+		if (trail_emitter_count > 0u && path_emitter_count + trail_emitter_count > stage->info.max_ribbon_emitters) {
+			path_emitter_count = stage->info.max_ribbon_emitters > trail_emitter_count ? (stage->info.max_ribbon_emitters - trail_emitter_count) : 0u;
+		}
+	}
+	stage_counts.emitter_offset = path_emitter_count + trail_emitter_count;
 
 	tfx_ribbon_batch_offsets_t *totals = &batch->totals;
-	if ((size_t)(totals->segment_offset + stage_counts.segment_offset) * sizeof(tfx_ribbon_segment_t) > batch->segments_capacity ||
-		(size_t)(totals->ribbon_offset + stage_counts.ribbon_offset) * sizeof(tfx_ribbon_t) > batch->ribbons_capacity ||
-		(size_t)(totals->emitter_offset + stage_counts.emitter_offset) * sizeof(tfx_gpu_ribbon_emitter_t) > batch->emitters_capacity) {
+	if (((size_t)totals->segment_offset + (size_t)stage_counts.segment_offset) * sizeof(tfx_ribbon_segment_t) > batch->segments_capacity ||
+		((size_t)totals->ribbon_offset + (size_t)stage_counts.ribbon_offset) * sizeof(tfx_ribbon_t) > batch->ribbons_capacity ||
+		((size_t)totals->emitter_offset + (size_t)stage_counts.emitter_offset) * sizeof(tfx_gpu_ribbon_emitter_t) > batch->emitters_capacity) {
 		return false;
 	}
 
@@ -15419,9 +15493,28 @@ bool tfx_AddStageToRibbonBatch(tfx_ribbon_batch_t *batch, tfx_stage stage, tfx_r
 		segment_offset += segment_count;
 		ribbon_offset += ribbon_count;
 	}
+	if (stage->active_trail_count > 0u) {
+		const tfxU32 trail_emitter_offset = totals->emitter_offset + path_emitter_count;
+		for (tfx_trail_bucket_t &trail_bucket : stage->trail_buckets.data) {
+			const tfxU32 ribbon_count = trail_bucket.ribbons.current_size;
+			if (ribbon_count == 0u) {
+				continue;
+			}
+			const tfxU32 segment_count = trail_bucket.segments.current_size;
+			memcpy((void *)((tfx_ribbon_segment_t *)batch->segments_dst + segment_offset), (const void *)trail_bucket.segments.data, (size_t)segment_count * sizeof(tfx_ribbon_segment_t));
+			memcpy((void *)((tfx_ribbon_t *)batch->ribbons_dst + ribbon_offset), (const void *)trail_bucket.ribbons.data, (size_t)ribbon_count * sizeof(tfx_ribbon_t));
+			trail_bucket.globals.segment_offset = segment_offset;
+			trail_bucket.globals.emitter_offset = trail_emitter_offset;
+			segment_offset += segment_count;
+			ribbon_offset += ribbon_count;
+		}
+	}
 	//A stage without ribbon emitters has never allocated them, and memcpy from NULL is undefined even for 0 bytes
-	if (stage->gpu_ribbon_emitters.current_size) {
-		memcpy((tfx_gpu_ribbon_emitter_t *)batch->emitters_dst + totals->emitter_offset, stage->gpu_ribbon_emitters.data, stage->gpu_ribbon_emitters.size_in_bytes());
+	if (path_emitter_count > 0u) {
+		memcpy((void *)((tfx_gpu_ribbon_emitter_t *)batch->emitters_dst + totals->emitter_offset), (const void *)stage->gpu_ribbon_emitters.data, (size_t)path_emitter_count * sizeof(tfx_gpu_ribbon_emitter_t));
+	}
+	if (trail_emitter_count > 0u) {
+		memcpy((void *)((tfx_gpu_ribbon_emitter_t *)batch->emitters_dst + totals->emitter_offset + path_emitter_count), (const void *)stage->gpu_trail_styles.data, (size_t)trail_emitter_count * sizeof(tfx_gpu_ribbon_emitter_t));
 	}
 
 	totals->segment_offset += stage_counts.segment_offset;
@@ -27117,10 +27210,18 @@ tfxINTERNAL void tfx__clear_trails(tfx_stage stage, bool free_buckets) {
 	if (!free_buckets && cleared_trails > 0u) {
 		stage->current_ribbon_count = stage->current_ribbon_count > cleared_trails ? (stage->current_ribbon_count - cleared_trails) : 0u;
 		bool has_path_ribbons = false;
+		stage->ribbon_buffer_requirements.segment_buffer_size_in_bytes = 0;
+		stage->ribbon_buffer_requirements.ribbon_buffer_size_in_bytes = 0;
+		stage->ribbon_buffer_requirements.emitter_buffer_size_in_bytes = stage->gpu_ribbon_emitters.size_in_bytes();
 		for (const tfx_ribbon_bucket_t &bucket : stage->ribbon_segment_buckets.data) {
 			if (bucket.active_ribbons > 0u) {
 				has_path_ribbons = true;
-				break;
+			}
+			if (bucket.lowest_ribbon_index <= bucket.highest_ribbon_index) {
+				const tfxU32 ribbon_count = bucket.highest_ribbon_index - bucket.lowest_ribbon_index + 1u;
+				const tfxU32 segment_count = bucket.highest_segment_index - bucket.lowest_segment_index;
+				stage->ribbon_buffer_requirements.segment_buffer_size_in_bytes += segment_count * sizeof(tfx_ribbon_segment_t);
+				stage->ribbon_buffer_requirements.ribbon_buffer_size_in_bytes += ribbon_count * sizeof(tfx_ribbon_t);
 			}
 		}
 		if (!has_path_ribbons) {

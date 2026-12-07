@@ -11,6 +11,97 @@
 #define EXAMPLE_SCENE_BAKED_INTERVAL 250.0
 #define EXAMPLE_SCENE_MAX_BAKED_INSTANCES 256
 #define EXAMPLE_SCENE_SECOND_LIBRARY_LAYERS 2	//At least this many layers kept for the second library, so a reload can grow into them
+#define EXAMPLE_SCENE_BLADE_CYCLE_MS 2000.0
+#define EXAMPLE_SCENE_BLADE_SWING_MS 700.f
+#define EXAMPLE_SCENE_TELEPORT_CYCLE_MS 1200.0
+
+static tfx_effect_descriptor example_scene__find_ribbon_descriptor(tfx_library library, const char *effect_path) {
+	tfx_effect_descriptor effect = tfx_GetLibraryDescriptor(library, effect_path);
+	if (!effect) {
+		return NULL;
+	}
+	tfxU32 child_count = tfx_GetDescriptorChildCount(effect);
+	for (tfxU32 index = 0; index != child_count; ++index) {
+		tfx_effect_descriptor child = tfx_GetDescriptorChild(effect, index);
+		if (child && tfx_GetDescriptorType(child) == tfxRibbonType) {
+			return child;
+		}
+	}
+	return NULL;
+}
+
+static void example_scene__light_trail_pose(float time, float out_position[3]) {
+	float angle = time * 0.0045f + 0.6f * sinf(time * 0.002f);
+	out_position[0] = -2.0f + cosf(angle) * 1.8f;
+	out_position[1] = 2.5f + sinf(angle * 2.f) * 0.45f;
+	out_position[2] = 2.0f + sinf(angle) * 1.8f;
+}
+
+static void example_scene__blade_trail_pose(float cycle_time, float out_hilt[3], float out_tip[3]) {
+	float fraction = cycle_time < EXAMPLE_SCENE_BLADE_SWING_MS ? (cycle_time / EXAMPLE_SCENE_BLADE_SWING_MS) : 1.f;
+	float eased = fraction * fraction * (3.f - 2.f * fraction);
+	float angle = -1.1f + eased * 2.2f;
+	//Diagonal 45-degree slash plane around (3.5, 1.5, 2.0)
+	const float tilt = 0.70710678f;
+	float direction_x = cosf(angle);
+	float direction_y = sinf(angle) * tilt;
+	float direction_z = sinf(angle) * tilt;
+	out_hilt[0] = 3.5f + direction_x * 0.6f;
+	out_hilt[1] = 1.5f + direction_y * 0.6f;
+	out_hilt[2] = 2.0f + direction_z * 0.6f;
+	out_tip[0] = 3.5f + direction_x * 2.2f;
+	out_tip[1] = 1.5f + direction_y * 2.2f;
+	out_tip[2] = 2.0f + direction_z * 2.2f;
+}
+
+static void example_scene__teleport_trail_pose(float cycle_time, float out_position[3]) {
+	float fraction = cycle_time / (float)EXAMPLE_SCENE_TELEPORT_CYCLE_MS;
+	out_position[0] = -4.0f + fraction * 8.0f;
+	out_position[1] = 3.8f + sinf(fraction * 6.2831853f) * 0.35f;
+	out_position[2] = 1.5f;
+}
+
+static void example_scene__start_trails(example_scene_t *scene) {
+	if (!scene->stage || !tfx_TrailStyleIDIsValid(scene->light_trail_style)) {
+		return;
+	}
+	float light_position[3];
+	example_scene__light_trail_pose((float)scene->time, light_position);
+	scene->light_trail_id = tfx_CreateTrail(scene->stage, scene->light_trail_style, light_position);
+
+	scene->blade_cycle = (tfxU32)(scene->time / EXAMPLE_SCENE_BLADE_CYCLE_MS);
+	float blade_cycle_time = (float)fmod(scene->time, EXAMPLE_SCENE_BLADE_CYCLE_MS);
+	float hilt[3], tip[3];
+	example_scene__blade_trail_pose(blade_cycle_time, hilt, tip);
+	if (tfx_TrailStyleIDIsValid(scene->blade_trail_style)) {
+		scene->blade_trail_id = tfx_CreateBladeTrail(scene->stage, scene->blade_trail_style, hilt, tip);
+	}
+
+	scene->teleport_cycle = (tfxU32)(scene->time / EXAMPLE_SCENE_TELEPORT_CYCLE_MS);
+	float teleport_cycle_time = (float)fmod(scene->time, EXAMPLE_SCENE_TELEPORT_CYCLE_MS);
+	float teleport_position[3];
+	example_scene__teleport_trail_pose(teleport_cycle_time, teleport_position);
+	scene->teleport_trail_id = tfx_CreateTrail(scene->stage, scene->light_trail_style, teleport_position);
+	tfx_SetTrailHue(scene->stage, scene->teleport_trail_id, 140.f);
+}
+
+static void example_scene__detach_trails(example_scene_t *scene) {
+	if (!scene->stage) {
+		return;
+	}
+	if (tfx_TrailIDIsValid(scene->light_trail_id)) {
+		tfx_DetachTrail(scene->stage, scene->light_trail_id);
+	}
+	if (tfx_TrailIDIsValid(scene->blade_trail_id)) {
+		tfx_DetachTrail(scene->stage, scene->blade_trail_id);
+	}
+	if (tfx_TrailIDIsValid(scene->teleport_trail_id)) {
+		tfx_DetachTrail(scene->stage, scene->teleport_trail_id);
+	}
+	scene->light_trail_id = 0;
+	scene->blade_trail_id = 0;
+	scene->teleport_trail_id = 0;
+}
 
 //--- Scene_functions
 
@@ -128,6 +219,52 @@ bool example_scene_Load(example_scene_t *scene, const char *library_path, const 
 	scene->leaves.effect_template = example_scene__create_template(scene->library, "Leaf Explosion");
 	if (features & example_scene_feature_ribbons) {
 		scene->ribbon_template = example_scene__create_template(scene->library, "Space Weed");
+		//(a) Standalone library == NULL HDR gradient light trail
+		tfx_trail_style_info_t light_info = tfx_CreateTrailStyleInfo();
+		light_info.trail_time = 450.f;
+		light_info.max_points = 16;
+		light_info.segment_count = 32;
+		light_info.width = 0.28f;
+		light_info.min_speed = 0.5f;
+		light_info.full_width_speed = 10.f;
+		light_info.min_width_scale = 0.25f;
+		light_info.width_profile[0] = 1.f; light_info.width_profile[1] = 0.8f; light_info.width_profile[2] = 0.25f; light_info.width_profile[3] = 0.f;
+		light_info.alpha_profile[0] = 1.f; light_info.alpha_profile[1] = 0.9f; light_info.alpha_profile[2] = 0.3f; light_info.alpha_profile[3] = 0.f;
+		light_info.color_stop_count = 3;
+		light_info.color_stops[0].position = 0.f;
+		light_info.color_stops[0].color[0] = 0.4f; light_info.color_stops[0].color[1] = 2.4f; light_info.color_stops[0].color[2] = 3.0f; light_info.color_stops[0].color[3] = 0.f;
+		light_info.color_stops[1].position = 0.45f;
+		light_info.color_stops[1].color[0] = 2.5f; light_info.color_stops[1].color[1] = 1.5f; light_info.color_stops[1].color[2] = 0.3f; light_info.color_stops[1].color[3] = 0.6f;
+		light_info.color_stops[2].position = 1.f;
+		light_info.color_stops[2].color[0] = 1.4f; light_info.color_stops[2].color[1] = 0.2f; light_info.color_stops[2].color[2] = 1.8f; light_info.color_stops[2].color[3] = 1.f;
+		scene->light_trail_style = tfx_CreateTrailStyle(&light_info);
+		tfx_library trail_library = tfx_GetTrailLibrary();
+		if (trail_library && tfx_GetLibraryImageCount(trail_library) > 0) {
+			unsigned char white_pixel[4] = { 255, 255, 255, 255 };
+			tfx_impl_ShapeLoader("tfx_trail_white", tfx_GetLibraryImage(trail_library, 0), white_pixel, 4, &scene->shape_sets[example_scene_shapes_library].shapes);
+			tfx_SetLibraryUVLookup(trail_library, tfx_impl_GetUV);
+		}
+		//(b) Library-backed textured hilt + tip blade trail with diagonal swing and min_speed auto-detach
+		tfx_trail_style_info_t blade_info = tfx_CreateTrailStyleInfo();
+		blade_info.library = scene->library;
+		blade_info.source_ribbon = example_scene__find_ribbon_descriptor(scene->library, "Space Weed");
+		blade_info.angle_type = tfxTrailAngle_blade;
+		blade_info.trail_time = 260.f;
+		blade_info.max_points = 16;
+		blade_info.segment_count = 32;
+		blade_info.min_speed = 2.0f;
+		blade_info.stop_grace_time = 35.f;
+		blade_info.width_profile[0] = 1.f; blade_info.width_profile[1] = 1.f; blade_info.width_profile[2] = 0.85f; blade_info.width_profile[3] = 0.6f;
+		blade_info.alpha_profile[0] = 1.f; blade_info.alpha_profile[1] = 0.6f; blade_info.alpha_profile[2] = 0.2f; blade_info.alpha_profile[3] = 0.f;
+		if (!blade_info.source_ribbon) {
+			blade_info.color_stop_count = 2;
+			blade_info.color_stops[0].position = 0.f;
+			blade_info.color_stops[0].color[0] = 2.5f; blade_info.color_stops[0].color[1] = 2.8f; blade_info.color_stops[0].color[2] = 3.2f; blade_info.color_stops[0].color[3] = 0.2f;
+			blade_info.color_stops[1].position = 1.f;
+			blade_info.color_stops[1].color[0] = 0.2f; blade_info.color_stops[1].color[1] = 0.5f; blade_info.color_stops[1].color[2] = 2.0f; blade_info.color_stops[1].color[3] = 1.f;
+		}
+		scene->blade_trail_style = tfx_CreateTrailStyle(&blade_info);
+		scene->trails_enabled = true;
 	}
 	if (features & example_scene_feature_gpu_simulation) {
 		scene->gpu_template = example_scene__create_template(scene->library, "GPU Simulated");
@@ -169,6 +306,9 @@ bool example_scene_Load(example_scene_t *scene, const char *library_path, const 
 		scene->atlas_layer_count += shape_set->reserved_layers;
 	}
 	tfx_UpdateLibraryGPUImageData(scene->library);
+	if (tfx_GetTrailLibrary()) {
+		tfx_UpdateLibraryGPUImageData(tfx_GetTrailLibrary());
+	}
 	if (scene->second_library) {
 		tfx_UpdateLibraryGPUImageData(scene->second_library);
 	}
@@ -223,6 +363,9 @@ void example_scene_Start(example_scene_t *scene) {
 		scene->second_library_id = tfx_AddEffectTemplateToStage(scene->stage, scene->second_library_template);
 		tfx_SetEffectPosition(scene->stage, scene->second_library_id, 4.f, 1.f, -4.f);
 	}
+	if (scene->trails_enabled) {
+		example_scene__start_trails(scene);
+	}
 }
 
 //Returns true when a burst is due and fills in where it goes
@@ -266,6 +409,46 @@ void example_scene_Update(example_scene_t *scene, double elapsed_milliseconds, f
 		float gpu_angle = time * EXAMPLE_SCENE_GPU_SPEED;
 		float position[3] = { sinf(gpu_angle) * 1.5f, 0.f, 4.f };
 		tfx_UpdateSpawnLocation(scene->stage, scene->gpu_location, position);
+	}
+	if (scene->trails_toggle_requested) {
+		scene->trails_toggle_requested = false;
+		scene->trails_enabled = !scene->trails_enabled;
+		if (scene->trails_enabled) {
+			example_scene__start_trails(scene);
+		} else {
+			example_scene__detach_trails(scene);
+		}
+	}
+	if (scene->trails_enabled) {
+		if (tfx_TrailIDIsValid(scene->light_trail_id)) {
+			float light_position[3];
+			example_scene__light_trail_pose(time, light_position);
+			tfx_UpdateTrail(scene->stage, scene->light_trail_id, light_position);
+		}
+		if (tfx_TrailIDIsValid(scene->blade_trail_id)) {
+			tfxU32 cycle = (tfxU32)(scene->time / EXAMPLE_SCENE_BLADE_CYCLE_MS);
+			float cycle_time = (float)fmod(scene->time, EXAMPLE_SCENE_BLADE_CYCLE_MS);
+			float hilt[3], tip[3];
+			example_scene__blade_trail_pose(cycle_time, hilt, tip);
+			if (cycle != scene->blade_cycle) {
+				scene->blade_cycle = cycle;
+				tfx_BreakBladeTrail(scene->stage, scene->blade_trail_id, hilt, tip);
+			} else {
+				tfx_UpdateBladeTrail(scene->stage, scene->blade_trail_id, hilt, tip);
+			}
+		}
+		if (tfx_TrailIDIsValid(scene->teleport_trail_id)) {
+			tfxU32 cycle = (tfxU32)(scene->time / EXAMPLE_SCENE_TELEPORT_CYCLE_MS);
+			float cycle_time = (float)fmod(scene->time, EXAMPLE_SCENE_TELEPORT_CYCLE_MS);
+			float teleport_position[3];
+			example_scene__teleport_trail_pose(cycle_time, teleport_position);
+			if (cycle != scene->teleport_cycle) {
+				scene->teleport_cycle = cycle;
+				tfx_BreakTrail(scene->stage, scene->teleport_trail_id, teleport_position);
+			} else {
+				tfx_UpdateTrail(scene->stage, scene->teleport_trail_id, teleport_position);
+			}
+		}
 	}
 
 	tfxU32 ticks = tfx_impl_AdvanceTimer(&scene->timer, elapsed_milliseconds);
@@ -311,6 +494,10 @@ void example_scene_ToggleOrbit(example_scene_t *scene) {
 	scene->orbit_paused = !scene->orbit_paused;
 }
 
+void example_scene_ToggleTrails(example_scene_t *scene) {
+	scene->trails_toggle_requested = true;
+}
+
 void example_scene_ReloadSecondLibrary(example_scene_t *scene) {
 	scene->reload_requested = true;
 }
@@ -332,6 +519,21 @@ void example_scene_Zoom(example_scene_t *scene, float steps) {
 void example_scene_Shutdown(example_scene_t *scene) {
 	if (scene->stage) {
 		tfx_FreeStage(scene->stage);
+	}
+	if (tfx_TrailStyleIDIsValid(scene->light_trail_style)) {
+		tfx_FreeTrailStyle(scene->light_trail_style);
+		scene->light_trail_style = 0;
+	}
+	if (tfx_TrailStyleIDIsValid(scene->blade_trail_style)) {
+		tfx_FreeTrailStyle(scene->blade_trail_style);
+		scene->blade_trail_style = 0;
+	}
+	tfx_library trail_library = tfx_GetTrailLibrary();
+	if (trail_library) {
+		if (tfx_GetLibraryImageCount(trail_library) > 0) {
+			tfx_SetImagePointer(tfx_GetLibraryImage(trail_library, 0), NULL);
+		}
+		tfx_SetLibraryUVLookup(trail_library, NULL);
 	}
 	if (scene->library) {
 		tfx_FreeLibrary(scene->library);

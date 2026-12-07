@@ -748,10 +748,11 @@ bool tfx_impl_vulkan_Init(tfx_impl_vulkan_t *renderer, VkPhysicalDevice physical
 		&billboard_binding, billboard_attributes, 7, color_format, depth_format, false);
 	renderer->particle_kernel = tfx_impl_vulkan__create_compute_pipeline(renderer, shader_folder, "simulate_particles");
 	renderer->ribbon_compute_pipeline = tfx_impl_vulkan__create_compute_pipeline(renderer, shader_folder, "tfx_ribbon_compute");
+	renderer->trail_compute_pipeline = tfx_impl_vulkan__create_compute_pipeline(renderer, shader_folder, "tfx_trail_compute");
 	renderer->sprite_playback_pipeline = tfx_impl_vulkan__create_compute_pipeline(renderer, shader_folder, "tfx_sprite_playback");
 	renderer->ribbon_playback_pipeline = tfx_impl_vulkan__create_compute_pipeline(renderer, shader_folder, "tfx_ribbon_playback");
 	if (!renderer->baked_billboard_pipeline || !renderer->particle_kernel
-		|| !renderer->ribbon_compute_pipeline || !renderer->sprite_playback_pipeline || !renderer->ribbon_playback_pipeline) {
+		|| !renderer->ribbon_compute_pipeline || !renderer->trail_compute_pipeline || !renderer->sprite_playback_pipeline || !renderer->ribbon_playback_pipeline) {
 		return false;
 	}
 
@@ -1205,8 +1206,14 @@ static void tfx_impl_vulkan__set_ribbon_indexes(tfx_impl_vulkan_t *renderer, tfx
 static void tfx_impl_vulkan__build_ribbon_geometry(tfx_impl_vulkan_t *renderer, VkCommandBuffer command_buffer, tfx_impl_vulkan_ribbon_set_t *set, const tfx_impl_uniforms_t *uniforms) {
 	vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, renderer->ribbon_compute_pipeline);
 	//One dispatch per bucket, each with the bucket's own globals
+	bool bound_trail = false;
 	tfx_ribbon_dispatch_t dispatch = tfx_impl_vulkan__create_ribbon_dispatch(set);
 	while (tfx_impl_vulkan__next_ribbon_dispatch(set, &dispatch)) {
+		bool is_trail = (dispatch.flags & tfxRibbonDispatchFlags_trail) != 0;
+		if (is_trail != bound_trail) {
+			bound_trail = is_trail;
+			vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, is_trail ? renderer->trail_compute_pipeline : renderer->ribbon_compute_pipeline);
+		}
 		tfx_ribbon_bucket_globals_t *globals = tfx_GetRibbonDispatchGlobals(&dispatch);
 		if (set->stage) {
 			globals->lerp = uniforms->timer_lerp;
@@ -1399,7 +1406,7 @@ void tfx_impl_vulkan_Shutdown(tfx_impl_vulkan_t *renderer) {
 	renderer->color_ramp_layer_versions = NULL;
 	memset(&renderer->free_buffer_indexes, 0, sizeof(tfx_impl_vulkan_index_list_t));
 	memset(&renderer->free_image_indexes, 0, sizeof(tfx_impl_vulkan_index_list_t));
-	VkPipeline pipelines[] = { renderer->particle_kernel, renderer->baked_billboard_pipeline, renderer->ribbon_compute_pipeline, renderer->sprite_playback_pipeline, renderer->ribbon_playback_pipeline };
+	VkPipeline pipelines[] = { renderer->particle_kernel, renderer->baked_billboard_pipeline, renderer->ribbon_compute_pipeline, renderer->trail_compute_pipeline, renderer->sprite_playback_pipeline, renderer->ribbon_playback_pipeline };
 	for (tfxU32 index = 0; index != sizeof(pipelines) / sizeof(pipelines[0]); ++index) {
 		vkDestroyPipeline(renderer->device, pipelines[index], NULL);
 	}

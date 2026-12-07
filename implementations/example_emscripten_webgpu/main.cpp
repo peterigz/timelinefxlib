@@ -280,6 +280,9 @@ static EM_BOOL KeyDownCallback(int event_type, const EmscriptenKeyboardEvent *ev
 	} else if (strcmp(event->code, "KeyL") == 0) {
 		example_scene_ReloadSecondLibrary(&state->scene);
 		return EM_TRUE;
+	} else if (strcmp(event->code, "KeyT") == 0) {
+		example_scene_ToggleTrails(&state->scene);
+		return EM_TRUE;
 	} else if (strcmp(event->code, "KeyB") == 0) {
 		state->postfx.bloom_enabled = !state->postfx.bloom_enabled;
 		if (!state->device_lost && state->scene.stage) {

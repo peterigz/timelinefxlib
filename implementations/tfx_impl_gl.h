@@ -50,6 +50,7 @@ typedef struct tfx_impl_gl_s {
 	tfxU32 ribbon_programs[2][2];
 	tfxU32 particle_kernel;			//simulate_particles from timelinefx.slang
 	tfxU32 ribbon_compute_program;
+	tfxU32 trail_compute_program;
 	tfxU32 sprite_playback_program;
 	tfxU32 ribbon_playback_program;
 	tfxU32 empty_vertex_array;		//Core profile draws need one bound, though nothing reads vertex attributes

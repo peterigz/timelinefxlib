@@ -676,10 +676,11 @@ bool tfx_impl_dx12_Init(tfx_impl_dx12_t *renderer, ID3D12Device *device, DXGI_FO
 		billboard_elements, 8, render_target_format, depth_format, false);
 	renderer->particle_kernel = tfx_impl_dx12__create_compute_pipeline(device, renderer->particle_root_signature, shader_folder, "simulate_particles");
 	renderer->ribbon_compute_pipeline = tfx_impl_dx12__create_compute_pipeline(device, renderer->ribbon_root_signature, shader_folder, "tfx_ribbon_compute");
+	renderer->trail_compute_pipeline = tfx_impl_dx12__create_compute_pipeline(device, renderer->ribbon_root_signature, shader_folder, "tfx_trail_compute");
 	renderer->sprite_playback_pipeline = tfx_impl_dx12__create_compute_pipeline(device, renderer->sprite_playback_root_signature, shader_folder, "tfx_sprite_playback");
 	renderer->ribbon_playback_pipeline = tfx_impl_dx12__create_compute_pipeline(device, renderer->ribbon_playback_root_signature, shader_folder, "tfx_ribbon_playback");
 	if (!renderer->baked_billboard_pipeline || !renderer->particle_kernel
-		|| !renderer->ribbon_compute_pipeline || !renderer->sprite_playback_pipeline || !renderer->ribbon_playback_pipeline) {
+		|| !renderer->ribbon_compute_pipeline || !renderer->trail_compute_pipeline || !renderer->sprite_playback_pipeline || !renderer->ribbon_playback_pipeline) {
 		return false;
 	}
 
@@ -1243,8 +1244,14 @@ static void tfx_impl_dx12__build_ribbon_geometry(tfx_impl_dx12_t *renderer, ID3D
 	tfxU32 color_ramps_index = set->stage ? renderer->color_ramps_index : renderer->baked_color_ramps_index;
 
 	//One dispatch per bucket, each with the bucket's own globals
+	bool bound_trail = false;
 	tfx_ribbon_dispatch_t dispatch = tfx_impl_dx12__create_ribbon_dispatch(set);
 	while (tfx_impl_dx12__next_ribbon_dispatch(set, &dispatch)) {
+		bool is_trail = (dispatch.flags & tfxRibbonDispatchFlags_trail) != 0;
+		if (is_trail != bound_trail) {
+			bound_trail = is_trail;
+			command_list->SetPipelineState(is_trail ? renderer->trail_compute_pipeline : renderer->ribbon_compute_pipeline);
+		}
 		tfx_ribbon_bucket_globals_t *globals = tfx_GetRibbonDispatchGlobals(&dispatch);
 		if (set->stage) {
 			globals->lerp = uniforms->timer_lerp;
@@ -1450,6 +1457,7 @@ void tfx_impl_dx12_Shutdown(tfx_impl_dx12_t *renderer) {
 	}
 	TFX_IMPL_DX12_RELEASE(renderer->baked_billboard_pipeline);
 	TFX_IMPL_DX12_RELEASE(renderer->ribbon_compute_pipeline);
+	TFX_IMPL_DX12_RELEASE(renderer->trail_compute_pipeline);
 	TFX_IMPL_DX12_RELEASE(renderer->sprite_playback_pipeline);
 	TFX_IMPL_DX12_RELEASE(renderer->ribbon_playback_pipeline);
 	TFX_IMPL_DX12_RELEASE(renderer->particle_root_signature);

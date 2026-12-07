@@ -55,6 +55,7 @@ Compile each entry point on its own with slangc, which comes with the Vulkan SDK
 | `tfx_billboard_lit_fragment` | fragment | | Lights live and baked billboards on a lit layer | `tfx_billboard_push` |
 | `tfx_billboard_lit_cutout_fragment` | fragment | | Lights live and baked billboards on a lit layer that writes depth, cut at the alpha threshold | `tfx_billboard_push` |
 | `tfx_ribbon_compute` | compute | 256 | Builds a ribbon bucket's vertex and index buffers, one thread per segment | `tfx_ribbon_bucket_globals_t` |
+| `tfx_trail_compute` | compute | 256 | Builds a lightweight ribbon trail bucket's vertex and index buffers with centripetal Catmull-Rom smoothing (bind instead of `tfx_ribbon_compute` when `(dispatch.flags & tfxRibbonDispatchFlags_trail) != 0`) | `tfx_ribbon_bucket_globals_t` |
 | `tfx_ribbon_vertex` | vertex | | Transforms the ribbon vertexes and samples the over length shading graphs | `tfx_ribbon_bucket_globals_t` |
 | `tfx_ribbon_fragment` | fragment | | Shades ribbons, fading out the ones thinner than a pixel and a half | `tfx_ribbon_bucket_globals_t` |
 | `tfx_ribbon_cutout_fragment` | fragment | | Shades live and baked ribbons on a layer that writes depth, cut at the emitter's alpha threshold | `tfx_ribbon_bucket_globals_t` |
@@ -202,7 +203,7 @@ Each entry point's slots, in the order SDL_gpu wants (textures, then read only b
 | `tfx_billboard_lit_fragment`, `tfx_billboard_lit_cutout_fragment`, `tfx_ribbon_lit_fragment`, `tfx_ribbon_lit_cutout_fragment` | `FRAGMENT_TEXTURE` 0, 1, `FRAGMENT_SAMPLER` 0 | As the unlit fragments |
 | | `FRAGMENT_UNIFORM` 0 | The view with the light, `tfxVIEW_UNIFORMS_SIZE` (224) bytes |
 | `tfx_billboard_lit_vertex`, `tfx_billboard_baked_lit_vertex`, `tfx_ribbon_lit_vertex` | | The slots of `tfx_billboard_vertex`, `tfx_billboard_baked_vertex` and `tfx_ribbon_vertex` |
-| `tfx_ribbon_compute` | `COMPUTE_READ` 0 | The ribbon emitters |
+| `tfx_ribbon_compute`, `tfx_trail_compute` | `COMPUTE_READ` 0 | The ribbon emitters (and dense trail style rows appended after them) |
 | | `COMPUTE_READ` 1 | The graph lookups |
 | | `COMPUTE_READ` 2 | The ribbons |
 | | `COMPUTE_READ` 3 | The ribbon segments |
@@ -324,7 +325,7 @@ The lit fragments read the uniforms as `tfx_lit_view_uniforms`, `tfxVIEW_UNIFORM
 Each emitter's lighting word is `[wrap unorm8 << 16 | roundness unorm8 << 8 | normal mode]`. Billboards keep it in the emitter properties row's `lighting`, and ribbons above the angle type in the ribbon emitter row's `angle_type` (and `shader_type` for baked ribbons), so the angle type is `angle_type & 0xFF`. In a ribbon's word the library also sets bit 7 when the emitter's layer isn't lit, and `tfx_ribbon_compute` then skips the normals. Live ribbons read the layer's flags every update, and baked ribbons keep the flags their layer had when they were recorded.
 
 - **Billboards:** the vertex shader passes the quad's world space axes, with the normal turned towards the camera. Roundness bends that normal into a sphere across the quad, so at roundness 0 a camera facing billboard lights evenly.
-- **Ribbons:** `tfx_ribbon_compute` writes an octahedral unit normal into each vertex's `normal` on a lit layer, and 0 on the others. Radial (mode 0) points out from the ribbon's origin, so a ribbon that wraps around it is lit on the side facing the light. Surface (mode 1) is the ribbon's face, turned towards `camera_position`. Roundness bends both towards the edges, so the ribbon shades like a tube.
+- **Ribbons:** `tfx_ribbon_compute` writes an octahedral unit normal into each vertex's `normal` on a lit layer, and 0 on the others. Radial (mode 0) points out from the ribbon's origin, so a ribbon that wraps around it is lit on the side facing the light. Surface (mode 1) is the ribbon's face, turned towards `camera_position`. Roundness bends both towards the edges, so the ribbon shades like a tube. `tfx_trail_compute` writes the same output vertex and normal format using face normals only (radial mode is unsupported on trails), and shares `tfx_ribbon_compute`'s exact bindless and fixed bindings (`-D TFX_ENTRY_tfx_trail_compute`); bind it when `(dispatch.flags & tfxRibbonDispatchFlags_trail) != 0`.
 
 ## Blend modes
 

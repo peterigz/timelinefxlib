@@ -264,6 +264,8 @@ static LRESULT WINAPI WindowProcedure(HWND window, UINT message, WPARAM wparam, 
 			example_scene_ToggleOrbit(&example.scene);
 		} else if (wparam == 'L') {
 			example_scene_ReloadSecondLibrary(&example.scene);
+		} else if (wparam == 'T') {
+			example_scene_ToggleTrails(&example.scene);
 		}
 		return 0;
 	case WM_SYSCOMMAND:

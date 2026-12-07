@@ -4220,7 +4220,7 @@ tfxAPI tfxTrailID tfx_CreateTrail(tfx_stage stage, tfxTrailStyleID style_id, con
 
 /*
 Create a blade (sword swipe) ribbon trail on a stage from hilt and tip world positions (centre = midpoint, width = length(tip - hilt),
-directed axis = normalise(tip - hilt) with v = 0 at hilt and v = 1 at tip). Safe to call from the stage-driving thread while
+directed axis = normalise(tip - hilt) with v = 0 at tip and v = 1 at hilt). Safe to call from the stage-driving thread while
 tfx_UpdateStage is in flight; applied at the next tfx_UpdateStage join point.
 * @param stage           Handle to a valid tfx_stage
 * @param style_id        Valid handle returned by tfx_CreateTrailStyle (use tfxTrailAngle_blade for direct blade edges)

@@ -54,6 +54,7 @@ if (WIN32)
 		tfx_billboard_lit_fragment ps_5_0
 		tfx_billboard_lit_cutout_fragment ps_5_0
 		tfx_ribbon_compute cs_5_0
+		tfx_trail_compute cs_5_0
 		tfx_ribbon_vertex vs_5_0
 		tfx_ribbon_fragment ps_5_0
 		tfx_ribbon_cutout_fragment ps_5_0
@@ -126,6 +127,7 @@ if (TFX_EXAMPLE_SDL3)
 		tfx_billboard_baked_vertex vs_6_0
 		tfx_billboard_fragment ps_6_0
 		tfx_ribbon_compute cs_6_0
+		tfx_trail_compute cs_6_0
 		tfx_ribbon_vertex vs_6_0
 		tfx_ribbon_fragment ps_6_0
 		tfx_billboard_cutout_fragment ps_6_0
@@ -225,6 +227,7 @@ if (TFX_EXAMPLE_GL)
 		tfx_billboard_baked_vertex
 		tfx_billboard_fragment
 		tfx_ribbon_compute
+		tfx_trail_compute
 		tfx_ribbon_vertex
 		tfx_ribbon_fragment
 		tfx_billboard_cutout_fragment
@@ -281,6 +284,7 @@ if (WIN32 AND TFX_EXAMPLE_DX12)
 		tfx_billboard_baked_vertex vs_6_0
 		tfx_billboard_fragment ps_6_0
 		tfx_ribbon_compute cs_6_0
+		tfx_trail_compute cs_6_0
 		tfx_ribbon_vertex vs_6_0
 		tfx_ribbon_fragment ps_6_0
 		tfx_billboard_cutout_fragment ps_6_0
@@ -342,6 +346,7 @@ if (TFX_EXAMPLE_VULKAN)
 		tfx_billboard_baked_vertex
 		tfx_billboard_fragment
 		tfx_ribbon_compute
+		tfx_trail_compute
 		tfx_ribbon_vertex
 		tfx_ribbon_fragment
 		tfx_billboard_cutout_fragment
@@ -396,6 +401,7 @@ if (TFX_EXAMPLE_WEBGPU OR EMSCRIPTEN)
 		tfx_billboard_baked_vertex
 		tfx_billboard_fragment
 		tfx_ribbon_compute
+		tfx_trail_compute
 		tfx_ribbon_vertex
 		tfx_ribbon_fragment
 		tfx_billboard_cutout_fragment
@@ -532,6 +538,7 @@ if (APPLE AND TFX_EXAMPLE_METAL)
 		tfx_billboard_baked_vertex
 		tfx_billboard_fragment
 		tfx_ribbon_compute
+		tfx_trail_compute
 		tfx_ribbon_vertex
 		tfx_ribbon_fragment
 		tfx_billboard_cutout_fragment

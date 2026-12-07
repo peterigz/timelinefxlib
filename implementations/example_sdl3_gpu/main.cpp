@@ -205,6 +205,8 @@ int main(int argc, char **argv) {
 					example_scene_ToggleOrbit(&example.scene);
 				} else if (event.key.key == SDLK_L) {
 					example_scene_ReloadSecondLibrary(&example.scene);
+				} else if (event.key.key == SDLK_T) {
+					example_scene_ToggleTrails(&example.scene);
 				}
 			}
 		}
