@@ -747,7 +747,7 @@ static inline tfx_bool tfx__is_last_block_in_pool(const tfx_header *block) {
 #define tfx__lock_thread_access(allocator)												\
 do { \
 } while (0 != tfx__compare_and_exchange(&allocator->access, 1, 0)); \
-TFX_ASSERT(allocator->access != 0);
+TFX_ASSERT(tfx__load_relaxed(&allocator->access) != 0);
 
 #define tfx__unlock_thread_access(allocator) tfx__store_release(&allocator->access, 0);
 
@@ -7097,6 +7097,7 @@ typedef struct tfx_stage_s {
 	bool update_thread_active; 	//  update_thread_active   an update is in flight - the handshake predicate
 	bool update_thread_started; //  update_thread_started  the persistent thread exists
 	bool update_thread_exit; 	//  update_thread_exit     shutdown requested; the thread breaks out of its loop
+	bool recording_sprites; 	//  recording_sprites      sprite data recording owns this stage (checked under update_thread_mutex before draining)
 	//Stable, unique id for this stage, assigned from a global counter at creation. Used to
 	//give each stage's update thread a distinguishable name in a profiler; there is no
 	//other source of stage identity (the pointer is unstable across runs).
@@ -7639,9 +7640,15 @@ tfxINTERNAL inline void tfx__wait_for_stage_update(tfx_stage pm) {
 //it finishes. Re-entrant calls from the recording thread itself pass through
 //immediately (the editor's sprite data recording calls tfx_ReconfigureStage
 //and tfx_ClearStage while the recording flag is still set).
+tfxINTERNAL inline bool tfx__is_recording_sprites(tfx_stage pm) {
+	tfx__sync_lock(&pm->update_thread_mutex);
+	bool recording = pm->recording_sprites;
+	tfx__sync_unlock(&pm->update_thread_mutex);
+	return recording;
+}
 tfxINTERNAL inline bool tfx__is_recording_on_another_thread(tfx_stage pm) {
 	tfx__sync_lock(&pm->update_thread_mutex);
-	bool recording = (pm->flags & tfxStageFlags_recording_sprites) != 0
+	bool recording = pm->recording_sprites
 		&& !tfx__thread_id_equal(pm->recording_thread_id, tfx__current_thread_id());
 	tfx__sync_unlock(&pm->update_thread_mutex);
 	return recording;

@@ -12596,16 +12596,10 @@ tfxINTERNAL void tfx__update_stage_tick(tfx_stage pm, double elapsed_time, bool 
 			//Spawn phase — issued for every warming effect, runs in parallel
 			for (tfx_warmup_entry_t &entry : pm->warmup_effects[current_warmup_buffer]) {
 				pm->effects[entry.effect_index].state_flags |= tfxEffectStateFlags_warming_up;
+			}
+			for (tfx_warmup_entry_t &entry : pm->warmup_effects[current_warmup_buffer]) {
 				tfx_effect_index_t effect_index = { entry.effect_index, 0.f };
 				tfx__simulate_effect_spawn(pm, effect_index, pm->current_ebuff);
-				tfx_effect_state_t &effect = pm->effects[entry.effect_index];
-				if (effect.total_age < entry.millisecs) {
-					pm->warmup_effects[next_warmup_buffer].push_back(entry);
-				} else {
-					//Entry has reached its target age; clear pending_warmup so a subsequent
-					//tfx__add_warmup_effect for this effect is treated as a fresh queue insert.
-					effect.state_flags &= ~tfxEffectStateFlags_pending_warmup;
-				}
 			}
 			tfx__set_layer_starts(pm);
 			for (tfx_spawn_work_entry_t *spawn_work : pm->deffered_spawn_work) {
@@ -12615,6 +12609,17 @@ tfxINTERNAL void tfx__update_stage_tick(tfx_stage pm, double elapsed_time, bool 
 			}
 			pm->deffered_spawn_work.clear();
 			tfx__complete_all_work(&pm->work_queue);
+			//Only after spawn work joins: spawn workers read effect.state_flags (e.g. tfx__ribbon_emitter_spawns_relative)
+			for (tfx_warmup_entry_t &entry : pm->warmup_effects[current_warmup_buffer]) {
+				tfx_effect_state_t &effect = pm->effects[entry.effect_index];
+				if (effect.total_age < entry.millisecs) {
+					pm->warmup_effects[next_warmup_buffer].push_back(entry);
+				} else {
+					//Entry has reached its target age; clear pending_warmup so a subsequent
+					//tfx__add_warmup_effect for this effect is treated as a fresh queue insert.
+					effect.state_flags &= ~tfxEffectStateFlags_pending_warmup;
+				}
+			}
 			pm->user_spawn_runs.clear();
 			tfx_AdvanceRandom(&pm->threaded_random);
 
@@ -13053,43 +13058,30 @@ tfxINTERNAL void tfx__do_stage_update(tfx_stage pm, double step_length, tfxU32 s
 	tfxPROFILE;
 	TFX_ASSERT(step_length >= 0.0);		//Time can't run backwards. 0 is fine, it rewrites the instances without advancing anything
 	//Don't drain pm->work_queue here: an update can still be in flight and only its own thread may complete that queue
-	if ((pm->flags & tfxStageFlags_single_threaded) || tfxNumberOfThreadsInAdditionToMain == 0) {
-		tfx__sync_lock(&pm->update_thread_mutex);
-		if (pm->flags & tfxStageFlags_recording_sprites) {
-			//Bail without touching manager_work — the recording thread owns it and reads
-			//manager_work.elapsed_time every iteration; a stray write (e.g. caller passing
-			//0) would stall the recording (frame_length goes to 0, particles stop aging).
-			tfx__sync_unlock(&pm->update_thread_mutex);
-			return;
-		}
-		tfx__wait_for_stage_update_locked(pm);
-		pm->manager_work.elapsed_time = step_length;
-		pm->manager_work.step_count = step_count;
-		pm->manager_work.write_step_count = write_step_count;
-		pm->manager_work.pm = pm;
-		tfx__track_write_span(pm, step_length, step_count, write_step_count);
+	tfx__sync_lock(&pm->update_thread_mutex);
+	if (pm->recording_sprites) {
+		//Bail without touching manager_work — the recording thread owns it and reads
+		//manager_work.elapsed_time every iteration; a stray write (e.g. caller passing
+		//0) would stall the recording (frame_length goes to 0, particles stop aging).
+		tfx__sync_unlock(&pm->update_thread_mutex);
+		return;
+	}
+	//Drain the previous frame's update before reading or writing any stage state that the
+	//update thread touches (pm->flags, manager_work, spawn locations, global forces, trails).
+	tfx__wait_for_stage_update_locked(pm);
+	pm->manager_work.elapsed_time = step_length;
+	pm->manager_work.step_count = step_count;
+	pm->manager_work.write_step_count = write_step_count;
+	pm->manager_work.pm = pm;
+	tfx__track_write_span(pm, step_length, step_count, write_step_count);
+	const bool single_threaded = (pm->flags & tfxStageFlags_single_threaded) != 0 || tfxNumberOfThreadsInAdditionToMain == 0;
+	if (single_threaded) {
 		tfx__sync_unlock(&pm->update_thread_mutex);
 		tfx__apply_user_spawn_locations(pm, (float)(tfx__Min(step_length, (double)pm->max_frame_length) * step_count));
 		tfx__apply_global_forces(pm);
 		tfx__apply_trails(pm);
 		tfx__update_stage(pm);
 	} else {
-		tfx__sync_lock(&pm->update_thread_mutex);
-		if (pm->flags & tfxStageFlags_recording_sprites) {
-			//See comment above — same reasoning for the multi-threaded branch.
-			tfx__sync_unlock(&pm->update_thread_mutex);
-			return;
-		}
-		//Drain the previous frame's update before publishing this frame's work. Same
-		//timing as before: the join point is the start of the NEXT tfx_UpdateStage (or an
-		//explicit tfx_CompleteStageWork), never the end of this one.
-		tfx__wait_for_stage_update_locked(pm);
-		//Only after the wait: the update in flight reads manager_work outside the mutex
-		pm->manager_work.elapsed_time = step_length;
-		pm->manager_work.step_count = step_count;
-		pm->manager_work.write_step_count = write_step_count;
-		pm->manager_work.pm = pm;
-		tfx__track_write_span(pm, step_length, step_count, write_step_count);
 		//No update is running now so this is the one point where the update's view of the locations can change
 		tfx__apply_user_spawn_locations(pm, (float)(tfx__Min(step_length, (double)pm->max_frame_length) * step_count));
 		tfx__apply_global_forces(pm);
@@ -15435,6 +15427,7 @@ tfxU32 tfx_TotalSpriteCount(tfx_stage pm) {
 
 void tfx_ForceStageSingleThreaded(tfx_stage pm, bool switch_on) {
 	TFX_ASSERT_HANDLE(pm);		//Not a valid effect manager
+	tfx__wait_for_stage_update(pm);
 	if (switch_on) pm->flags |= tfxStageFlags_single_threaded; else pm->flags &= ~tfxStageFlags_single_threaded;
 }
 
