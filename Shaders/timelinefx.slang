@@ -458,7 +458,7 @@ struct tfx_ribbon {
 //Mirrors tfx_ribbon_vertex_t
 struct tfx_ribbon_vertex_row {
 	float3 position;
-	uint segment_index;					//[tessellation << 29 | tessellation index << 26 | side << 25 | position along the ribbon << 12], low 12 bits unused
+	uint segment_index;					//[tessellation << 29 | tessellation index << 26 | side << 25 | position along the ribbon << 12 | intensity attenuation (0..2047)]
 	float2 uv_offset_scale;
 	uint ribbon_index;
 	uint normal;						//Octahedral unit normal as two snorm16s, for tfx_ribbon_lit_vertex
@@ -1841,6 +1841,8 @@ tfx_ribbon_vertex_data tfx_ribbon_draw_data(tfx_ribbon_bucket_globals push, tfx_
 	output.position.xy += float2(push.ndc_offset_x, push.ndc_offset_y) * output.position.w;
 
 	const float ribbon_position = float((input.segment_index & 0x007FF000u) >> 12) / 2047.0;
+	//Trails pack 1 - speed_intensity_scale in bits 0..10; static ribbons leave them zero so segment_intensity is 1
+	const float segment_intensity = 1.0 - float(input.segment_index & 0x7FFu) * (1.0 / 2047.0);
 	const tfx_ribbon ribbon = tfx_load_ribbon(push.ribbons_index, input.ribbon_index);
 	const uint3 emitter = tfx_load_ribbon_emitter_draw(push.emitters_index, (ribbon.emitter_index_phase_seed & 0xFFFFu) + push.emitter_offset);
 	const uint lookup_offset = emitter.x;
@@ -1879,7 +1881,7 @@ tfx_ribbon_vertex_data tfx_ribbon_draw_data(tfx_ribbon_bucket_globals push, tfx_
 	output.tex_coord = float3(wrap_fraction * (image.uv.z - image.uv.x) + image.uv.x, ribbon_across * (image.uv.w - image.uv.y) + image.uv.y, float(image.texture_array_index & 0xFFFFu));
 	//.z is the emitter's alpha threshold for tfx_ribbon_cutout_fragment, 0 to 255
 	output.texture_indexes = int3(int((ribbon.texture_indexes & 0xFF000000u) >> 24), int((ribbon.texture_indexes & 0x00FF0000u) >> 16), int(saturate(asfloat(emitter.z)) * 255.0 + 0.5));
-	output.intensity_curved_alpha_map = float4(sampled_intensity * ribbon_intensity_gradient_map.x, sampled_curved_alpha * ribbon_curved_alpha.x,
+	output.intensity_curved_alpha_map = float4(sampled_intensity * ribbon_intensity_gradient_map.x * segment_intensity, sampled_curved_alpha * ribbon_curved_alpha.x,
 		sampled_alpha_sharpness * ribbon_curved_alpha.y, sampled_gradient_map * ribbon_intensity_gradient_map.y);
 	output.hue_coefficients = tfx_hue_coefficients(hue_turns * 6.28318531, output.intensity_curved_alpha_map.x);
 	return output;
@@ -4848,6 +4850,9 @@ static const uint tfx_trail_style_min_segment_length_sq_offset = 28;
 static const uint tfx_trail_style_min_speed_offset = 32;
 static const uint tfx_trail_style_inverse_speed_range_offset = 36;
 static const uint tfx_trail_style_min_width_scale_offset = 40;
+static const uint tfx_trail_style_min_intensity_speed_offset = 64;
+static const uint tfx_trail_style_inverse_intensity_speed_range_offset = 68;
+static const uint tfx_trail_style_min_intensity_scale_offset = 72;
 static const uint tfx_trail_style_sample_count_noise_offset = 76;
 static const uint tfx_trail_style_trail_time_offset = 84;
 
@@ -4861,6 +4866,9 @@ struct tfx_trail_style_frame {
 	float min_speed;
 	float inverse_speed_range;
 	float min_width_scale;
+	float min_intensity_speed;
+	float inverse_intensity_speed_range;
+	float min_intensity_scale;
 	uint sample_count_noise;
 	float trail_time;
 };
@@ -4879,6 +4887,9 @@ tfx_trail_style_frame tfx_load_trail_style(uint buffer_index, uint row) {
 	frame.min_speed = tfx_fixed_ribbon_emitters.Load<float>(base + tfx_trail_style_min_speed_offset);
 	frame.inverse_speed_range = tfx_fixed_ribbon_emitters.Load<float>(base + tfx_trail_style_inverse_speed_range_offset);
 	frame.min_width_scale = tfx_fixed_ribbon_emitters.Load<float>(base + tfx_trail_style_min_width_scale_offset);
+	frame.min_intensity_speed = tfx_fixed_ribbon_emitters.Load<float>(base + tfx_trail_style_min_intensity_speed_offset);
+	frame.inverse_intensity_speed_range = tfx_fixed_ribbon_emitters.Load<float>(base + tfx_trail_style_inverse_intensity_speed_range_offset);
+	frame.min_intensity_scale = tfx_fixed_ribbon_emitters.Load<float>(base + tfx_trail_style_min_intensity_scale_offset);
 	frame.sample_count_noise = tfx_fixed_ribbon_emitters.Load<uint>(base + tfx_trail_style_sample_count_noise_offset);
 	frame.trail_time = tfx_fixed_ribbon_emitters.Load<float>(base + tfx_trail_style_trail_time_offset);
 	return frame;
@@ -4897,6 +4908,10 @@ TFX_BINDLESS_ACCESS tfx_trail_style_frame tfx_load_trail_style(uint buffer_index
 	frame.min_speed = speed_params.x;
 	frame.inverse_speed_range = speed_params.y;
 	frame.min_width_scale = speed_params.z;
+	const float3 intensity_speed_params = TFX_RIBBON_EMITTER_ROW(buffer_index, row).fixed_angle_normal;
+	frame.min_intensity_speed = intensity_speed_params.x;
+	frame.inverse_intensity_speed_range = intensity_speed_params.y;
+	frame.min_intensity_scale = intensity_speed_params.z;
 	frame.sample_count_noise = TFX_RIBBON_EMITTER_ROW(buffer_index, row).sample_count_noise;
 	frame.trail_time = TFX_RIBBON_EMITTER_ROW(buffer_index, row).lag_time;
 	return frame;
@@ -5095,6 +5110,8 @@ void tfx_build_trail_segment(tfx_ribbon_bucket_globals push, uint global_index) 
 
 		const float shift = (1.0 - push.lerp) * style.frame_length;
 		const bool speed_width_enabled = style.inverse_speed_range > 0.0;
+		const bool speed_intensity_enabled = style.inverse_intensity_speed_range > 0.0;
+		const bool speed_sampling_enabled = speed_width_enabled || speed_intensity_enabled;
 		const bool can_use_frame_speed = !detached && style.frame_length > 1e-4;
 		float3 head_position = live_position;
 		float3 head_axis = float3(0.0, 1.0, 0.0);
@@ -5117,7 +5134,7 @@ void tfx_build_trail_segment(tfx_ribbon_bucket_globals push, uint global_index) 
 		} else {
 			const float3 frame_delta = live_position - ribbon.position;
 			head_position = ribbon.position + frame_delta * push.lerp;
-			if (speed_width_enabled && can_use_frame_speed) {
+			if (speed_sampling_enabled && can_use_frame_speed) {
 				frame_speed = length(frame_delta) * (1000.0 / style.frame_length);
 			}
 			oldest_age = since_commit + float(max(int(count) - 1, 0)) * interval - shift;
@@ -5156,6 +5173,7 @@ void tfx_build_trail_segment(tfx_ribbon_bucket_globals push, uint global_index) 
 		float2 uv_offset_scale = float2(0.0, 0.0);
 		float width = 0.0;
 		float ribbon_lerp = 0.0;
+		float speed_intensity_scale = 1.0;
 
 		if (!collapsed) {
 			tfx_trail_polyline polyline;
@@ -5172,7 +5190,8 @@ void tfx_build_trail_segment(tfx_ribbon_bucket_globals push, uint global_index) 
 
 			const float segment_age = lerp(age_start, age_end, segment_fraction);
 			const float local_age = segment_age - head_render_age;
-			ribbon_lerp = by_length ? segment_fraction : saturate(segment_age * inverse_trail_time);
+			//When detached with by_length, sweep ribbon_lerp from age_start / trail_time to 1 so short trails fade instead of freezing
+			ribbon_lerp = by_length ? lerp(saturate(age_start * inverse_trail_time), 1.0, segment_fraction) : saturate(segment_age * inverse_trail_time);
 
 			uint first_index;
 			const float local_fraction = tfx_resolve_trail_span(polyline, local_age, first_index);
@@ -5244,7 +5263,7 @@ void tfx_build_trail_segment(tfx_ribbon_bucket_globals push, uint global_index) 
 
 			const float base_width = tfx_half_to_float(ribbon_age_width >> 16);
 			float speed_width_scale = 1.0;
-			if (speed_width_enabled) {
+			if (speed_sampling_enabled) {
 				//Average adjacent segment speeds at knots point1 and point2 so 180-degree reversals never pinch to zero
 				const float half_width = base_width * 0.5;
 				const float inverse_interval_seconds = 1000.0 / max(interval, 1e-3);
@@ -5262,7 +5281,7 @@ void tfx_build_trail_segment(tfx_ribbon_bucket_globals push, uint global_index) 
 					if (short_head) {
 						if ((is_blade || !can_use_frame_speed) && has_next_point) {
 							speed_12 = tfx_trail_edge_speed(d23, point2_axis, point3_axis, half_width, inverse_interval_seconds, is_blade);
-						} else if (can_use_frame_speed) {
+						} else if (!is_blade && can_use_frame_speed) {
 							speed_12 = frame_speed;
 						} else {
 							speed_12 = tfx_trail_edge_speed(d12, point1_axis, point2_axis, half_width, inverse_head_seconds, is_blade);
@@ -5294,7 +5313,12 @@ void tfx_build_trail_segment(tfx_ribbon_bucket_globals push, uint global_index) 
 				}
 
 				const float local_speed = lerp(knot1_speed, knot2_speed, local_fraction);
-				speed_width_scale = lerp(style.min_width_scale, 1.0, saturate((local_speed - style.min_speed) * style.inverse_speed_range));
+				if (speed_width_enabled) {
+					speed_width_scale = lerp(style.min_width_scale, 1.0, saturate((local_speed - style.min_speed) * style.inverse_speed_range));
+				}
+				if (speed_intensity_enabled) {
+					speed_intensity_scale = lerp(style.min_intensity_scale, 1.0, saturate((local_speed - style.min_intensity_speed) * style.inverse_intensity_speed_range));
+				}
 			}
 
 			const float3 to_camera_raw = push.camera_position.xyz - current_position;
@@ -5345,12 +5369,13 @@ void tfx_build_trail_segment(tfx_ribbon_bucket_globals push, uint global_index) 
 		}
 
 		const uint ribbon_lerp_packed = uint(clamp(ribbon_lerp, 0.0, 1.0) * 2047.0);
+		const uint speed_attenuation = uint(clamp(1.0 - speed_intensity_scale, 0.0, 1.0) * 2047.0 + 0.5);
 		const bool draw_half_pipe = half_pipe && !collapsed;
 		const bool draw_lit = lit && !collapsed;
 		const bool bent_lit_normals = draw_lit && roundness_byte != 0u;
 		const uint flat_normal = (draw_lit && !bent_lit_normals) ? tfx_pack_octahedral_normal(face_normal) : 0u;
 		const float half_width = 0.5 * width;
-		const uint packed_meta = ribbon_lerp_packed | (roundness_byte << 11) | (draw_half_pipe ? (1u << 19) : 0u) | (bent_lit_normals ? (1u << 20) : 0u);
+		const uint packed_meta = ribbon_lerp_packed | (roundness_byte << 11) | (draw_half_pipe ? (1u << 19) : 0u) | (bent_lit_normals ? (1u << 20) : 0u) | (speed_attenuation << 21);
 
 		tfx_trail_lds_position_width[local_lane] = uint4(asuint(current_position.x), asuint(current_position.y), asuint(current_position.z), asuint(half_width));
 		tfx_trail_lds_right_meta[local_lane] = uint4(asuint(right.x), asuint(right.y), asuint(right.z), packed_meta);
@@ -5421,7 +5446,7 @@ void tfx_build_trail_segment(tfx_ribbon_bucket_globals push, uint global_index) 
 		if (v_draw_half_pipe) {
 			out_vertex.position += v_face_normal * depth_offset;
 		}
-		out_vertex.segment_index = tfx_pack_segment_data(v_ribbon_lerp_packed, push.tessellation, tessellation_step, is_side1 ? 1u : 0u);
+		out_vertex.segment_index = tfx_pack_segment_data(v_ribbon_lerp_packed, push.tessellation, tessellation_step, is_side1 ? 1u : 0u) | (v_meta >> 21);
 		out_vertex.uv_offset_scale = asfloat(uv_ribbon_flat.xy);
 		out_vertex.ribbon_index = uv_ribbon_flat.z;
 		out_vertex.normal = v_normal;

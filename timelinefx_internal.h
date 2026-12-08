@@ -4409,6 +4409,9 @@ typedef struct tfx_trail_style_s {
 	float min_speed;										//Units/sec, >= 0
 	float full_width_speed;									//Units/sec, >= 0
 	float min_width_scale;									//Clamped 0..1
+	float min_intensity_speed;								//Units/sec, >= 0
+	float max_intensity_speed;								//Units/sec, >= 0
+	float min_intensity_scale;								//Clamped 0..1
 	float stop_grace_time;									//Milliseconds, >= 0
 	float alpha_threshold;									//Clamped 0..1
 	tfxU32 layer;											//Stage render layer 0..tfxLAYERS - 1
@@ -5670,6 +5673,9 @@ typedef struct tfx_trail_properties_s {
 	float min_speed;					//Units/sec. Default 0
 	float full_width_speed;				//Units/sec, 0 = disabled. Default 0
 	float min_width_scale;				//0..1. Default 0
+	float min_intensity_speed;			//Units/sec. Default 0
+	float max_intensity_speed;			//Units/sec, <= min_intensity_speed = disabled. Default 0
+	float min_intensity_scale;			//0..1. Default 0
 	float stop_grace_time;				//Milliseconds. Default 35
 	float alpha_threshold;				//0..1. Default 0.5
 	tfxU32 lighting;					//[wrap unorm8 << 16 | roundness unorm8 << 8 | tfxRibbonNormal_surface]
@@ -5916,7 +5922,7 @@ typedef struct tfx_gpu_ribbon_emitter_s {
 //Size must agree with the shader struct size
 tfx__static_assert(sizeof(tfx_gpu_ribbon_emitter_t) == 96);
 //The fixed bindings in timelinefx.slang load these by offset
-tfx__static_assert(offsetof(tfx_gpu_ribbon_emitter_t, angle_type) == 12 && offsetof(tfx_gpu_ribbon_emitter_t, alpha_threshold) == 92);
+tfx__static_assert(offsetof(tfx_gpu_ribbon_emitter_t, angle_type) == 12 && offsetof(tfx_gpu_ribbon_emitter_t, fixed_angle_normal) == 64 && offsetof(tfx_gpu_ribbon_emitter_t, alpha_threshold) == 92);
 
 //---- GPU compute particle buffer management ----
 

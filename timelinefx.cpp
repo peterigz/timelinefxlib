@@ -2539,6 +2539,9 @@ tfx_trail_properties_t tfx__default_trail_properties(void) {
 	properties.min_speed = 0.f;
 	properties.full_width_speed = 0.f;
 	properties.min_width_scale = 0.f;
+	properties.min_intensity_speed = 0.f;
+	properties.max_intensity_speed = 0.f;
+	properties.min_intensity_scale = 0.f;
 	properties.stop_grace_time = 35.f;
 	properties.alpha_threshold = 0.5f;
 	properties.lighting = tfxLIGHTING_DEFAULT_TRAIL;
@@ -5393,6 +5396,9 @@ static const tfx_property_descriptor_t tfx__property_descriptors[] = {
 	TFX_PROPERTY_FIELD("trail_min_speed", tfxFloat, tfxPropertyOwner_trail, tfx_trail_properties_t, min_speed, 0, 0, tfxPropertyFlag_clamp_min_zero),
 	TFX_PROPERTY_FIELD("trail_full_width_speed", tfxFloat, tfxPropertyOwner_trail, tfx_trail_properties_t, full_width_speed, 0, 0, tfxPropertyFlag_clamp_min_zero),
 	TFX_PROPERTY_FIELD("trail_min_width_scale", tfxFloat, tfxPropertyOwner_trail, tfx_trail_properties_t, min_width_scale, 0, 0, tfxPropertyFlag_clamp_zero_to_one),
+	TFX_PROPERTY_FIELD("trail_min_intensity_speed", tfxFloat, tfxPropertyOwner_trail, tfx_trail_properties_t, min_intensity_speed, 0, 0, tfxPropertyFlag_clamp_min_zero),
+	TFX_PROPERTY_FIELD("trail_max_intensity_speed", tfxFloat, tfxPropertyOwner_trail, tfx_trail_properties_t, max_intensity_speed, 0, 0, tfxPropertyFlag_clamp_min_zero),
+	TFX_PROPERTY_FIELD("trail_min_intensity_scale", tfxFloat, tfxPropertyOwner_trail, tfx_trail_properties_t, min_intensity_scale, 0, 0, tfxPropertyFlag_clamp_zero_to_one),
 	TFX_PROPERTY_FIELD("trail_stop_grace_time", tfxFloat, tfxPropertyOwner_trail, tfx_trail_properties_t, stop_grace_time, 0, 0, tfxPropertyFlag_clamp_min_zero),
 	TFX_PROPERTY_FIELD("trail_alpha_threshold", tfxFloat, tfxPropertyOwner_trail, tfx_trail_properties_t, alpha_threshold, 0, 0, tfxPropertyFlag_clamp_zero_to_one),
 	TFX_PROPERTY_LIGHTING("trail_lighting_roundness", tfxPropertyOwner_trail, tfx_trail_properties_t, lighting, tfxLIGHTING_ROUNDNESS_SHIFT, 0, tfxPropertyFlag_none),
@@ -5468,7 +5474,7 @@ static const tfx_property_descriptor_t tfx__property_descriptors[] = {
 #undef TFX_PROPERTY_CUSTOM
 
 static const tfxU32 tfx__property_descriptor_count = (tfxU32)(sizeof(tfx__property_descriptors) / sizeof(tfx__property_descriptors[0]));
-static_assert(tfx__property_descriptor_count == 206, "Expected 206 descriptor properties");
+static_assert(tfx__property_descriptor_count == 209, "Expected 209 descriptor properties");
 static_assert(sizeof(int) == sizeof(tfxU32), "Property table reads 32-bit int and uint fields interchangeably");
 static_assert(sizeof(tfx_color_interpolation_mode) == sizeof(int), "Enum size must match int");
 static_assert(sizeof(tfx_emission_type) == sizeof(int), "Enum size must match int");
@@ -27293,6 +27299,9 @@ tfxTrailStyleID tfx_CreateTrailStyle(const tfx_trail_style_info_t *info) {
 	style.min_speed = (info->min_speed > 0.f) ? info->min_speed : 0.f;
 	style.full_width_speed = (info->full_width_speed > 0.f) ? info->full_width_speed : 0.f;
 	style.min_width_scale = tfx__clamp_unit_float(info->min_width_scale);
+	style.min_intensity_speed = (info->min_intensity_speed > 0.f) ? info->min_intensity_speed : 0.f;
+	style.max_intensity_speed = (info->max_intensity_speed > 0.f) ? info->max_intensity_speed : 0.f;
+	style.min_intensity_scale = tfx__clamp_unit_float(info->min_intensity_scale);
 	style.stop_grace_time = (info->stop_grace_time > 0.f) ? info->stop_grace_time : 0.f;
 	style.alpha_threshold = tfx__clamp_unit_float(info->alpha_threshold);
 	style.layer = info->layer < tfxLAYERS ? info->layer : (tfxLAYERS - 1u);
@@ -27408,6 +27417,9 @@ tfxINTERNAL void tfx__copy_trail_descriptor_to_style(tfx_trail_style_t *style, t
 	const float min_speed = src.min_speed > 0.f ? src.min_speed : 0.f;
 	const float full_width_speed = src.full_width_speed > 0.f ? src.full_width_speed : 0.f;
 	const float min_width_scale = tfx__clamp_unit_float(src.min_width_scale);
+	const float min_intensity_speed = src.min_intensity_speed > 0.f ? src.min_intensity_speed : 0.f;
+	const float max_intensity_speed = src.max_intensity_speed > 0.f ? src.max_intensity_speed : 0.f;
+	const float min_intensity_scale = tfx__clamp_unit_float(src.min_intensity_scale);
 	const float stop_grace_time = src.stop_grace_time > 0.f ? src.stop_grace_time : 0.f;
 	const float alpha_threshold = tfx__clamp_unit_float(src.alpha_threshold);
 	const tfxU32 lighting = (src.lighting & ~0xFFu) | (tfxU32)tfxRibbonNormal_surface;
@@ -27461,6 +27473,9 @@ tfxINTERNAL void tfx__copy_trail_descriptor_to_style(tfx_trail_style_t *style, t
 	style->min_speed = min_speed;
 	style->full_width_speed = full_width_speed;
 	style->min_width_scale = min_width_scale;
+	style->min_intensity_speed = min_intensity_speed;
+	style->max_intensity_speed = max_intensity_speed;
+	style->min_intensity_scale = min_intensity_scale;
 	style->stop_grace_time = stop_grace_time;
 	style->alpha_threshold = alpha_threshold;
 	style->layer = layer;
@@ -28460,6 +28475,9 @@ tfxINTERNAL tfx_gpu_ribbon_emitter_t tfx__build_gpu_trail_style_row(tfx_stage st
 	row.captured_position.x = style.min_speed;
 	row.captured_position.y = style.full_width_speed > style.min_speed ? (1.f / (style.full_width_speed - style.min_speed)) : 0.f;
 	row.captured_position.z = style.min_width_scale;
+	row.fixed_angle_normal.x = style.min_intensity_speed;
+	row.fixed_angle_normal.y = style.max_intensity_speed > style.min_intensity_speed ? (1.f / (style.max_intensity_speed - style.min_intensity_speed)) : 0.f;
+	row.fixed_angle_normal.z = style.min_intensity_scale;
 	tfxU32 gpu_flags = tfxTrailStyleGPUFlags_none;
 	if (style.overlength_follows_live) {
 		gpu_flags |= tfxTrailStyleGPUFlags_by_length;

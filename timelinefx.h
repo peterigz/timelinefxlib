@@ -823,6 +823,9 @@ typedef struct tfx_trail_style_info_s {
 	float min_speed;						//Minimum movement speed in units/sec to keep emitting (0 = jitter epsilon only). Default 0
 	float full_width_speed;					//Speed in units/sec that reaches full width (0 = disabled, constant width). Default 0
 	float min_width_scale;					//Width multiplier at min_speed, 0..1, when full_width_speed > min_speed. Default 0
+	float min_intensity_speed;				//Speed in units/sec at or below which intensity uses min_intensity_scale. Default 0
+	float max_intensity_speed;				//Speed in units/sec that reaches full intensity (<= min_intensity_speed = disabled). Default 0
+	float min_intensity_scale;				//Intensity multiplier at min_intensity_speed, 0..1, when max_intensity_speed > min_intensity_speed. Default 0
 	float stop_grace_time;					//Milliseconds below 0.8 * min_speed before auto-detaching. Default 35
 	float alpha_threshold;					//Cutout alpha threshold 0..1. Default 0.5
 	float roundness;						//Lit/half-pipe normal roundness 0..1. Default 0
