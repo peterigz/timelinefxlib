@@ -2827,7 +2827,9 @@ typedef enum {
 	tfxStartSpawnMaps,
 	tfxEndSpawnMaps,
 	tfxStartLayers,
-	tfxEndLayers
+	tfxEndLayers,
+	tfxStartTrail,
+	tfxEndTrail
 } tfx_effect_library_stream_context;
 
 // -- [Bit_fields]
@@ -3138,6 +3140,7 @@ typedef enum {
 #define tfxLIGHTING_WRAP_SHIFT 16
 #define tfxLIGHTING_DEFAULT_BILLBOARD ((128u << tfxLIGHTING_WRAP_SHIFT) | (255u << tfxLIGHTING_ROUNDNESS_SHIFT))
 #define tfxLIGHTING_DEFAULT_RIBBON ((128u << tfxLIGHTING_WRAP_SHIFT) | tfxRibbonNormal_radial)
+#define tfxLIGHTING_DEFAULT_TRAIL ((128u << tfxLIGHTING_WRAP_SHIFT) | tfxRibbonNormal_surface)
 //Only in the GPU ribbon emitter rows, set when the emitter's layer isn't lit so tfx_ribbon_compute skips the normals
 #define tfxLIGHTING_UNLIT_LAYER (1u << 7)
 
@@ -4377,6 +4380,7 @@ typedef enum {
 	tfxTrailStyleFlags_shares_graphs     = 1 << 3,			//Borrows source_ribbon->gpu_lookup_offset without its own 25-row block
 	tfxTrailStyleFlags_has_source_ribbon = 1 << 4,			//Created with a non-null source_ribbon
 	tfxTrailStyleFlags_library_uv_graphs = 1 << 5,			//Sample source ribbon overtime width and UV graphs in tfx_trail_compute
+	tfxTrailStyleFlags_has_source_trail  = 1 << 6,			//Created from an authored tfxTrailType descriptor
 } tfx_trail_style_flag_bits;
 
 typedef struct tfx_trail_style_s {
@@ -5643,6 +5647,34 @@ typedef struct tfx_ribbon_emitter_properties_s {
 	tfxU32 lighting;				//[wrap unorm8 << 16 | roundness unorm8 << 8 | tfx_ribbon_normal_mode], used on a lit layer
 } tfx_ribbon_emitter_properties_t;
 
+typedef enum {
+	tfxTrailPropertyFlags_none                    = 0,
+	tfxTrailPropertyFlags_overlength_follows_live = 1 << 0,
+} tfx_trail_property_flag_bits;
+
+typedef tfxU32 tfxTrailPropertyFlags;	//tfx_trail_property_flag_bits
+
+typedef struct tfx_trail_properties_s {
+	float trail_time;					//Milliseconds, >= 1. Default 400
+	tfxU32 max_points;					//0 = auto, or power-of-two 8..256. Default 0
+	tfxU32 segment_count;				//2..1024. Default 32
+	tfxU32 tessellation;				//1..tfxRIBBON_MAX_TESSELLATION (half-pipe only). Default 1
+	tfx_trail_angle_type angle_type;	//Default tfxTrailAngle_face_camera
+	tfx_trail_uv_type uv_type;			//Default tfxTrailUV_stretch
+	tfxTrailPropertyFlags flags;		//tfx_trail_property_flag_bits
+	float width;						//World width (non-blade default). Default 1
+	float intensity;					//Base intensity multiplier. Default 1
+	float uv_offset;					//Default 0
+	float uv_scale;						//Default 1
+	float uv_scroll;					//Tiles/sec (stretch mode). Default 0
+	float min_speed;					//Units/sec. Default 0
+	float full_width_speed;				//Units/sec, 0 = disabled. Default 0
+	float min_width_scale;				//0..1. Default 0
+	float stop_grace_time;				//Milliseconds. Default 35
+	float alpha_threshold;				//0..1. Default 0.5
+	tfxU32 lighting;					//[wrap unorm8 << 16 | roundness unorm8 << 8 | tfxRibbonNormal_surface]
+} tfx_trail_properties_t;
+
 //Stores the most recent parent effect (with global attributes) spawn control values to be applied to sub emitters.
 typedef struct tfx_parent_spawn_controls_s {
 	float life;
@@ -6330,7 +6362,7 @@ typedef struct tfx_trail_state_s {
 	tfxTrailStyleID style_id;
 	tfxU16 newest;									//Ring slot of newest committed point; live head is (newest + 1) & (P - 1)
 	tfxU16 count;									//Committed points, 0..P-1
-	tfxU32 flags;									//tfx_trail_state_flag_bits
+	tfxU32 flags;									//Low 16: tfx_trail_state_flag_bits, high 16: deterministic per-wake animation seed
 	float since_commit;								//Milliseconds since newest commit
 	float interval;									//Milliseconds between commits: trail_time / (P - 2)
 	union {
@@ -7133,6 +7165,7 @@ typedef struct tfx_stage_s {
 	tfx_vector_t<tfx_size> deferred_trail_handle_bits;	//Bitset of handles deferred by parallel Pass 1 for serial wake/break/detach/free
 	tfxU32 active_trail_handle_count;				//Occupied entries in active_trail_handles (attached + dormant)
 	tfxU32 active_trail_count;						//Total live trail rows across trail_buckets (attached + draining)
+	tfxU32 trail_wake_counter;						//Monotonic wake count for deterministic per-stroke random start frame
 	bool trails_dirty;
 	bool trail_dispatch_phase;
 	bool has_pending_trail_breaks;
@@ -7200,6 +7233,7 @@ typedef struct tfx_library_s {
 	tfx_vector_t<tfx_particle_emitter_properties_t> emitter_properties;
 	tfx_vector_t<tfx_shared_properties_t> shared_properties;
 	tfx_vector_t<tfx_ribbon_emitter_properties_t> ribbon_properties;
+	tfx_vector_t<tfx_trail_properties_t> trail_properties;
 	tfx_vector_t<tfx_gpu_particle_properties_t> particle_gpu_properties;
 	tfx_storage_map_t<tfx_sprite_data_t> pre_recorded_effects;
 
@@ -7213,6 +7247,7 @@ typedef struct tfx_library_s {
 	tfx_vector_t<tfxU32> free_particle_emitter_properties;
 	tfx_vector_t<tfxU32> free_shared_emitter_properties;
 	tfx_vector_t<tfxU32> free_ribbon_emitter_properties;
+	tfx_vector_t<tfxU32> free_trail_properties;
 	tfx_vector_t<tfxU32> free_particle_gpu_properties;
 	tfx_vector_t<tfxU32> free_paths;
 	tfx_vector_t<tfxU32> free_infos;
@@ -7788,6 +7823,8 @@ tfxAPI_EDITOR tfxU32 tfx__add_library_preview_camera_settings_effect(tfx_library
 tfxAPI_EDITOR tfxU32 tfx__allocate_library_particle_emitter_properties(tfx_library library);
 tfxAPI_EDITOR tfxU32 tfx__allocate_library_shared_properties(tfx_library library);
 tfxAPI_EDITOR tfxU32 tfx__allocate_library_ribbon_emitter_properties(tfx_library library);
+tfxAPI_EDITOR tfx_trail_properties_t tfx__default_trail_properties(void);
+tfxAPI_EDITOR tfxU32 tfx__allocate_library_trail_properties(tfx_library library);
 tfxINTERNAL tfxU32 tfx__allocate_library_particle_gpu_properties(tfx_library library);
 tfxAPI_EDITOR void tfx__update_library_compute_nodes();
 tfxAPI_EDITOR void tfx__update_library_emitter_compute_nodes(tfx_effect_descriptor_t *emitter);
@@ -7806,6 +7843,7 @@ tfxAPI_EDITOR void tfx__copy_graph_list(tfx_graph_list_t *src, tfx_graph_list_t 
 tfxAPI_EDITOR tfxU32 tfx__clone_library_particle_emitter_properties(tfx_library library, tfxU32 source_index, tfx_library destination_library);
 tfxAPI_EDITOR tfxU32 tfx__clone_library_gpu_particle_properties(tfx_library library, tfxU32 source_index, tfx_library destination_library);
 tfxAPI_EDITOR tfxU32 tfx__clone_library_ribbon_emitter_properties(tfx_library library, tfxU32 source_index, tfx_library destination_library);
+tfxAPI_EDITOR tfxU32 tfx__clone_library_trail_properties(tfx_library library, tfxU32 source_index, tfx_library destination_library);
 tfxAPI_EDITOR tfxU32 tfx__clone_library_shared_properties(tfx_library library, tfxU32 source_index, tfx_library destination_library);
 tfxINTERNAL void tfx__set_effect_library_paths(tfx_effect_descriptor effect);
 tfxINTERNAL void tfx__add_library_path(tfx_library library, tfx_effect_descriptor effect_emitter, const char *path, bool skip_existing);
@@ -7816,6 +7854,7 @@ tfxINTERNAL void tfx__free_library_properties(tfx_effect_descriptor descriptor);
 tfxINTERNAL void tfx__free_library_emitter_properties(tfx_library library, tfxU32 index);
 tfxINTERNAL void tfx__free_library_particle_gpu_properties(tfx_library library, tfxU32 index);
 tfxINTERNAL void tfx__free_library_ribbon_properties(tfx_library library, tfxU32 index);
+tfxAPI_EDITOR void tfx__free_library_trail_properties(tfx_library library, tfxU32 index);
 tfxINTERNAL void tfx__free_library_shared_properties(tfx_library library, tfxU32 index);
 tfxINTERNAL tfxU32 tfx__clone_library_graph_list(tfx_library library, tfxU32 source_index, tfx_library destination_library);
 tfxINTERNAL tfxU32 tfx__clone_library_transform_graph_list(tfx_library library, tfxU32 source_index, tfx_library destination_library);
@@ -7828,6 +7867,9 @@ tfxAPI_EDITOR tfx_particle_emitter_properties_t *tfx__get_particle_emitter_prope
 tfxAPI_EDITOR tfx_gpu_particle_properties_t *tfx__get_gpu_particle_properties(tfx_effect_descriptor e);
 tfxAPI_EDITOR tfx_shared_properties_t *tfx__get_shared_emitter_properties(tfx_effect_descriptor e);
 tfxAPI_EDITOR tfx_ribbon_emitter_properties_t *tfx__get_ribbon_emitter_properties(tfx_effect_descriptor e);
+tfxAPI_EDITOR tfx_trail_properties_t *tfx__get_trail_properties(tfx_effect_descriptor trail);
+tfxAPI_EDITOR bool tfx__is_root_descriptor(tfx_effect_descriptor descriptor);
+tfxINTERNAL void tfx__pack_trail_descriptor_gpu_graphs(tfx_effect_descriptor trail, tfx_gpu_graph_data_t out_graphs[tfxTRAIL_GPU_GRAPH_COUNT]);
 tfxAPI_EDITOR tfx_effect_descriptor tfx__add_emitter_to_effect(tfx_effect_descriptor effect, tfx_effect_descriptor e, tfx_effect_descriptor_type type);
 tfxAPI_EDITOR tfx_effect_descriptor tfx__add_effect_to_emitter(tfx_effect_descriptor effect, tfx_effect_descriptor e);
 tfxAPI_EDITOR tfxU32 tfx__count_all_effects(tfx_effect_descriptor effect, tfxU32 amount);
@@ -7839,6 +7881,7 @@ tfxAPI_EDITOR void tfx__reset_effect_graphs(tfx_effect_descriptor effect, bool a
 tfxAPI_EDITOR void tfx__reset_transform_graphs(tfx_effect_descriptor effect, bool add_node = true);
 tfxINTERNAL void tfx__reset_emitter_graphs(tfx_effect_descriptor effect, bool add_node = true);
 tfxAPI_EDITOR void tfx__reset_ribbon_graphs(tfx_effect_descriptor effect, bool add_node = true);
+tfxAPI_EDITOR void tfx__reset_trail_graphs(tfx_effect_descriptor trail, bool add_node = true);
 tfxAPI_EDITOR void tfx__update_emitter_max_life(tfx_effect_descriptor effect);
 tfxAPI_EDITOR tfx_graph_t *tfx__get_effect_graph_by_index(tfx_effect_descriptor effect, tfxU32 index);
 tfxAPI_EDITOR tfx_graph_list_t *tfx__get_library_graph_list(tfx_library_t *library, tfxU32 index);
@@ -7847,11 +7890,17 @@ tfxINTERNAL tfx_effect_descriptor tfx__begin_folder_block(tfx_library library, i
 tfxAPI_EDITOR tfx_effect_descriptor tfx__begin_effect_block(tfx_library library, int uid);
 tfxAPI_EDITOR tfx_effect_descriptor tfx__begin_emitter_block(tfx_library library, int uid);
 tfxAPI_EDITOR tfx_effect_descriptor tfx__begin_ribbon_block(tfx_library library, int uid);
+tfxAPI_EDITOR tfx_effect_descriptor tfx__begin_trail_block(tfx_library library, int uid);
 tfxAPI_EDITOR tfxU32 tfx__begin_morph_path_block(tfx_effect_descriptor ribbon);
 tfxAPI_EDITOR void tfx__end_morph_path_block(tfx_effect_descriptor ribbon, tfxU32 primary_path);
 tfxAPI_EDITOR void tfx__end_emitter_block(tfx_effect_descriptor emitter, tfx_effect_descriptor effect);
 tfxAPI_EDITOR void tfx__end_ribbon_block(tfx_effect_descriptor ribbon, tfx_effect_descriptor effect);
 tfxAPI_EDITOR void tfx__end_effect_block(tfx_effect_descriptor effect);
+tfxAPI_EDITOR void tfx__end_trail_block(tfx_effect_descriptor trail);
+tfxINTERNAL tfxU32 tfx__round_trail_max_points(tfxU32 max_points);
+tfxAPI_EDITOR bool tfx__sync_trail_style_from_descriptor(tfxTrailStyleID style_id, tfx_effect_descriptor trail_descriptor);
+tfxINTERNAL void tfx__retire_stage_trails_for_style(tfx_stage stage, tfxTrailStyleID style_id);
+tfxINTERNAL void tfx__refresh_library_trail_styles(tfx_library library);
 tfxAPI_EDITOR void tfx__update_library_after_adding_effects(tfx_library library);
 tfxAPI_EDITOR bool tfx__names_match_ignoring_case(const char *left, const char *right);
 tfxAPI_EDITOR tfx_effect_descriptor tfx__clone_effect_into_library(tfx_effect_descriptor effect_to_clone, tfx_effect_descriptor root_parent, tfx_library destination_library, tfxEffectCloningFlags flags = 0);
@@ -9971,6 +10020,7 @@ tfxINTERNAL inline bool tfx__is_graph_particle_size(tfx_graph_type type) {
 tfxINTERNAL void tfx__initialise_effect_graphs(tfx_graph_list_t *graph_list, tfxU32 bucket_size = 8);
 tfxINTERNAL void tfx__initialise_emitter_graphs(tfx_graph_list_t *graph_list, tfxU32 bucket_size = 8);
 tfxINTERNAL void tfx__initialise_ribbon_graphs(tfx_graph_list_t *graph_list, tfxU32 bucket_size = 8);
+tfxAPI_EDITOR void tfx__initialise_trail_graphs(tfx_graph_list_t *graph_list, tfxU32 bucket_size = 8);
 tfxINTERNAL void tfx__initialise_force_graphs(tfx_graph_list_t *graph_list, tfxU32 bucket_size = 2);
 tfxINTERNAL tfxErrorFlags tfx__load_effect_library_package(tfx_package package, tfx_library lib, tfx_shape_loader shape_loader, tfx_uv_lookup uv_lookup, void *user_data = nullptr, bool shapes_from_recorded_hashes = false);
 tfxINTERNAL void tfx__build_gpu_shape_data(tfx_vector_t<tfx_image_data_t> *particle_shapes, tfx_gpu_shapes shape_data, tfx_uv_lookup uv_lookup);

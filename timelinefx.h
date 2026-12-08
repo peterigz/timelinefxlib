@@ -451,6 +451,21 @@ typedef enum {
 	tfxRibbon_overlength_end = tfxRibbon_overlength_lag_profile_index + 1,
 } tfx_ribbon_graph_index;
 
+typedef enum {
+	tfxTrail_overtime_red_index,
+	tfxTrail_overtime_green_index,
+	tfxTrail_overtime_blue_index,
+	tfxTrail_overtime_blendfactor_index,
+	tfxTrail_overtime_heat_response_index,
+	tfxTrail_overlength_intensity_index,
+	tfxTrail_overlength_alpha_sharpness_index,
+	tfxTrail_overlength_curved_alpha_index,
+	tfxTrail_overlength_gradient_map_index,
+	tfxTrail_overlength_width_index,
+	tfxTrail_overlength_hue_index,
+	tfxTrailGraphs_max_index
+} tfx_trail_graph_index;
+
 //tfx_effect_descriptor_t type - effect contains emitters, and emitters spawn particles, but they both share the same struct for simplicity
 typedef enum {
 	tfxEffectType,
@@ -461,6 +476,7 @@ typedef enum {
 	//enum for graph_list types, but they're here for now.
 	tfxForceType,
 	tfxTransformType,
+	tfxTrailType,
 	tfxMaxDescriptorTypes
 } tfx_effect_descriptor_type;
 
@@ -2030,7 +2046,7 @@ Get the number of top level descriptors in a library, which are effects and fold
 tfxAPI tfxU32 tfx_GetLibraryRootDescriptorCount(tfx_library library);
 
 /*
-Get the type of an effect descriptor: tfxEffectType, tfxEmitterType (particle emitter), tfxRibbonType or tfxFolder
+Get the type of an effect descriptor: tfxEffectType, tfxEmitterType (particle emitter), tfxRibbonType, tfxTrailType or tfxFolder
 * @param descriptor             A valid effect descriptor
 */
 tfxAPI tfx_effect_descriptor_type tfx_GetDescriptorType(tfx_effect_descriptor descriptor);
@@ -4176,6 +4192,37 @@ or library refreshes; call from the main thread when no conflicting update is ru
 * @returns               Generational tfxTrailStyleID, or an invalid id on failure or when all 4095 style slots are full (check with tfx_TrailStyleIDIsValid)
 */
 tfxAPI tfxTrailStyleID tfx_CreateTrailStyle(const tfx_trail_style_info_t *info);
+
+/*
+Create a reusable ribbon trail style linked to an authored tfxTrailType descriptor in a loaded library. Borrows the descriptor's
+shape, color ramp, over-length GPU graphs, lighting and layer. Subsequent tfx_RefreshLibrary calls patch scalar, color ramp and
+curve edits in place on live trails, and retire active rings (keeping tfxTrailID handles valid and dormant at their last pose) if
+a structural bucket-key field (segment_count, tessellation, max_points, layer, angle_type) changes. Not thread-safe with concurrent
+stage updates or library refreshes; call from the main thread when no conflicting update is running.
+* @param trail_descriptor Valid tfxTrailType descriptor inside a loaded library
+* @returns                Generational tfxTrailStyleID, or an invalid id on failure (check with tfx_TrailStyleIDIsValid)
+*/
+tfxAPI tfxTrailStyleID tfx_CreateTrailStyleFromDescriptor(tfx_effect_descriptor trail_descriptor);
+
+/*
+Create a reusable ribbon trail style from an authored tfxTrailType descriptor located at path in library (for example "SwordSwipe"
+or "Combat/SwordSwipe"). Convenience wrapper over tfx_GetLibraryDescriptor and tfx_CreateTrailStyleFromDescriptor. Not thread-safe
+with concurrent stage updates or library refreshes; call from the main thread when no conflicting update is running.
+* @param library          Handle to a valid tfx_library
+* @param path             Full path of the trail descriptor inside library
+* @returns                Generational tfxTrailStyleID, or an invalid id on failure (check with tfx_TrailStyleIDIsValid)
+*/
+tfxAPI tfxTrailStyleID tfx_CreateTrailStyleFromLibrary(tfx_library library, const char *path);
+
+/*
+Set the runtime sort key on a trail style (default 0). Sort keys partition trail ribbon buckets just like tfx_SetEffectSortKey and
+are never serialized in .tfx files. If the sort key changes while trails of this style are active on any stage, their active rings
+are retired and their tfxTrailID handles reset to dormant so they re-wake cleanly in the new bucket on the next move. Not
+thread-safe with concurrent stage updates; waits for in-flight stage work before retiring rings.
+* @param style_id         Handle returned by tfx_CreateTrailStyle, tfx_CreateTrailStyleFromDescriptor or tfx_CreateTrailStyleFromLibrary
+* @param sort_key         Runtime sort key for ribbon bucket partitioning
+*/
+tfxAPI void tfx_SetTrailStyleSortKey(tfxTrailStyleID style_id, tfxU32 sort_key);
 
 /*
 Free a trail style and recycle its slot, custom color ramp row and 25-row GPU graph lookup block. Stale handles are silent no-ops;
