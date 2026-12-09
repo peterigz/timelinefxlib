@@ -10764,7 +10764,7 @@ void tfx_SetTemplateEmitterForceOrigin(tfx_effect_template t, const char *emitte
 	tfx__set_template_override(t, &template_override);
 }
 
-void tfx_SetTemplateEmitterForceOriginVec3(tfx_effect_template t, const char *emitter_path, tfxU32 force_index, float origin[3]) {
+void tfx_SetTemplateEmitterForceOriginVec3(tfx_effect_template t, const char *emitter_path, tfxU32 force_index, const float origin[3]) {
 	TFX_ASSERT(origin);	//Origin array must not be null
 	if (!origin) return;
 	tfx_SetTemplateEmitterForceOrigin(t, emitter_path, force_index, origin[0], origin[1], origin[2]);
@@ -11216,7 +11216,7 @@ tfxEffectID tfx_AddEffectTemplateToStage(tfx_stage pm, tfx_effect_template effec
 }
 
 bool tfx_EffectIDIsValid(tfxEffectID id) {
-	return id != tfxINVALID;
+	return id != tfxINVALID && tfx__effect_generation(id) != 0;
 }
 
 bool tfx_AnimationIDIsValid(tfxAnimationID id) {
@@ -11395,10 +11395,14 @@ tfxINTERNAL void tfx__reset_effect_state(tfx_stage pm, tfxU32 effect_slot, tfx_e
 	effect_state->age = 0.f;
 	effect_state->total_age = effect_state->age;
 	effect_state->held_age = 0.f;
-	effect_state->state_flags = 0;
+	effect_state->state_flags = tfxEffectStateFlags_no_tween_this_update;
 	effect_state->effect_flags = effect->effect_flags;
-	effect_state->local_position = tfx_vec3_t();
-	effect_state->local_rotations = tfx_vec3_t();
+	effect_state->local_position = { 0.f, 0.f, 0.f };
+	effect_state->world_position = { 0.f, 0.f, 0.f };
+	effect_state->captured_position = { 0.f, 0.f, 0.f };
+	effect_state->translation = { 0.f, 0.f, 0.f };
+	effect_state->local_rotations = { 0.f, 0.f, 0.f };
+	effect_state->overall_scale = 1.f;
 	effect_state->timeout = 1000.f;
 	effect_state->timeout_counter = 0;
 	effect_state->spawn_multipliers = tfx__unit_spawn_controls();
@@ -16294,7 +16298,7 @@ bool tfx__effect_emitters_fit(tfx_stage pm, tfx_effect_descriptor effect) {
 }
 
 
-void tfx_SetStageCamera(tfx_stage pm, float front[3], float position[3]) {
+void tfx_SetStageCamera(tfx_stage pm, const float front[3], const float position[3]) {
 	pm->camera_front.x = front[0];
 	pm->camera_front.y = front[1];
 	pm->camera_front.z = front[2];
@@ -22485,7 +22489,6 @@ tfxU32 tfx__compute_max_gpu_particles(tfx_effect_descriptor child) {
 //The pool hands out whole multiples of this, so ring ranges never leave a sliver too small to reuse
 #define tfxGPU_BUFFER_GRANULARITY 64
 #define tfxGPU_EXPIRY_MARGIN 1.0
-#define tfxGPU_WARMED_BATCHES 16
 #define tfxUNFETCHED_GPU_UPDATES_TIP 600
 
 tfxINTERNAL tfxU32 tfx__round_up_gpu_ring_capacity(tfxU32 capacity) {
@@ -22765,17 +22768,18 @@ tfxINTERNAL double tfx__gpu_batch_start_ms(tfx_stage pm, const tfx_gpu_particle_
 }
 
 //Only for the tick that hands a warmed bank over, every other tick's batch is measured by its pack. Counts the bank rows that will
-//be packed and sets them as tracking batches. A bank whose ages spread wider than a frame is packed in age order, so it's split
-//into batches that can each be bumped as they die instead of all waiting on the youngest.
+//be packed and splits them into frame-width age buckets so the ring head reclaims slots tick by tick like steady state.
 tfxINTERNAL tfxU32 tfx__set_gpu_batches(tfx_stage pm, tfx_gpu_particle_group_t &group, tfxU32 particles_index) {
 	tfx_soa_buffer_t &buffer = pm->particle_array_buffers[particles_index];
 	tfx_particle_soa_t &bank = pm->particle_arrays[particles_index];
 	const double previous_time_ms = tfx__gpu_batch_start_ms(pm, group);
+	const float bucket_ms = pm->frame_length > 0.0 ? (float)pm->frame_length : (pm->warmup_delta_time > 0.0 ? (float)pm->warmup_delta_time : 1000.f / 60.f);
 	tfxU32 live = 0;
+	tfxU32 batch_count = 0;
+	float batch_oldest_age = 0.f;
+	float batch_youngest_age = 0.f;
 	float longest_remaining_life = 0.f;
 	float shortest_remaining_life = tfxMAX_FLOAT;
-	float youngest_age = tfxMAX_FLOAT;
-	float oldest_age = 0.f;
 	for (tfxU32 i = 0; i != buffer.current_size; ++i) {
 		const tfxU32 index = tfx__get_circular_index(&buffer, i);
 		if (bank.flags_single_loop_count[index] & tfxParticleFlags_remove) {
@@ -22783,37 +22787,27 @@ tfxINTERNAL tfxU32 tfx__set_gpu_batches(tfx_stage pm, tfx_gpu_particle_group_t &
 		}
 		const float age = bank.age[index];
 		const float remaining_life = 1.f / bank.inv_max_age[index] - age;
+		if (batch_count > 0) {
+			const float next_oldest_age = tfx__Max(batch_oldest_age, age);
+			const float next_youngest_age = tfx__Min(batch_youngest_age, age);
+			if (next_oldest_age - next_youngest_age >= bucket_ms) {
+				tfx__push_gpu_batch(group, previous_time_ms, longest_remaining_life, shortest_remaining_life, batch_count);
+				batch_count = 0;
+				longest_remaining_life = 0.f;
+				shortest_remaining_life = tfxMAX_FLOAT;
+			}
+		}
+		if (batch_count == 0) {
+			batch_oldest_age = age;
+			batch_youngest_age = age;
+		} else {
+			batch_oldest_age = tfx__Max(batch_oldest_age, age);
+			batch_youngest_age = tfx__Min(batch_youngest_age, age);
+		}
 		longest_remaining_life = tfx__Max(longest_remaining_life, remaining_life);
 		shortest_remaining_life = tfx__Min(shortest_remaining_life, remaining_life);
-		youngest_age = tfx__Min(youngest_age, age);
-		oldest_age = tfx__Max(oldest_age, age);
+		batch_count++;
 		live++;
-	}
-	if (live == 0) {
-		return 0;
-	}
-	if (oldest_age - youngest_age <= (float)pm->frame_length) {
-		tfx__push_gpu_batch(group, previous_time_ms, longest_remaining_life, shortest_remaining_life, live);
-		return live;
-	}
-	const tfxU32 batch_size = (live + tfxGPU_WARMED_BATCHES - 1) / tfxGPU_WARMED_BATCHES;
-	tfxU32 batch_count = 0;
-	longest_remaining_life = 0.f;
-	shortest_remaining_life = tfxMAX_FLOAT;
-	for (tfxU32 i = 0; i != buffer.current_size; ++i) {
-		const tfxU32 index = tfx__get_circular_index(&buffer, i);
-		if (bank.flags_single_loop_count[index] & tfxParticleFlags_remove) {
-			continue;
-		}
-		const float remaining_life = 1.f / bank.inv_max_age[index] - bank.age[index];
-		longest_remaining_life = tfx__Max(longest_remaining_life, remaining_life);
-		shortest_remaining_life = tfx__Min(shortest_remaining_life, remaining_life);
-		if (++batch_count == batch_size) {
-			tfx__push_gpu_batch(group, previous_time_ms, longest_remaining_life, shortest_remaining_life, batch_count);
-			batch_count = 0;
-			longest_remaining_life = 0.f;
-			shortest_remaining_life = tfxMAX_FLOAT;
-		}
 	}
 	if (batch_count) {
 		tfx__push_gpu_batch(group, previous_time_ms, longest_remaining_life, shortest_remaining_life, batch_count);
@@ -23744,28 +23738,22 @@ typedef struct tfx_effect_instances_s {
 	bool played_out;			//Had locations and they've all gone, rather than never having had one
 } tfx_effect_instances_t;
 
-tfxU32 tfx_DescribeStage(tfx_stage pm, char *buffer, tfxU32 buffer_size) {
-	TFX_ASSERT_HANDLE(pm);
-	TFX_ASSERT(buffer || buffer_size == 0);
+tfxINTERNAL void tfx__describe_stage(tfx_text_writer_t *writer, tfx_stage pm) {
 	const tfx_stage_diagnostics_t diagnostics = tfx_GetStageDiagnostics(pm);
-	tfx_text_writer_t writer = { buffer, buffer_size, 0, 0, false, false };
-	if (buffer_size) {
-		buffer[0] = '\0';
-	}
-	tfx__write_line(&writer, "Stage: %u effects, %u emitters, %u CPU particles", diagnostics.effect_count, diagnostics.emitter_count, diagnostics.cpu_particles);
+	tfx__write_line(writer, "Stage: %u effects, %u emitters, %u CPU particles", diagnostics.effect_count, diagnostics.emitter_count, diagnostics.cpu_particles);
 	const tfx_gpu_particle_stats_t &gpu = diagnostics.gpu;
 	if (!pm->gpu_pool_allocator) {
-		tfx__write_line(&writer, "GPU simulation: off, the stage has no gpu_particle_capacity");
+		tfx__write_line(writer, "GPU simulation: off, the stage has no gpu_particle_capacity");
 	} else {
-		tfx__write_line(&writer, "GPU simulation: %s. Pool of %u slots (%.1f MB), %u allocated to %u rings. %u slots in use, about %u particles alive. %u blocked emitters, %llu dropped spawns, %u updates since the last tfx_GetGPUParticleFrame",
+		tfx__write_line(writer, "GPU simulation: %s. Pool of %u slots (%.1f MB), %u allocated to %u rings. %u slots in use, about %u particles alive. %u blocked emitters, %llu dropped spawns, %u updates since the last tfx_GetGPUParticleFrame",
 			diagnostics.gpu_simulation_on ? "on" : "off with tfx_SetStageGPUSimulation, so effects added now run on the CPU", gpu.capacity, (double)tfx_GetGPUParticleBufferSizes(pm).pool_bytes / (1024.0 * 1024.0), gpu.allocated, gpu.ring_count, gpu.slots_in_use,
 			gpu.estimated_live_particles, gpu.blocked_emitters, (unsigned long long)gpu.dropped_spawns, diagnostics.unfetched_gpu_updates);
 	}
 	if (pm->info.global_library_indexes) {
-		tfx__write_line(&writer, "Library indexes: global. Draw with the global properties, shapes and color ramps that tfx_UpdateGlobalGPUData builds%s",
+		tfx__write_line(writer, "Library indexes: global. Draw with the global properties, shapes and color ramps that tfx_UpdateGlobalGPUData builds%s",
 			tfxStore->global_layout_complete ? "" : ". Some libraries didn't fit in the global buffers, so their effects can't be added");
 	} else {
-		tfx__write_line(&writer, "Library indexes: per library. Draw each effect with its own library's properties, shapes and color ramps");
+		tfx__write_line(writer, "Library indexes: per library. Draw each effect with its own library's properties, shapes and color ramps");
 	}
 
 	tfx_vector_t<tfx_emitter_problem_t> emitter_problems;
@@ -23802,30 +23790,30 @@ tfxU32 tfx_DescribeStage(tfx_stage pm, char *buffer, tfxU32 buffer_size) {
 		tfx_str256_t path;
 		tfx__template_path(problem.emitter, &path);
 		if (problem.blocked_instances) {
-			tfx__write_line(&writer, "Blocked: GPU emitter \"%s\" got no ring in %u instances, so it spawns nothing. It needs %u slots and %u of the pool's %u are free. Raise gpu_particle_capacity",
+			tfx__write_line(writer, "Blocked: GPU emitter \"%s\" got no ring in %u instances, so it spawns nothing. It needs %u slots and %u of the pool's %u are free. Raise gpu_particle_capacity",
 				path.c_str(), problem.blocked_instances, tfx__round_up_gpu_ring_capacity(tfx_GetEmitterGPUCapacity(problem.emitter)), gpu.capacity - gpu.allocated, gpu.capacity);
 		}
 		if (problem.dropped_spawns && tfx__gpu_drop_from_update_length(problem.emitter, problem.location_count, problem.dropped_update_length)) {
-			tfx__write_line(&writer, "Dropping spawns: GPU emitter \"%s\" dropped %llu spawns: its ring of %u is sized for %u locations at %.3g updates a second, but updates of up to %.1f ms dropped them. Set tfx_SetGPUSizingUpdateRate to your slowest update rate before you size the pool, or catch up with tfx_UpdateStageSubSteps, or raise the ring with tfx_SetTemplateEmitterGPUCapacity",
+			tfx__write_line(writer, "Dropping spawns: GPU emitter \"%s\" dropped %llu spawns: its ring of %u is sized for %u locations at %.3g updates a second, but updates of up to %.1f ms dropped them. Set tfx_SetGPUSizingUpdateRate to your slowest update rate before you size the pool, or catch up with tfx_UpdateStageSubSteps, or raise the ring with tfx_SetTemplateEmitterGPUCapacity",
 				path.c_str(), (unsigned long long)problem.dropped_spawns, problem.ring_capacity, tfx__gpu_ring_sized_locations(problem.emitter), tfx__gpu_sizing_rate(problem.emitter), problem.dropped_update_length);
 		} else if (problem.dropped_spawns && problem.emitter->state_properties.gpu_capacity_override && problem.location_count > 1) {
-			tfx__write_line(&writer, "Dropping spawns: GPU emitter \"%s\" dropped %llu spawns because its ring of %u, set with tfx_SetTemplateEmitterGPUCapacity, was full with %u spawn locations playing on it. Raise it, to about %u if %u was meant for one location",
+			tfx__write_line(writer, "Dropping spawns: GPU emitter \"%s\" dropped %llu spawns because its ring of %u, set with tfx_SetTemplateEmitterGPUCapacity, was full with %u spawn locations playing on it. Raise it, to about %u if %u was meant for one location",
 				path.c_str(), (unsigned long long)problem.dropped_spawns, problem.ring_capacity, problem.location_count, tfx__gpu_capacity_for_locations(problem.ring_capacity, problem.location_count), problem.ring_capacity);
 		} else if (problem.dropped_spawns && problem.location_count > 1) {
-			tfx__write_line(&writer, "Dropping spawns: GPU emitter \"%s\" dropped %llu spawns because its ring of %u was full, with %u spawn locations playing on it. Size the template with tfx_SetTemplateGPUCapacityForLocations(template, N), N being the most locations that ever play at once, at least %u",
+			tfx__write_line(writer, "Dropping spawns: GPU emitter \"%s\" dropped %llu spawns because its ring of %u was full, with %u spawn locations playing on it. Size the template with tfx_SetTemplateGPUCapacityForLocations(template, N), N being the most locations that ever play at once, at least %u",
 				path.c_str(), (unsigned long long)problem.dropped_spawns, problem.ring_capacity, problem.location_count, problem.location_count);
 		} else if (problem.dropped_spawns) {
-			tfx__write_line(&writer, "Dropping spawns: GPU emitter \"%s\" dropped %llu spawns because its ring of %u was full. Raise it with tfx_SetTemplateEmitterGPUCapacity",
+			tfx__write_line(writer, "Dropping spawns: GPU emitter \"%s\" dropped %llu spawns because its ring of %u was full. Raise it with tfx_SetTemplateEmitterGPUCapacity",
 				path.c_str(), (unsigned long long)problem.dropped_spawns, problem.ring_capacity);
 		}
 	}
 	emitter_problems.free();
 
 	if (diagnostics.unfetched_gpu_updates > 2) {
-		tfx__write_line(&writer, "Unfetched: %u updates since the last tfx_GetGPUParticleFrame, all kept for the next fetch. Fetch and dispatch every frame you update", diagnostics.unfetched_gpu_updates);
+		tfx__write_line(writer, "Unfetched: %u updates since the last tfx_GetGPUParticleFrame, all kept for the next fetch. Fetch and dispatch every frame you update", diagnostics.unfetched_gpu_updates);
 	}
 	if (pm->flags & tfxStageFlags_library_freed) {
-		tfx__write_line(&writer, "Out of date: tfx_FreeLibrary removed effects from this stage and it hasn't updated since, so its instances still include them. Call tfx_UpdateStage(stage, 0) before drawing");
+		tfx__write_line(writer, "Out of date: tfx_FreeLibrary removed effects from this stage and it hasn't updated since, so its instances still include them. Call tfx_UpdateStage(stage, 0) before drawing");
 	}
 
 	tfx_vector_t<tfx_effect_instances_t> waiting_effects;
@@ -23855,21 +23843,39 @@ tfxU32 tfx_DescribeStage(tfx_stage pm, char *buffer, tfxU32 buffer_size) {
 		waiting->instances++;
 	}
 	for (const tfx_effect_instances_t &waiting : waiting_effects) {
-		if (waiting.played_out) {
-			tfx__write_line(&writer, "No spawn locations left: \"%s\" (%u instances) had spawn locations and they've all gone, but the effect keeps running until it's expired. Soft expire it, add the next location, or add locations with tfxSpawnLocationAdd_expire_effect so it ends when they do", waiting.effect->name.c_str(), waiting.instances);
+		if (waiting.played_out && waiting.instances > 1) {
+			tfx__write_line(writer, "No spawn locations left: \"%s\" (%u instances) had spawn locations and they've all gone, but the effect keeps running until it's expired. Soft expire it, add the next location, or add locations with tfxSpawnLocationAdd_expire_effect so it ends when they do", waiting.effect->name.c_str(), waiting.instances);
+		} else if (waiting.played_out) {
+			tfx__write_line(writer, "Idle with no spawn locations: \"%s\" (1 instance) has no spawn locations left. Normal for a shared effect between bursts; otherwise soft expire it or add locations with tfxSpawnLocationAdd_expire_effect", waiting.effect->name.c_str());
 		} else {
-			tfx__write_line(&writer, "No spawn locations right now: \"%s\" (%u instances) spawns nothing until it has one, see tfx_AddSpawnLocation", waiting.effect->name.c_str(), waiting.instances);
+			tfx__write_line(writer, "No spawn locations right now: \"%s\" (%u instances) spawns nothing until it has one, see tfx_AddSpawnLocation", waiting.effect->name.c_str(), waiting.instances);
 		}
 	}
 	for (tfx_library library : libraries) {
 		tfx_str512_t names;
 		if (tfx__error_flag_names(library->error_flags, &names)) {
-			tfx__write_line(&writer, "Library \"%s\" has these tfxErrorCode_ flags set: %s", tfx__library_name(library), names.c_str());
+			tfx__write_line(writer, "Library \"%s\" has these tfxErrorCode_ flags set: %s", tfx__library_name(library), names.c_str());
 		}
 	}
 	waiting_effects.free();
 	libraries.free();
+}
+
+tfxU32 tfx_DescribeStage(tfx_stage pm, char *buffer, tfxU32 buffer_size) {
+	TFX_ASSERT_HANDLE(pm);
+	TFX_ASSERT(buffer || buffer_size == 0);
+	tfx_text_writer_t writer = { buffer, buffer_size, 0, 0, false, false };
+	if (buffer_size) {
+		buffer[0] = '\0';
+	}
+	tfx__describe_stage(&writer, pm);
 	return writer.needed + 1;
+}
+
+void tfx_PrintStage(tfx_stage stage) {
+	TFX_ASSERT_HANDLE(stage);
+	tfx_text_writer_t writer = { nullptr, 0, 0, 0, false, true };
+	tfx__describe_stage(&writer, stage);
 }
 
 tfxINTERNAL const char *tfx__emission_type_name(tfx_emission_type emission_type) {
@@ -23934,6 +23940,9 @@ tfxINTERNAL void tfx__describe_library_emitter(tfx_text_writer_t *writer, tfx_ef
 	if (shared_flags & tfxSharedEmitterPropertyFlags_relative_position) {
 		details.Appendf(", relative");
 	}
+	if (emitter->state_properties.property_flags & tfxEmitterPropertyFlags_enable_global_forces) {
+		details.Appendf(", global forces");
+	}
 	const char *draws_nothing_reason = tfx__emitter_draws_nothing_reason(emitter);
 	if (draws_nothing_reason) {
 		details.Appendf(", draws nothing because %s", draws_nothing_reason);
@@ -23996,6 +24005,10 @@ tfxINTERNAL void tfx__describe_library_effect(tfx_text_writer_t *writer, tfx_eff
 	} else {
 		plays.Setf("%s", at_user_locations ? "each location plays until removed" : "plays until expired");
 	}
+	tfx_str64_t warmup;
+	if (effect->warmup_time > 0.f) {
+		warmup.Setf(", warmup %.0fms", effect->warmup_time);
+	}
 	tfx_str256_t bounds;
 	if (tfx__effect_has_approximate_bounds(effect)) {
 		const tfx_vec3_t size = effect->approx_bounds_max - effect->approx_bounds_min;
@@ -24005,8 +24018,23 @@ tfxINTERNAL void tfx__describe_library_effect(tfx_text_writer_t *writer, tfx_eff
 			effect->approx_bounds_min.y, effect->approx_bounds_max.y,
 			effect->approx_bounds_min.z, effect->approx_bounds_max.z);
 	}
-	tfx__write_line(writer, "Effect \"%s\": %s%s%s", effect->path.c_str(), plays.c_str(),
+	tfx__write_line(writer, "Effect \"%s\": %s%s%s%s", effect->path.c_str(), plays.c_str(), warmup.c_str(),
 		at_user_locations ? ", spawns at user spawn locations (tfx_AddSpawnLocation)" : "", bounds.c_str());
+	if (effect->bookmarks[0].time != 0.f) {
+		char bookmarks[1024];
+		tfxU32 offset = 0;
+		bookmarks[0] = '\0';
+		for (tfxU32 bookmark_index = 0; bookmark_index != tfxMAX_BOOKMARKS && effect->bookmarks[bookmark_index].time != 0.f && offset + 1 < sizeof(bookmarks); ++bookmark_index) {
+			const tfx_bookmark_t &bookmark = effect->bookmarks[bookmark_index];
+			int written = snprintf(bookmarks + offset, sizeof(bookmarks) - offset, "%s\"%s\" @ %.0fms",
+				bookmark_index ? ", " : "", bookmark.name.c_str(), bookmark.time);
+			if (written <= 0) {
+				break;
+			}
+			offset += tfx__Min((tfxU32)written, (tfxU32)sizeof(bookmarks) - 1 - offset);
+		}
+		tfx__write_line(writer, "  Bookmarks: %s", bookmarks);
+	}
 	for (tfx_effect_descriptor child : effect->children) {
 		if ((child->type == tfxEmitterType || child->type == tfxRibbonType) && !tfx__is_descriptor_hidden(child)) {
 			tfx__describe_library_emitter(writer, child);
@@ -24049,6 +24077,16 @@ tfxINTERNAL void tfx__describe_library(tfx_text_writer_t *writer, tfx_library li
 					tfx__describe_library_trail(writer, effect);
 				}
 			}
+		}
+	}
+	if (library->particle_shapes.Size() > 0) {
+		tfx__write_line(writer, "Shapes (%u):", library->particle_shapes.Size());
+		for (tfxU32 shape_index = 0; shape_index != library->particle_shapes.Size(); ++shape_index) {
+			const tfx_image_data_t &shape = library->particle_shapes.data[shape_index];
+			tfxU32 frames = shape.animation_frames >= 1.f ? (tfxU32)shape.animation_frames : 1u;
+			tfx__write_line(writer, "  [%u] \"%s\" %ux%u (%u frame%s)",
+				shape_index, shape.name.c_str(), (tfxU32)shape.image_size.x, (tfxU32)shape.image_size.y,
+				frames, frames == 1u ? "" : "s");
 		}
 	}
 }
@@ -25551,7 +25589,7 @@ void tfx_SetEffectPosition(tfx_stage pm, tfxEffectID effect_index, float x, floa
 	pm->effects[tfx__effect_slot(effect_index)].local_position = position;
 }
 
-void tfx_SetEffectPositionVec3(tfx_stage pm, tfxEffectID effect_index, float position[3]) {
+void tfx_SetEffectPositionVec3(tfx_stage pm, tfxEffectID effect_index, const float position[3]) {
 	TFX_VALIDATE_EFFECT(pm, effect_index, );
 	pm->effects[tfx__effect_slot(effect_index)].local_position = { position[0], position[1], position[2] };
 }
@@ -25563,7 +25601,7 @@ void tfx_TeleportEffect(tfx_stage pm, tfxEffectID effect_index, float x, float y
 	effect.state_flags |= tfxEffectStateFlags_no_tween_this_update;
 }
 
-void tfx_TeleportEffectVec3(tfx_stage pm, tfxEffectID effect_index, float position[3]) {
+void tfx_TeleportEffectVec3(tfx_stage pm, tfxEffectID effect_index, const float position[3]) {
 	TFX_VALIDATE_EFFECT(pm, effect_index, );
 	tfx_effect_state_t &effect = pm->effects[tfx__effect_slot(effect_index)];
 	effect.local_position = { position[0], position[1], position[2] };
@@ -25571,7 +25609,7 @@ void tfx_TeleportEffectVec3(tfx_stage pm, tfxEffectID effect_index, float positi
 }
 
 bool tfx__valid_effect_id(tfx_stage pm, tfxEffectID id) {
-	if (id == tfxINVALID) {
+	if (id == tfxINVALID || tfx__effect_generation(id) == 0) {
 		return false;
 	}
 	tfxU32 slot = tfx__effect_slot(id);
@@ -25580,18 +25618,18 @@ bool tfx__valid_effect_id(tfx_stage pm, tfxEffectID id) {
 
 //Could have been handed out by this stage at some point, even if it's stale now
 tfxINTERNAL bool tfx__effect_id_in_range(tfx_stage pm, tfxEffectID id) {
-	return id != tfxINVALID && tfx__effect_slot(id) < pm->effect_generations.current_size;
+	return id != tfxINVALID && tfx__effect_generation(id) != 0 && tfx__effect_slot(id) < pm->effect_generations.current_size;
 }
 
 tfxINTERNAL void tfx__free_effect_slot(tfx_stage pm, tfx_effect_index_t effect_index) {
-	pm->effect_generations[effect_index.index]++;
+	tfx__bump_effect_generation(&pm->effect_generations[effect_index.index]);
 	pm->free_effects.push_back(effect_index);
 }
 
 //For when every effect is dropped at once without going through the free list
 tfxINTERNAL void tfx__retire_effect_slots(tfx_stage pm) {
 	for (tfxU32 &generation : pm->effect_generations) {
-		generation++;
+		tfx__bump_effect_generation(&generation);
 	}
 }
 
@@ -25896,7 +25934,7 @@ tfxINTERNAL tfx_user_spawn_location_request_t *tfx__get_spawn_location_request(t
 	return user_location_list ? &user_location_list->requests[tfx__spawn_location_slot(location_id)] : nullptr;
 }
 
-tfxSpawnLocationID tfx_AddSpawnLocation(tfx_stage pm, tfxEffectID effect_index, float position[3], tfxSpawnLocationAddFlags flags) {
+tfxSpawnLocationID tfx_AddSpawnLocation(tfx_stage pm, tfxEffectID effect_index, const float position[3], tfxSpawnLocationAddFlags flags) {
 	TFX_ASSERT_HANDLE(pm);		//Not a valid effect manager
 	TFX_VALIDATE_EFFECT(pm, effect_index, tfxINVALID_SPAWN_LOCATION);
 	tfx_user_spawn_locations_t *user_location_list = tfx__get_user_spawn_locations(pm, effect_index);
@@ -25942,7 +25980,7 @@ tfxSpawnLocationID tfx_AddSpawnLocation(tfx_stage pm, tfxEffectID effect_index, 
 	return tfx__make_spawn_location_id(effect_index, slot, request.generation);
 }
 
-void tfx_UpdateSpawnLocation(tfx_stage pm, tfxSpawnLocationID location_id, float position[3]) {
+void tfx_UpdateSpawnLocation(tfx_stage pm, tfxSpawnLocationID location_id, const float position[3]) {
 	TFX_ASSERT_HANDLE(pm);		//Not a valid effect manager
 	tfx_user_spawn_location_request_t *request = tfx__get_spawn_location_request(pm, location_id);
 	if (request) {
@@ -25950,7 +25988,7 @@ void tfx_UpdateSpawnLocation(tfx_stage pm, tfxSpawnLocationID location_id, float
 	}
 }
 
-void tfx_TeleportSpawnLocation(tfx_stage pm, tfxSpawnLocationID location_id, float position[3]) {
+void tfx_TeleportSpawnLocation(tfx_stage pm, tfxSpawnLocationID location_id, const float position[3]) {
 	TFX_ASSERT_HANDLE(pm);		//Not a valid effect manager
 	tfx_user_spawn_location_request_t *request = tfx__get_spawn_location_request(pm, location_id);
 	if (request) {
@@ -25970,13 +26008,34 @@ tfxINTERNAL tfx_user_spawn_requested_tweaks_t *tfx__change_spawn_location_tweaks
 	return &user_location_list->requested_tweaks[slot];
 }
 
-void tfx_SetSpawnLocationRotation(tfx_stage pm, tfxSpawnLocationID location_id, float rotation[4]) {
+void tfx_SetSpawnLocationRotation(tfx_stage pm, tfxSpawnLocationID location_id, const float rotation[4]) {
 	TFX_ASSERT_HANDLE(pm);		//Not a valid effect manager
 	tfx_user_spawn_requested_tweaks_t *requested_tweaks = tfx__change_spawn_location_tweaks(pm, location_id);
 	if (requested_tweaks) {
 		//The api takes x, y, z, w, tfx_quaternion_t stores w first
 		requested_tweaks->packed_rotation = tfx__pack16bit_quaternion(tfx_quaternion_t(rotation[3], rotation[0], rotation[1], rotation[2]));
 	}
+}
+
+void tfx_PointSpawnLocationAt(tfx_stage stage, tfxSpawnLocationID location_id, float x, float y, float z, tfx_effect_face face) {
+	TFX_ASSERT_HANDLE(stage);		//Not a valid effect manager
+	tfx_user_spawn_locations_t *user_location_list = tfx__get_spawn_location_owner(stage, location_id);
+	if (!user_location_list) {
+		return;
+	}
+	tfxU32 slot = tfx__spawn_location_slot(location_id);
+	tfx_user_spawn_location_request_t &request = user_location_list->requests[slot];
+	tfx_vec3_t direction = tfx_vec3_t(x, y, z) - request.position;
+	float distance = tfx__length_vec3(&direction);
+	if (distance == 0.f) {
+		return;
+	}
+	direction = direction / distance;
+	tfx_vec3_t rotations = { 0.f, 0.f, 0.f };
+	tfx__solve_face_rotations(direction, face, &rotations);
+	tfx_quaternion_t rotation = tfx__euler_to_quaternion(rotations.pitch, rotations.yaw, rotations.roll);
+	user_location_list->requested_tweaks[slot].packed_rotation = tfx__pack16bit_quaternion(rotation);
+	request.flags |= tfxUserSpawnLocationRequestFlags_tweaks_changed;
 }
 
 void tfx_SetSpawnLocationUserData(tfx_stage pm, tfxSpawnLocationID location_id, tfxU32 user_data) {
@@ -26141,7 +26200,7 @@ bool tfx_SpawnLocationIsValid(tfx_stage pm, tfxSpawnLocationID location_id) {
 	return tfx__get_spawn_location_owner(pm, location_id) != nullptr;
 }
 
-void tfx_SetAnimationPosition(tfx_animation_manager animation_manager, tfxAnimationID effect_index, float position[3]) {
+void tfx_SetAnimationPosition(tfx_animation_manager animation_manager, tfxAnimationID effect_index, const float position[3]) {
 	TFX_VALIDATE_ANIMATION(animation_manager, effect_index, );
 	animation_manager->instances[effect_index].position = { position[0], position[1], position[2] };
 }
@@ -26156,7 +26215,7 @@ void tfx_SetAnimationScale(tfx_animation_manager animation_manager, tfxAnimation
 	animation_manager->instances[effect_index].scale = scale;
 }
 
-void tfx_MoveEffectVec3(tfx_stage pm, tfxEffectID effect_index, float amount[3]) {
+void tfx_MoveEffectVec3(tfx_stage pm, tfxEffectID effect_index, const float amount[3]) {
 	TFX_VALIDATE_EFFECT(pm, effect_index, );
 	pm->effects[tfx__effect_slot(effect_index)].local_position += { amount[0], amount[1], amount[2] };
 }
@@ -26350,7 +26409,7 @@ void tfx_SetEffectYaw(tfx_stage pm, tfxEffectID effect_index, float yaw) {
 	tfx__override_effect_rotations(effect);
 }
 
-void tfx_SetEffectRotation(tfx_stage pm, tfxEffectID effect_index, float rotation[4]) {
+void tfx_SetEffectRotation(tfx_stage pm, tfxEffectID effect_index, const float rotation[4]) {
 	TFX_VALIDATE_EFFECT(pm, effect_index, );
 	tfx_effect_state_t &effect = pm->effects[tfx__effect_slot(effect_index)];
 	effect.rotation = tfx_quaternion_t(rotation[3], rotation[0], rotation[1], rotation[2]);
@@ -26361,7 +26420,10 @@ void tfx_PointEffectAt(tfx_stage pm, tfxEffectID effect_index, float x, float y,
 	TFX_VALIDATE_EFFECT(pm, effect_index, );
 	tfx_effect_state_t &effect = pm->effects[tfx__effect_slot(effect_index)];
 
-	tfx_vec3_t direction = tfx_vec3_t(x, y, z) - effect.world_position;
+	tfx_vec3_t origin = (effect.state_flags & tfxEffectStateFlags_retain_matrix)
+		? effect.world_position
+		: effect.local_position + effect.translation + effect.source_effect->emitter_handle * effect.overall_scale;
+	tfx_vec3_t direction = tfx_vec3_t(x, y, z) - origin;
 	float distance = tfx__length_vec3(&direction);
 	if (distance == 0.f) {
 		return;
@@ -26591,7 +26653,7 @@ void tfx_SetGlobalForcePosition(tfx_stage stage, tfxGlobalForceID force_id, floa
 	info.position[2] = z;
 }
 
-void tfx_SetGlobalForcePositionVec3(tfx_stage stage, tfxGlobalForceID force_id, float position[3]) {
+void tfx_SetGlobalForcePositionVec3(tfx_stage stage, tfxGlobalForceID force_id, const float position[3]) {
 	TFX_ASSERT_HANDLE(stage);	//Not a valid stage handle
 	TFX_ASSERT(position);		//Position array must not be null
 	if (!position) return;
@@ -26613,7 +26675,7 @@ void tfx_SetGlobalForceDirection(tfx_stage stage, tfxGlobalForceID force_id, flo
 	info.direction[2] = z;
 }
 
-void tfx_SetGlobalForceDirectionVec3(tfx_stage stage, tfxGlobalForceID force_id, float direction[3]) {
+void tfx_SetGlobalForceDirectionVec3(tfx_stage stage, tfxGlobalForceID force_id, const float direction[3]) {
 	TFX_ASSERT_HANDLE(stage);	//Not a valid stage handle
 	TFX_ASSERT(direction);		//Direction array must not be null
 	if (!direction) return;
@@ -26629,7 +26691,7 @@ void tfx_SetGlobalForceAxis(tfx_stage stage, tfxGlobalForceID force_id, float x,
 	info.axis[2] = z;
 }
 
-void tfx_SetGlobalForceAxisVec3(tfx_stage stage, tfxGlobalForceID force_id, float axis[3]) {
+void tfx_SetGlobalForceAxisVec3(tfx_stage stage, tfxGlobalForceID force_id, const float axis[3]) {
 	TFX_ASSERT_HANDLE(stage);	//Not a valid stage handle
 	TFX_ASSERT(axis);			//Axis array must not be null
 	if (!axis) return;

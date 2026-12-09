@@ -429,6 +429,25 @@ void tfx_impl_FreeShapes(tfx_impl_shapes_t *shapes) {
 	memset(shapes, 0, sizeof(tfx_impl_shapes_t));
 }
 
+void tfx_impl_RegisterTrailWhiteShape(tfx_impl_shapes_t *shapes) {
+	tfx_library trail_library = tfx_GetTrailLibrary();
+	if (trail_library && tfx_GetLibraryImageCount(trail_library) > 0) {
+		unsigned char white_pixel[4] = { 255, 255, 255, 255 };
+		tfx_impl_ShapeLoader("tfx_trail_white", tfx_GetLibraryImage(trail_library, 0), white_pixel, 4, shapes);
+		tfx_SetLibraryUVLookup(trail_library, tfx_impl_GetUV);
+	}
+}
+
+void tfx_impl_ClearTrailWhiteShape(void) {
+	tfx_library trail_library = tfx_GetTrailLibrary();
+	if (trail_library) {
+		if (tfx_GetLibraryImageCount(trail_library) > 0) {
+			tfx_SetImagePointer(tfx_GetLibraryImage(trail_library, 0), NULL);
+		}
+		tfx_SetLibraryUVLookup(trail_library, NULL);
+	}
+}
+
 //--- Impl_atlas
 
 typedef struct tfx_impl_atlas_frame_s {

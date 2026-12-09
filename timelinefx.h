@@ -805,7 +805,7 @@ typedef struct tfx_trail_color_stop_s {
 } tfx_trail_color_stop_t;
 
 typedef struct tfx_trail_style_info_s {
-	tfx_library library;					//Optional loaded library for shapes/ramps; NULL for built-in white standalone library
+	tfx_library library;					//Optional loaded library for shapes/ramps; NULL for built-in standalone trail library (see tfx_GetTrailLibrary for packed-atlas hosts)
 	tfx_effect_descriptor source_ribbon;	//Optional ribbon descriptor inside library to copy graphs, shape, ramp and layer from
 	tfxU32 shape_index;						//Shape index inside library when source_ribbon is NULL. Default 0
 	float trail_time;						//Trail lifetime in milliseconds, clamped >= 1. Default 400
@@ -1652,10 +1652,10 @@ Free it with tfx_FreeLibrary.
 tfxAPI tfx_library tfx_CreateLibrary(void);
 
 /*
-Count the number of particle shapes stored in a tfx file without loading the whole library. Useful
-if you need to reserve storage for the shapes up front before loading.
+Count the total number of animation frames across all particle shapes stored in a tfx file without loading the whole library.
+This is the atlas entry count (not the number of shapes); call tfx_GetLibraryImageCount after loading for the shape count.
 * @param filename        The name of the tfx file to inspect
-* @returns int            The number of shapes in the file.
+* @returns int            The total number of animation frames across all shapes in the file.
 */
 tfxAPI int tfx_GetShapeCountInLibrary(const char *filename);
 
@@ -1783,11 +1783,14 @@ Get the error flags from a library. When you load a library from file or memory,
 tfxAPI tfxErrorFlags tfx_GetLibraryErrorStatus(tfx_library library);
 
 /*
-What a library contains, as text: its error flags, then a line for each effect (how long it plays and whether it spawns at
-user spawn locations) followed by a line for each of its emitters (layer, emission type, which emitter an Other Emitter
-spawns from, how many particles a single shot emitter spawns, whether its particles are relative, whether it draws nothing
-because its width or intensity is always 0, usually a carrier other emitters spawn from, and whether it runs on the GPU,
-with its ring capacity, or on the CPU and why). Emitters are named by the path the tfx_SetTemplate functions take.
+What a library contains, as text: its error flags, then a line for each effect (how long it plays, any authored warmup time,
+whether it spawns at user spawn locations, approximate bounds, and any bookmarks on an indented line) followed by a line for
+each of its emitters (layer, emission type, which emitter an Other Emitter spawns from, how many particles a single shot
+emitter spawns, whether its particles are relative, whether it responds to global forces, whether it draws nothing because
+its width or intensity is always 0, usually a carrier other emitters spawn from, and whether it runs on the GPU, with its
+ring capacity, or on the CPU and why), each authored trail, and a list of the library's shapes with their indices, dimensions
+and frame counts. Emitters are named by the "Effect/Emitter" path the tfx_SetTemplate functions take (those functions also
+accept full "Folder/Effect/Emitter" paths).
 * @param library                   A handle to a loaded library
 * @param buffer                    Filled with as many whole lines as fit, always null terminated. Can be NULL with a size of 0
 * @param buffer_size               The size of buffer in bytes
@@ -2108,9 +2111,10 @@ tfxAPI void tfx_PrintDescriptorProperties(tfx_library library, const char *path)
 /*
 Read the approximate local space bounding box recorded for an effect when the library was saved, in the editor's
 world units (+Y up). Useful for choosing tfx_SetEffectOverallScale for your game's world scale and telling whether
-the effect is centred on its origin or anchored at its base. Returns false and zeroes any non-null output when the
-effect has no recorded bounds (older library files, empty effects or host-driven User emitters). Pass an effect
-from tfx_GetLibraryDescriptor or tfx_GetEffectFromTemplate.
+the effect is centred on its origin or anchored at its base. Note that this is the full min/max union across all
+emitters, so wide-flying embers or sparks can inflate the box well beyond a core flame. Returns false and zeroes
+any non-null output when the effect has no recorded bounds (older library files, empty effects or host-driven User
+emitters). Pass an effect from tfx_GetLibraryDescriptor or tfx_GetEffectFromTemplate.
 * @param effect                 A valid effect descriptor
 * @param out_min                Receives the approximate minimum corner (x, y, z). May be NULL
 * @param out_max                Receives the approximate maximum corner (x, y, z). May be NULL
@@ -3083,6 +3087,12 @@ between runs to check an integration without looking at the screen. Implicitly c
 tfxAPI tfxU32 tfx_DescribeStage(tfx_stage stage, char *buffer, tfxU32 buffer_size);
 
 /*
+tfx_DescribeStage printed a line at a time, through tfx_SetPrintCallback if one is set. Implicitly completes any in-flight stage update.
+* @param stage                     A handle to an initialised tfx_stage_t
+*/
+tfxAPI void tfx_PrintStage(tfx_stage stage);
+
+/*
 Get the current number of free effects in the stage that are ready to be re-used
 * @param stage                     A pointer to a tfx_stage_t
 * @returns tfxU32                  The total number of free effects in the stage
@@ -3109,13 +3119,18 @@ tfx_EffectTemplateSpawnsAtUserLocations) spawns nothing until you give it one wi
 */
 tfxAPI tfxEffectID tfx_AddEffectTemplateToStage(tfx_stage stage, tfx_effect_template effect);
 
-//Only checks for the id a failed add returns, use tfx_IsEffectExpired to find out if the effect is still running
+//Returns false for 0 (zero-initialised structs) and for the value a failed add returns, matching
+//tfx_GlobalForceIDIsValid, tfx_TrailStyleIDIsValid, and tfx_TrailIDIsValid. Use tfx_IsEffectExpired
+//or tfx_IsEffectOnStage to find out whether an effect is still running.
 tfxAPI bool tfx_EffectIDIsValid(tfxEffectID id);
+//Only checks for the value a failed add returns; 0 is a valid first animation id.
 tfxAPI bool tfx_AnimationIDIsValid(tfxAnimationID id);
 
 /*
 Set the warmup time for an effect template. When the effect template is added to the stage it will be warmed up
-first so that effectively it begins it's simulation from a set point in time. 
+first so that effectively it begins its simulation from a set point in time. Works with user_spawn_locations
+effects (add the initial locations before the first update) and Run on GPU emitters (warmed on the CPU and
+handed off to their GPU rings on the first normal update).
 * @param tfx_effect_template		A handle to the effect template
 * @param float						The number of milliseconds to warmup for
 */
@@ -3219,8 +3234,10 @@ or used mulitples of that value for higher performance at the cost of precision
 tfxAPI void tfx_SetWarmUpDeltaTime(tfx_stage stage, double delta_time);
 
 /*
-If an effect is already in the stage and you want to advance it be a given amount of time
-without rendering those frame then you can use this function.
+Advance an effect already on the stage by a given amount of time without rendering those frames (queued and run on
+the next tfx_UpdateStage). Works with user_spawn_locations effects (add the initial locations first, then call
+tfx_AdvanceEffectTime before the first update) and with Run on GPU emitters (warmed on the CPU and handed off to
+their GPU rings on the first normal update).
 * @param stage							A pointer to an initialised tfx_stage_t. 
 * @param tfxEffectID				The effect id that is in the stage
 * @param float						The time to advance by measured in milliseconds
@@ -3329,8 +3346,9 @@ tfxAPI tfxU32 tfx_TotalSpriteCount(tfx_stage stage);
 
 /*
 Clear all particles, instance_data and effects in a stage, and reset the stage's GPU dropped spawn count. Stage global forces are
-left intact; call tfx_ClearGlobalForces to remove them. If you don't need to use the stage again then call tfx_FreeStage to also
-free all the memory associated with the stage.
+left intact; call tfx_ClearGlobalForces to remove them. If you call this while paused (not advancing the stage timer), call
+tfx_UpdateStage(stage, 0) and re-upload instances so the last frame's particles don't stay on screen. If you don't need to use
+the stage again then call tfx_FreeStage to also free all the memory associated with the stage.
 * @param stage                     A pointer to an initialised tfx_stage_t.
 * @param free_particle_banks    Set to true if you want to free the memory associated with the particle banks and release back to the memory pool
 */
@@ -3411,7 +3429,7 @@ Set the stage camera. This is used to calculate particle depth if you're using d
 * @param front            An array of 3 floats representing a normalised 3d vector describing the direction that the camera is pointing
 * @param position        An array of 3 floats representing the position of the camera in 3d space
 */
-tfxAPI void tfx_SetStageCamera(tfx_stage stage, float front[3], float position[3]);
+tfxAPI void tfx_SetStageCamera(tfx_stage stage, const float front[3], const float position[3]);
 
 /*
 Multiplies every effect's LoD distances on this stage, for quality settings or a zoomed camera: 2 keeps full detail twice as far out. 0 turns LoD off
@@ -3498,7 +3516,8 @@ generation, so they assert when invalid and should be treated as invalid once th
 */
 
 /*
-Set the position of an effect
+Set the position of an effect. Calling it before an effect's first update places it without tweening from (0, 0, 0),
+and tfx_PointEffectAt immediately sees the new position.
 * @param stage             A pointer to a tfx_stage_t where the effect is being managed
 * @param effect_id       The id of the effect, returned when you added it to the stage
 * @param x                The x value of the position
@@ -3513,7 +3532,7 @@ Set the position of an effect
 * @param effect_id       The id of the effect, returned when you added it to the stage
 * @param position        A float[3] array containing the x, y and z coordinates
 */
-tfxAPI void tfx_SetEffectPositionVec3(tfx_stage stage, tfxEffectID effect_id, float position[3]);
+tfxAPI void tfx_SetEffectPositionVec3(tfx_stage stage, tfxEffectID effect_id, const float position[3]);
 
 /*
 Move an effect to a new position without tweening, so nothing is spawned along the line between the old and new position and
@@ -3533,7 +3552,7 @@ no extra particles are added by spawn distance spacing. Use this rather than tfx
 * @param effect_id       The id of the effect, returned when you added it to the stage
 * @param position        A float[3] array containing the x, y and z coordinates
 */
-tfxAPI void tfx_TeleportEffectVec3(tfx_stage stage, tfxEffectID effect_id, float position[3]);
+tfxAPI void tfx_TeleportEffectVec3(tfx_stage stage, tfxEffectID effect_id, const float position[3]);
 
 /*
 Add a location for an effect to spawn particles at. The effect must have "Spawn at User Locations" set in the editor. Every emitter in the
@@ -3579,7 +3598,7 @@ best left flat here.
                            you don't need to keep the effect index with it. tfxINVALID_SPAWN_LOCATION if the effect doesn't spawn at user locations,
                            with a tip the first time on each stage
 */
-tfxAPI tfxSpawnLocationID tfx_AddSpawnLocation(tfx_stage stage, tfxEffectID effect_id, float position[3], tfxSpawnLocationAddFlags flags);
+tfxAPI tfxSpawnLocationID tfx_AddSpawnLocation(tfx_stage stage, tfxEffectID effect_id, const float position[3], tfxSpawnLocationAddFlags flags);
 
 /*
 Move a spawn location. Particles spawned this update are spread along the line between the old and new position.
@@ -3587,7 +3606,7 @@ Move a spawn location. Particles spawned this update are spread along the line b
 * @param location_id       The id returned by tfx_AddSpawnLocation
 * @param position          A float[3] array containing the x, y and z coordinates
 */
-tfxAPI void tfx_UpdateSpawnLocation(tfx_stage stage, tfxSpawnLocationID location_id, float position[3]);
+tfxAPI void tfx_UpdateSpawnLocation(tfx_stage stage, tfxSpawnLocationID location_id, const float position[3]);
 
 /*
 Move a spawn location without tweening, so nothing is spawned along the line between the old and new position and no extra
@@ -3597,7 +3616,7 @@ update was a teleport, none of the move is tweened.
 * @param location_id       The id returned by tfx_AddSpawnLocation
 * @param position          A float[3] array containing the x, y and z coordinates
 */
-tfxAPI void tfx_TeleportSpawnLocation(tfx_stage stage, tfxSpawnLocationID location_id, float position[3]);
+tfxAPI void tfx_TeleportSpawnLocation(tfx_stage stage, tfxSpawnLocationID location_id, const float position[3]);
 
 /*
 Orient the emitter at a spawn location: the shape it spawns in and the direction its particles are emitted, so an area emitter's box turns
@@ -3607,11 +3626,26 @@ When the rotation takes effect depends on whether the emitter is set to relative
 location's position. Relative emitters are attached, so they turn with the location and keep turning as it does, which is what lets you aim
 a beam at something. Emitters that aren't relative take the rotation as each particle spawns, so turning a location aims what it spawns from
 then on and leaves what it already spawned where it was, which is what you want for a trail.
+TimelineFX rotates vectors by the conjugate (q^-1 * v * q), so negate x, y, z when converting a standard right-handed Hamilton (q * v * q^-1)
+quaternion, or use tfx_PointSpawnLocationAt.
 * @param stage             A pointer to a tfx_stage_t where the effect is being managed
 * @param location_id       The id returned by tfx_AddSpawnLocation
 * @param rotation          A float[4] quaternion as x, y, z, w
 */
-tfxAPI void tfx_SetSpawnLocationRotation(tfx_stage stage, tfxSpawnLocationID location_id, float rotation[4]);
+tfxAPI void tfx_SetSpawnLocationRotation(tfx_stage stage, tfxSpawnLocationID location_id, const float rotation[4]);
+
+/*
+Orient a spawn location so its chosen local face aims towards (x, y, z) from the location's current requested
+position. Matches tfx_PointEffectAt's face convention and takes effect on the next tfx_UpdateStage. Call
+tfx_UpdateSpawnLocation or tfx_TeleportSpawnLocation first if the location moved this frame. Stale location
+ids and zero-distance targets are silent no-ops.
+* @param stage             A pointer to a tfx_stage_t where the effect is being managed
+* @param location_id       The id returned by tfx_AddSpawnLocation
+* @param x, y, z           World coordinates to aim the location towards
+* @param face              The local axis of the effect that should end up aiming at (x, y, z). Use tfxEffectFace_up
+                           unless the effect was authored to fire along a different axis.
+*/
+tfxAPI void tfx_PointSpawnLocationAt(tfx_stage stage, tfxSpawnLocationID location_id, float x, float y, float z, tfx_effect_face face);
 
 /*
 Per location multipliers, the location's own version of the tfx_SetEffect*Multiplier functions, so one effect can drive sources that differ
@@ -3737,7 +3771,7 @@ Move an Effect by a specified amount relative to the effect's current position
 * @param effect_id       The id of the effect, returned when you added it to the stage
 * @param amount            A float[3] array containing the amount to move in the x, y and z planes
 */
-tfxAPI void tfx_MoveEffectVec3(tfx_stage stage, tfxEffectID effect_id, float amount[3]);
+tfxAPI void tfx_MoveEffectVec3(tfx_stage stage, tfxEffectID effect_id, const float amount[3]);
 
 /*
 Move an Effect by a specified amount relative to the effect's current position
@@ -3856,11 +3890,13 @@ tfxAPI void tfx_SetEffectYaw(tfx_stage stage, tfxEffectID effect_id, float yaw);
 /*
 Set the orientation of an effect with a quaternion, overriding the rotation graphs set in the TimelineFX editor. tfx_SetEffectRoll/Pitch/Yaw
 and tfx_PointEffectAt replace it rather than adjust it, they work from their own angles.
+TimelineFX rotates vectors by the conjugate (q^-1 * v * q), so negate x, y, z when converting a standard right-handed Hamilton (q * v * q^-1)
+quaternion, or use tfx_PointEffectAt.
 * @param stage           A pointer to a tfx_stage_t where the effect is being managed.
 * @param effect_id       The id of the effect, returned when you added it to the stage
 * @param rotation        A float[4] quaternion as x, y, z, w. It should be normalized before you pass it in.
 */
-tfxAPI void tfx_SetEffectRotation(tfx_stage stage, tfxEffectID effect_id, float rotation[4]);
+tfxAPI void tfx_SetEffectRotation(tfx_stage stage, tfxEffectID effect_id, const float rotation[4]);
 
 /*
 Orient an effect towards a specific point. Call it before tfx_UpdateStage, or once the update has completed (see the threading contract).
@@ -3960,7 +3996,8 @@ tfxAPI void tfx_SetEffectIntensityMultiplier(tfx_stage stage, tfxEffectID effect
 
 /*
 Rotate the hue of every emitter in an effect. Adds to the effect's own global hue graph, so the authored animation still plays, and stays
-until you change it. Emitters set to exclude themselves from global hue are left alone. 0 is no change.
+until you change it. Hue rotation is relative to each effect's authored colors (for example, rotating a cyan effect by +275 degrees shifts
+from cyan rather than from red/orange). Emitters set to exclude themselves from global hue are left alone. 0 is no change.
 * @param stage           A pointer to a tfx_stage_t where the effect is being managed
 * @param effect_id       The id of the effect, returned when you added it to the stage
 * @param degrees         The hue rotation of every particle and ribbon in the effect, including the ones already alive.
@@ -4110,7 +4147,7 @@ Vec3 overload of tfx_SetGlobalForcePosition.
 * @param force_id        Handle returned by tfx_AddGlobalForce
 * @param position        World XYZ coordinates
 */
-tfxAPI void tfx_SetGlobalForcePositionVec3(tfx_stage stage, tfxGlobalForceID force_id, float position[3]);
+tfxAPI void tfx_SetGlobalForcePositionVec3(tfx_stage stage, tfxGlobalForceID force_id, const float position[3]);
 
 /*
 Set the strength of a global force (negative attracts for tfxGlobalForce_attract). Stale handles are silent no-ops. Safe to call
@@ -4138,7 +4175,7 @@ Vec3 overload of tfx_SetGlobalForceDirection.
 * @param force_id        Handle returned by tfx_AddGlobalForce
 * @param direction       Direction XYZ vector
 */
-tfxAPI void tfx_SetGlobalForceDirectionVec3(tfx_stage stage, tfxGlobalForceID force_id, float direction[3]);
+tfxAPI void tfx_SetGlobalForceDirectionVec3(tfx_stage stage, tfxGlobalForceID force_id, const float direction[3]);
 
 /*
 Set the spin axis of a global vortex force (normalised internally). Stale handles are silent no-ops. Safe to call from the
@@ -4157,7 +4194,7 @@ Vec3 overload of tfx_SetGlobalForceAxis.
 * @param force_id        Handle returned by tfx_AddGlobalForce
 * @param axis            Axis XYZ vector
 */
-tfxAPI void tfx_SetGlobalForceAxisVec3(tfx_stage stage, tfxGlobalForceID force_id, float axis[3]);
+tfxAPI void tfx_SetGlobalForceAxisVec3(tfx_stage stage, tfxGlobalForceID force_id, const float axis[3]);
 
 /*
 Set the world extent radius of an attract, vortex or shockwave global force. Stale handles are silent no-ops. Safe to call from
@@ -4200,10 +4237,11 @@ tfxAPI tfx_trail_style_info_t tfx_CreateTrailStyleInfo(void);
 
 /*
 Create a reusable ribbon trail style owned by the current TimelineFX context. Pass info->library == NULL (and source_ribbon == NULL)
-to use the lazy standalone internal library (see tfx_GetTrailLibrary), or pass a loaded library and optional source_ribbon descriptor
-to borrow its shape, ramp, layer and over-length graphs. May bump tfx_GetGPUGraphLookupsVersion and the target library's color ramp
-version (and global layout if the standalone library is created for the first time). Not thread-safe with concurrent stage updates
-or library refreshes; call from the main thread when no conflicting update is running.
+to use the lazy standalone internal library (see tfx_GetTrailLibrary for its single-atlas caveat on packed-atlas hosts), or pass
+a loaded library and optional source_ribbon descriptor to borrow its shape, ramp, layer and over-length graphs. May bump
+tfx_GetGPUGraphLookupsVersion and the target library's color ramp version (and global layout if the standalone library is created for
+the first time). Not thread-safe with concurrent stage updates or library refreshes; call from the main thread when no conflicting
+update is running.
 * @param info            Style configuration, starting from tfx_CreateTrailStyleInfo()
 * @returns               Generational tfxTrailStyleID, or an invalid id on failure or when all 4095 style slots are full (check with tfx_TrailStyleIDIsValid)
 */
@@ -4256,10 +4294,12 @@ tfxAPI bool tfx_TrailStyleIDIsValid(tfxTrailStyleID style_id);
 
 /*
 Return the lazily allocated internal library backing standalone (library == NULL) trail styles, or NULL until the first standalone
-style is created. Single-library hosts (global_library_indexes == false) can upload its color ramp bitmaps and bind a 1x1 white
-RGBA8 texture to shape 0 via tfx_SetImagePointer / tfx_SetLibraryUVLookup / tfx_UpdateLibraryGPUImageData. Hosts with
-global_library_indexes == true pick it up automatically on tfx_UpdateGlobalGPUData(). Owned by TimelineFX and freed by
-tfx_EndTimelineFX; do not pass it to tfx_FreeLibrary. Pointer stays valid until tfx_EndTimelineFX.
+style is created. Its shape 0 defaults to UV (0, 0, 1, 1) on layer 0: in a single packed-atlas host (even with
+global_library_indexes == true), that samples the entire packed atlas layer 0 unless you pack a 1x1 white pixel for
+tfx_GetLibraryImage(tfx_GetTrailLibrary(), 0) and bind tfx_SetLibraryUVLookup + tfx_UpdateLibraryGPUImageData (or pass a loaded
+library and shape_index to tfx_CreateTrailStyle instead). Single-library hosts (global_library_indexes == false) also upload its
+color ramp bitmaps; hosts with global_library_indexes == true pick up its color ramps and updated shape UVs on tfx_UpdateGlobalGPUData().
+Owned by TimelineFX and freed by tfx_EndTimelineFX; do not pass it to tfx_FreeLibrary. Pointer stays valid until tfx_EndTimelineFX.
 * @returns               Internal tfx_library handle, or NULL if no standalone trail style has been created yet
 */
 tfxAPI tfx_library tfx_GetTrailLibrary(void);
@@ -4403,7 +4443,7 @@ Set the position of an animation instance
 * @param animation_id            The id returned by tfx_AddAnimationInstance
 * @param position                A float[3] array containing the x, y and z coordinates
 */
-tfxAPI void tfx_SetAnimationPosition(tfx_animation_manager animation_manager, tfxAnimationID animation_id, float position[3]);
+tfxAPI void tfx_SetAnimationPosition(tfx_animation_manager animation_manager, tfxAnimationID animation_id, const float position[3]);
 
 /*
 Set the scale of an animation instance
@@ -5011,7 +5051,7 @@ Vec3 overload of tfx_SetTemplateEmitterForceOrigin.
 * @param force_index			 0-based index of the force on the emitter
 * @param origin					 XYZ coordinates of the force origin
 */
-tfxAPI void tfx_SetTemplateEmitterForceOriginVec3(tfx_effect_template t, const char *emitter_path, tfxU32 force_index, float origin[3]);
+tfxAPI void tfx_SetTemplateEmitterForceOriginVec3(tfx_effect_template t, const char *emitter_path, tfxU32 force_index, const float origin[3]);
 
 /*
 Scale all nodes on an emitter graph. Scaling a color graph gives the emitter a color ramp row and particle properties entry of its

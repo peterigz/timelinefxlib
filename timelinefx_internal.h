@@ -1691,6 +1691,7 @@ tfx_allocator *tfxGetAllocator();
 #define tfxSPAWN_LOCATION_SLOT_MASK ((1u << tfxSPAWN_LOCATION_SLOT_BITS) - 1)
 #define tfxEFFECT_SLOT_BITS 16
 #define tfxEFFECT_SLOT_MASK ((1u << tfxEFFECT_SLOT_BITS) - 1)
+#define tfxEFFECT_GEN_MASK ((1u << (32 - tfxEFFECT_SLOT_BITS)) - 1u)
 #define tfxSTRUCT_IDENTIFIER 0x71F8
 #define tfxINIT_MAGIC(struct_type) (struct_type | tfxSTRUCT_IDENTIFIER);
 
@@ -7378,9 +7379,14 @@ tfxINTERNAL inline tfxU32 tfx__ribbon_effective_tessellation(const tfx_ribbon_em
 tfxINTERNAL inline tfxParticleID tfx__make_particle_id(tfxU32 bank_index, tfxU32 particle_index) { return ((bank_index & 0x00000FFF) << 20) + particle_index; }
 tfxINTERNAL inline tfxU32 tfx__particle_index(tfxParticleID id) { return id & 0x000FFFFF; }
 tfxINTERNAL inline tfxU32 tfx__particle_bank(tfxParticleID id) { return (id & 0xFFF00000) >> 20; }
-//An effect id is the slot's generation above the slot itself, so an id goes stale when its slot is freed
+//An effect id is the slot's generation (starting at 1) above the slot itself, so an id goes stale when its slot is freed
 tfxINTERNAL inline tfxEffectID tfx__effect_id(tfx_stage pm, tfxU32 slot) { return slot | (pm->effect_generations[slot] << tfxEFFECT_SLOT_BITS); }
 tfxINTERNAL inline tfxU32 tfx__effect_slot(tfxEffectID effect_id) { return effect_id & tfxEFFECT_SLOT_MASK; }
+tfxINTERNAL inline tfxU32 tfx__effect_generation(tfxEffectID effect_id) { return effect_id >> tfxEFFECT_SLOT_BITS; }
+tfxINTERNAL inline void tfx__bump_effect_generation(tfxU32 *generation) {
+	tfxU32 next = (*generation + 1u) & tfxEFFECT_GEN_MASK;
+	*generation = next ? next : 1u;
+}
 //A global force id packs slot in the low 8 bits and generation (starting at 1) in the upper 24 bits
 tfxINTERNAL inline tfxU32 tfx__global_force_slot(tfxGlobalForceID force_id) { return force_id & tfxGLOBAL_FORCE_SLOT_MASK; }
 tfxINTERNAL inline tfxU32 tfx__global_force_generation(tfxGlobalForceID force_id) { return force_id >> tfxGLOBAL_FORCE_SLOT_BITS; }

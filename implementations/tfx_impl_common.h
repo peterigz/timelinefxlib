@@ -118,6 +118,12 @@ typedef struct tfx_impl_shapes_s {
 //The tfx_shape_loader callback
 void tfx_impl_ShapeLoader(const char *filename, tfx_image_data_t *image_data, void *raw_image_data, int image_memory_size, void *user_data);
 void tfx_impl_FreeShapes(tfx_impl_shapes_t *shapes);
+//Packs a 1x1 white RGBA8 shape for tfx_GetTrailLibrary()'s shape 0 into shapes and binds tfx_impl_GetUV.
+//Call after creating any standalone (library == NULL) trail style, before tfx_impl_BuildShapeAtlas, then call
+//tfx_UpdateLibraryGPUImageData(tfx_GetTrailLibrary()) after building the atlas.
+void tfx_impl_RegisterTrailWhiteShape(tfx_impl_shapes_t *shapes);
+//Clears the standalone trail library's shape 0 pointer before tfx_impl_FreeShapes frees the shape list.
+void tfx_impl_ClearTrailWhiteShape(void);
 
 //--- Impl_atlas
 

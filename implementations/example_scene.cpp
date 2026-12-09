@@ -238,12 +238,7 @@ bool example_scene_Load(example_scene_t *scene, const char *library_path, const 
 		light_info.color_stops[2].position = 1.f;
 		light_info.color_stops[2].color[0] = 1.4f; light_info.color_stops[2].color[1] = 0.2f; light_info.color_stops[2].color[2] = 1.8f; light_info.color_stops[2].color[3] = 1.f;
 		scene->light_trail_style = tfx_CreateTrailStyle(&light_info);
-		tfx_library trail_library = tfx_GetTrailLibrary();
-		if (trail_library && tfx_GetLibraryImageCount(trail_library) > 0) {
-			unsigned char white_pixel[4] = { 255, 255, 255, 255 };
-			tfx_impl_ShapeLoader("tfx_trail_white", tfx_GetLibraryImage(trail_library, 0), white_pixel, 4, &scene->shape_sets[example_scene_shapes_library].shapes);
-			tfx_SetLibraryUVLookup(trail_library, tfx_impl_GetUV);
-		}
+		tfx_impl_RegisterTrailWhiteShape(&scene->shape_sets[example_scene_shapes_library].shapes);
 		//(b) Library-backed textured hilt + tip blade trail with diagonal swing and min_speed auto-detach
 		tfx_trail_style_info_t blade_info = tfx_CreateTrailStyleInfo();
 		blade_info.library = scene->library;
@@ -528,13 +523,7 @@ void example_scene_Shutdown(example_scene_t *scene) {
 		tfx_FreeTrailStyle(scene->blade_trail_style);
 		scene->blade_trail_style = 0;
 	}
-	tfx_library trail_library = tfx_GetTrailLibrary();
-	if (trail_library) {
-		if (tfx_GetLibraryImageCount(trail_library) > 0) {
-			tfx_SetImagePointer(tfx_GetLibraryImage(trail_library, 0), NULL);
-		}
-		tfx_SetLibraryUVLookup(trail_library, NULL);
-	}
+	tfx_impl_ClearTrailWhiteShape();
 	if (scene->library) {
 		tfx_FreeLibrary(scene->library);
 	}

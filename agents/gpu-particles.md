@@ -12,17 +12,15 @@ After a second or two of updates, straight after a frame's `tfx_GetGPUParticleFr
 so printing between updating and fetching shows a false `Unfetched:` line whenever a frame runs more than 2:
 
 ```c
-tfxU32 size = tfx_DescribeStage(stage, NULL, 0);
-char *text = (char *)malloc(size);
-tfx_DescribeStage(stage, text, size);
-printf("%s", text);
-free(text);
+tfx_PrintStage(stage);
 ```
 
-`tfx_GetStageDiagnostics` returns the same as a struct, and `tfx_GetGPUParticleStats` just the GPU numbers.
-`tfx_GetEffectGPUParticleStats(stage, effect)` gives the same numbers for one effect's rings. To see
-what a library contains (which emitters are GPU, ring sizes, layers, single shot amounts, which effects need spawn
-locations) call `tfx_PrintLibrary(library)`.
+`tfx_DescribeStage` writes the same text into a buffer you supply, `tfx_GetStageDiagnostics` returns it as a struct, and
+`tfx_GetGPUParticleStats` returns just the GPU numbers. `tfx_GetEffectGPUParticleStats(stage, effect)` gives the same numbers
+for one effect's rings. To see what a library contains (which emitters are GPU, ring sizes, layers, single shot amounts,
+global forces, bookmarks, approximate bounds, shapes, and which effects need spawn locations) call `tfx_PrintLibrary(library)`.
+Warmup (`warmup_time` or `tfx_AdvanceEffectTime`) also works on Run on GPU emitters: particles warm up on the CPU and hand
+off to their GPU rings in frame-width age buckets on the first normal update.
 
 ## Reading it
 
