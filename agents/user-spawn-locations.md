@@ -44,7 +44,11 @@ with a tip the first time.
   A location kept with `tfxSpawnLocationAdd_no_auto_remove` never goes, so it never lets `_expire_effect` fire.
 - `tfxSpawnLocationAdd_transient` removes the location after the next update, for one-off bursts where you don't keep
   the id.
-- Ids are generational, so setters called with the id of a removed location do nothing.
+- Ids are generational, so setters called with the id of a removed location do nothing. Both `0` and
+  `tfxINVALID_SPAWN_LOCATION` are guaranteed invalid, so zero-initialised structs (`= {}` / `= 0`) are safe; use
+  `tfx_SpawnLocationIDIsValid(id)` for a stateless check or `tfx_SpawnLocationIsValid(stage, id)` to check liveness on a stage.
+- To aim a location along a known direction vector or hit normal without worrying about position-update ordering, use
+  `tfx_SetSpawnLocationDirection(stage, location, dx, dy, dz, face)` (or `tfx_PointSpawnLocationAt` for a target point).
 - To work out how many locations play at once (for GPU ring sizes), divide `tfx_GetEffectLifetime` by how often you add
   one and add 1. See gpu-particles.md.
 
@@ -54,3 +58,9 @@ with a tip the first time.
 The velocity multiplier scales base velocity, never the emitter's spawn impulse, so an impulse-driven burst barely
 changes with it. That's true on the CPU and the GPU alike, and of `tfx_SetEffectVelocityMultiplier` too. Size and
 life multipliers are a better way to make one burst look different from the next.
+
+Hue is effect-wide (`tfx_SetEffectHue`), not per spawn location. If a shared fleet effect needs a small fixed set of
+color variants (for example fire, ice and poison projectiles), create one `tfx_CreateEffectTemplate` per variant and
+add one shared stage instance per template with its own `tfx_SetEffectHue`: each template clones its own descriptor,
+so `tfx_DescribeStage` reports each idle variant cleanly as `Idle with no spawn locations (1 instance)` rather than a
+multi-instance leak.

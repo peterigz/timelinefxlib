@@ -1,6 +1,6 @@
 # Timeline FX C++ library
 
-This is an alpha version (currently Alpha 0.38) of the TimelineFX library that you can use to incorporate particle effects directly into your games and applications. Effects are fully 3D, and for 2D games you just render them flat. You can use the [TimelineFX Particle Editor](https://www.rigzsoft.co.uk/timelinefx-alpha-version/) to design your effects.
+This is an alpha version (currently Alpha 0.40) of the TimelineFX library that you can use to incorporate particle effects directly into your games and applications. Effects are fully 3D, and for 2D games you just render them flat. You can use the [TimelineFX Particle Editor](https://www.rigzsoft.co.uk/timelinefx-alpha-version/) to design your effects.
 
 **This is still very much a work in progress but feel free to use it and give some feedback on how to improve the interface and make it easier to use and implement.**
 

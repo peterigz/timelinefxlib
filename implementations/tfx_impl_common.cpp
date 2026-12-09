@@ -429,12 +429,38 @@ void tfx_impl_FreeShapes(tfx_impl_shapes_t *shapes) {
 	memset(shapes, 0, sizeof(tfx_impl_shapes_t));
 }
 
+static tfx_impl_shape_t *tfx_impl__ensure_white_shape(tfx_impl_shapes_t *shapes) {
+	if (shapes->white_shape) {
+		return shapes->white_shape;
+	}
+	tfx_impl_shape_t *shape = tfx_impl__add_shape(shapes);
+	if (!shape) {
+		return NULL;
+	}
+	shape->pixels = (unsigned char *)malloc(4);
+	if (shape->pixels) {
+		memset(shape->pixels, 255, 4);
+	}
+	shape->frame_count = 1;
+	shape->frame_width = shape->frame_height = 1;
+	shape->sheet_width = shape->sheet_height = 1;
+	shapes->white_shape = shape;
+	return shape;
+}
+
 void tfx_impl_RegisterTrailWhiteShape(tfx_impl_shapes_t *shapes) {
 	tfx_library trail_library = tfx_GetTrailLibrary();
-	if (trail_library && tfx_GetLibraryImageCount(trail_library) > 0) {
-		unsigned char white_pixel[4] = { 255, 255, 255, 255 };
-		tfx_impl_ShapeLoader("tfx_trail_white", tfx_GetLibraryImage(trail_library, 0), white_pixel, 4, shapes);
-		tfx_SetLibraryUVLookup(trail_library, tfx_impl_GetUV);
+	if (!trail_library || tfx_GetLibraryImageCount(trail_library) == 0) {
+		return;
+	}
+	tfx_impl_shape_t *white_shape = tfx_impl__ensure_white_shape(shapes);
+	if (!white_shape) {
+		return;
+	}
+	tfx_SetImagePointer(tfx_GetLibraryImage(trail_library, 0), white_shape);
+	tfx_SetLibraryUVLookup(trail_library, tfx_impl_GetUV);
+	if (white_shape->regions) {
+		tfx_UpdateLibraryGPUImageData(trail_library);
 	}
 }
 
@@ -512,6 +538,10 @@ bool tfx_impl_BuildShapeAtlas(tfx_impl_shapes_t *shapes, tfx_impl_atlas_t *atlas
 	}
 	if (frame_total == 0) {
 		return false;
+	}
+	//Reserve a 1x1 white texel so standalone trails can bind after the atlas has already been built
+	if (!shapes->white_shape && tfx_impl__ensure_white_shape(shapes)) {
+		frame_total++;
 	}
 	tfxU32 largest_side = tfx_impl__largest_frame_side(shapes);
 	atlas->layer_size = layer_size ? layer_size : tfx_impl_GetAtlasLayerSize(shapes);

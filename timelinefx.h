@@ -159,7 +159,7 @@ typedef tfxU32 tfxGlobalForceID;
 typedef tfxU32 tfxTrailStyleID;
 typedef tfxU32 tfxTrailID;
 typedef tfxU32 tfxAnimationID;
-typedef tfxU64 tfxSpawnLocationID;
+typedef tfxU64 tfxSpawnLocationID;		//0 and tfxINVALID_SPAWN_LOCATION are both guaranteed invalid (zero-initialised structs are safe)
 #define tfxINVALID_SPAWN_LOCATION 0xFFFFFFFFFFFFFFFFull
 typedef tfxU64 tfxKey;
 typedef tfxU32 tfxParticleID;
@@ -765,7 +765,7 @@ typedef struct tfx_global_force_info_s {
 	float position[3];					//World origin (+Y up), used by attract, vortex and shockwave. Default {0, 0, 0}
 	float direction[3];					//Wind direction (normalised internally). Default {1, 0, 0}
 	float axis[3];						//Vortex spin axis (normalised internally). Default {0, 1, 0}
-	float strength;						//Default 1 (wind), -1 (attract), 5 (vortex), 10 (shockwave)
+	float strength;						//Wind, vortex (tangential; radial/axial_ratio multiply it) and shockwave (peak across shell; net delta-v ~ strength * thickness / speed): world units/s^2. Attract/repel: 1/s^2 (units/s^2 per unit of distance from origin; negative pulls inward, positive pushes outward). Default 1 (wind), -1 (attract), 5 (vortex), 10 (shockwave)
 	float radius;						//World extent for attract, vortex and shockwave. Default 5
 	float radial_ratio;					//Vortex inward/outward ratio. Default 0
 	float axial_ratio;					//Vortex axial flow ratio. Default 0
@@ -1784,13 +1784,14 @@ tfxAPI tfxErrorFlags tfx_GetLibraryErrorStatus(tfx_library library);
 
 /*
 What a library contains, as text: its error flags, then a line for each effect (how long it plays, any authored warmup time,
-whether it spawns at user spawn locations, approximate bounds, and any bookmarks on an indented line) followed by a line for
-each of its emitters (layer, emission type, which emitter an Other Emitter spawns from, how many particles a single shot
-emitter spawns, whether its particles are relative, whether it responds to global forces, whether it draws nothing because
-its width or intensity is always 0, usually a carrier other emitters spawn from, and whether it runs on the GPU, with its
-ring capacity, or on the CPU and why), each authored trail, and a list of the library's shapes with their indices, dimensions
-and frame counts. Emitters are named by the "Effect/Emitter" path the tfx_SetTemplate functions take (those functions also
-accept full "Folder/Effect/Emitter" paths).
+LoD distances if enabled, whether it spawns at user spawn locations, approximate bounds, and any bookmarks on an indented line)
+followed by a line for each of its emitters (layer, emission type and direction/cone, base particle size, authored color and hue,
+which emitter an Other Emitter spawns from, how many particles a single shot emitter spawns, whether its particles are relative,
+whether it responds to global forces, whether LoD fades it, whether it draws nothing because its width or intensity is always 0,
+usually a carrier other emitters spawn from, and whether it runs on the GPU, with its ring capacity, or on the CPU and why), each
+authored trail (with layer and color/hue), and a list of the library's shapes with their indices, dimensions and frame counts.
+Emitters are named by the "Effect/Emitter" path the tfx_SetTemplate functions take (those functions also accept full
+"Folder/Effect/Emitter" paths).
 * @param library                   A handle to a loaded library
 * @param buffer                    Filled with as many whole lines as fit, always null terminated. Can be NULL with a size of 0
 * @param buffer_size               The size of buffer in bytes
@@ -3217,11 +3218,12 @@ tfxAPI bool tfx_BookmarkIndexIsValid(tfxU32 bookmark_index);
 
 /*
 Check if a specific bookmark time has been crossed for an effect running in the stage. Use tfx_GetBookmarkIndex
-to get the slot from the bookmark's name.
+to get the slot from the bookmark's name. The flag is latched once crossed (it stays true on every subsequent frame,
+so edge-detect on the host if you want a one-shot trigger) and clears automatically when a looping effect wraps around.
 * @param stage							A pointer to an initialised tfx_stage_t
 * @param effect_id					The effect id that is in the stage
 * @param bookmark_index				The bookmark slot, 0 to tfxMAX_BOOKMARKS - 1
-* @returns bool						True if the effect has passed that bookmark. Always false for an empty slot.
+* @returns bool						True once the effect has passed that bookmark (until a loop wrap). Always false for an empty slot.
 */
 tfxAPI bool tfx_IsBookmarkCrossed(tfx_stage stage, tfxEffectID effect_id, tfxU32 bookmark_index);
 
@@ -3289,8 +3291,10 @@ In pseudo code, where the Timer functions are your own:
 		RenderParticles(game->stage, game);
 	}
 
-An elapsed of 0 advances nothing and spawns nothing but still rewrites the instances. Use it to bring the instances up to
-date on a frame where the timer didn't tick, for example straight after tfx_FreeLibrary.
+An elapsed of 0 advances normal simulation time by 0 and spawns no normal-tick particles, but still applies newly added
+user spawn locations, runs any pending warmups (authored warmup_time or tfx_AdvanceEffectTime, using the stage's warmup
+delta time for both CPU and GPU emitters), and rewrites the instances. Use it to bring instances up to date on a frame
+where the timer didn't tick, for example straight after tfx_FreeLibrary or after clearing and re-warming a stage while paused.
 * @param stage                 A pointer to an initialised tfx_stage_t.
 * @param elapsed               The time to advance the stage by, in milliseconds. 0 or more
 */
@@ -3347,7 +3351,8 @@ tfxAPI tfxU32 tfx_TotalSpriteCount(tfx_stage stage);
 /*
 Clear all particles, instance_data and effects in a stage, and reset the stage's GPU dropped spawn count. Stage global forces are
 left intact; call tfx_ClearGlobalForces to remove them. If you call this while paused (not advancing the stage timer), call
-tfx_UpdateStage(stage, 0) and re-upload instances so the last frame's particles don't stay on screen. If you don't need to use
+tfx_UpdateStage(stage, 0) and re-upload instances so the last frame's particles don't stay on screen (and any newly added
+effects with warmup_time or tfx_AdvanceEffectTime still warm up during that elapsed == 0 tick). If you don't need to use
 the stage again then call tfx_FreeStage to also free all the memory associated with the stage.
 * @param stage                     A pointer to an initialised tfx_stage_t.
 * @param free_particle_banks    Set to true if you want to free the memory associated with the particle banks and release back to the memory pool
@@ -3595,8 +3600,9 @@ best left flat here.
                            gone, as it would for any finite effect. A location kept with tfxSpawnLocationAdd_no_auto_remove never goes,
                            so it never lets the effect expire.
 * @returns                 A tfxSpawnLocationID to use with tfx_UpdateSpawnLocation and tfx_RemoveSpawnLocation. It includes the effect so
-                           you don't need to keep the effect index with it. tfxINVALID_SPAWN_LOCATION if the effect doesn't spawn at user locations,
-                           with a tip the first time on each stage
+                           you don't need to keep the effect index with it. Returns tfxINVALID_SPAWN_LOCATION if the effect doesn't spawn at user locations,
+                           with a tip the first time on each stage. Both 0 and tfxINVALID_SPAWN_LOCATION are guaranteed never to be returned for a live
+                           location and are safely ignored by every tfx_*SpawnLocation function (see tfx_SpawnLocationIDIsValid / tfx_SpawnLocationIsValid)
 */
 tfxAPI tfxSpawnLocationID tfx_AddSpawnLocation(tfx_stage stage, tfxEffectID effect_id, const float position[3], tfxSpawnLocationAddFlags flags);
 
@@ -3627,7 +3633,7 @@ location's position. Relative emitters are attached, so they turn with the locat
 a beam at something. Emitters that aren't relative take the rotation as each particle spawns, so turning a location aims what it spawns from
 then on and leaves what it already spawned where it was, which is what you want for a trail.
 TimelineFX rotates vectors by the conjugate (q^-1 * v * q), so negate x, y, z when converting a standard right-handed Hamilton (q * v * q^-1)
-quaternion, or use tfx_PointSpawnLocationAt.
+quaternion, or use tfx_PointSpawnLocationAt / tfx_SetSpawnLocationDirection.
 * @param stage             A pointer to a tfx_stage_t where the effect is being managed
 * @param location_id       The id returned by tfx_AddSpawnLocation
 * @param rotation          A float[4] quaternion as x, y, z, w
@@ -3635,10 +3641,24 @@ quaternion, or use tfx_PointSpawnLocationAt.
 tfxAPI void tfx_SetSpawnLocationRotation(tfx_stage stage, tfxSpawnLocationID location_id, const float rotation[4]);
 
 /*
+Orient a spawn location so its chosen local face aims along the direction (dx, dy, dz) in TimelineFX +Y up space.
+(dx, dy, dz) does not need to be normalised; zero-length directions and stale location ids are silent no-ops.
+Independent of the location's position, so call order relative to tfx_UpdateSpawnLocation does not matter.
+Matches tfx_SetEffectDirection's face convention and takes effect on the next tfx_UpdateStage.
+* @param stage             A pointer to a tfx_stage_t where the effect is being managed
+* @param location_id       The id returned by tfx_AddSpawnLocation
+* @param dx, dy, dz        World direction vector to aim the location along
+* @param face              The local axis of the effect that should end up aiming along (dx, dy, dz). Use tfxEffectFace_up
+                           unless the effect was authored to fire along a different axis.
+*/
+tfxAPI void tfx_SetSpawnLocationDirection(tfx_stage stage, tfxSpawnLocationID location_id, float dx, float dy, float dz, tfx_effect_face face);
+
+/*
 Orient a spawn location so its chosen local face aims towards (x, y, z) from the location's current requested
 position. Matches tfx_PointEffectAt's face convention and takes effect on the next tfx_UpdateStage. Call
-tfx_UpdateSpawnLocation or tfx_TeleportSpawnLocation first if the location moved this frame. Stale location
-ids and zero-distance targets are silent no-ops.
+tfx_UpdateSpawnLocation or tfx_TeleportSpawnLocation first if the location moved this frame, or use
+tfx_SetSpawnLocationDirection when you already have a direction vector. Stale location ids and zero-distance
+targets are silent no-ops.
 * @param stage             A pointer to a tfx_stage_t where the effect is being managed
 * @param location_id       The id returned by tfx_AddSpawnLocation
 * @param x, y, z           World coordinates to aim the location towards
@@ -3759,7 +3779,15 @@ Remove all the spawn locations from an effect.
 tfxAPI void tfx_ClearSpawnLocations(tfx_stage stage, tfxEffectID effect_id);
 
 /*
-Check whether a spawn location id still refers to a location in the effect.
+Stateless sentinel check for a spawn location id. Returns false for 0, tfxINVALID_SPAWN_LOCATION, and malformed ids.
+Use tfx_SpawnLocationIsValid(stage, location_id) to check whether a location is still live on a stage.
+* @param location_id       A tfxSpawnLocationID to check
+*/
+tfxAPI bool tfx_SpawnLocationIDIsValid(tfxSpawnLocationID location_id);
+
+/*
+Check whether a spawn location id still refers to a live location in the effect. Returns false for 0,
+tfxINVALID_SPAWN_LOCATION, and removed or expired locations.
 * @param stage             A pointer to a tfx_stage_t where the effect is being managed
 * @param location_id       The id returned by tfx_AddSpawnLocation
 */
@@ -3888,10 +3916,10 @@ Set the yaw of an effect in radians. See tfx_SetEffectRoll, the same rules apply
 tfxAPI void tfx_SetEffectYaw(tfx_stage stage, tfxEffectID effect_id, float yaw);
 
 /*
-Set the orientation of an effect with a quaternion, overriding the rotation graphs set in the TimelineFX editor. tfx_SetEffectRoll/Pitch/Yaw
-and tfx_PointEffectAt replace it rather than adjust it, they work from their own angles.
+Set the orientation of an effect with a quaternion, overriding the rotation graphs set in the TimelineFX editor. tfx_SetEffectRoll/Pitch/Yaw,
+tfx_PointEffectAt and tfx_SetEffectDirection replace it rather than adjust it, they work from their own angles.
 TimelineFX rotates vectors by the conjugate (q^-1 * v * q), so negate x, y, z when converting a standard right-handed Hamilton (q * v * q^-1)
-quaternion, or use tfx_PointEffectAt.
+quaternion, or use tfx_PointEffectAt / tfx_SetEffectDirection.
 * @param stage           A pointer to a tfx_stage_t where the effect is being managed.
 * @param effect_id       The id of the effect, returned when you added it to the stage
 * @param rotation        A float[4] quaternion as x, y, z, w. It should be normalized before you pass it in.
@@ -3899,7 +3927,22 @@ quaternion, or use tfx_PointEffectAt.
 tfxAPI void tfx_SetEffectRotation(tfx_stage stage, tfxEffectID effect_id, const float rotation[4]);
 
 /*
+Orient an effect so its chosen local face aims along the direction (dx, dy, dz) in TimelineFX +Y up space.
+(dx, dy, dz) does not need to be normalised; zero-length directions and stale effect ids are silent no-ops.
+Independent of the effect's position, so call order relative to tfx_SetEffectPosition does not matter.
+Call it before tfx_UpdateStage, or once the update has completed (see the threading contract).
+* @param stage           A pointer to a tfx_stage_t where the effect is being managed.
+* @param effect_id       The id of the effect, returned when you added it to the stage
+* @param dx, dy, dz      World direction vector to aim the effect along (in +Y up space)
+* @param face            The local axis of the effect that should end up aiming along (dx, dy, dz). Use tfxEffectFace_up
+*                        unless the effect was authored to fire along a different axis. Preserves the third angle and
+*                        overrides the effect's authored rotation graphs, matching tfx_PointEffectAt.
+*/
+tfxAPI void tfx_SetEffectDirection(tfx_stage stage, tfxEffectID effect_id, float dx, float dy, float dz, tfx_effect_face face);
+
+/*
 Orient an effect towards a specific point. Call it before tfx_UpdateStage, or once the update has completed (see the threading contract).
+Use tfx_SetEffectDirection when you already have a direction vector or hit normal.
 * @param stage           A pointer to a tfx_stage_t where the effect is being managed.
 * @param effect_id       The id of the effect, returned when you added it to the stage
 * @param x, y, z         The coordinates that you want to point the effect at
