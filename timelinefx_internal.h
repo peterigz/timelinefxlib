@@ -5021,7 +5021,7 @@ const tfxU32 tfxMAGIC_NUMBER_INVENTORY = 559304265;      //'!VNI'
 //The clip window can zoom in at most this far before the stored path samples start to be magnified
 #define tfxRIBBON_MAX_SAMPLES_PER_SEGMENT 8
 
-const tfxU32 tfxFILE_VERSION = 12;//Any version before 3 was when 2d effects were still a thing. 4 replaced ribbon clip_start/clip_end with clip_offset/clip_size. 5 added the effect bookmarks block. 6 records a tfx_image_format in the shape row field that used to be import_filter. 7 added the spawn maps block for the Bitmap emission type. 8 added the layers block and the emitters' alpha_threshold. 9 added each layer's max_particles, writes every layer up to the count including Default, Depth and gaps, and stores baked sprite data per layer offsets sparsely. 10 added the hue graphs, growing each baked ribbon emitter's graph rows from 23 to 25. 11 added the effect LoD distances and the emitters' LoD amount graphs. 12 writes block tags such as [effect] in place of the context numbers, and bools as 0 or 1.
+const tfxU32 tfxFILE_VERSION = 13;//Any version before 3 was when 2d effects were still a thing. 4 replaced ribbon clip_start/clip_end with clip_offset/clip_size. 5 added the effect bookmarks block. 6 records a tfx_image_format in the shape row field that used to be import_filter. 7 added the spawn maps block for the Bitmap emission type. 8 added the layers block and the emitters' alpha_threshold. 9 added each layer's max_particles, writes every layer up to the count including Default, Depth and gaps, and stores baked sprite data per layer offsets sparsely. 10 added the hue graphs, growing each baked ribbon emitter's graph rows from 23 to 25. 11 added the effect LoD distances and the emitters' LoD amount graphs. 12 writes block tags such as [effect] in place of the context numbers, and bools as 0 or 1. 13 changes the default particle image handle from (0, 0) to (0.5, 0.5).
 
 #define tfxLIBRARY_DATA_FILE "effects.txt"
 //The first line of effects.txt, and what tells a library folder from any other directory
@@ -6133,6 +6133,8 @@ typedef struct tfx_effect_descriptor_s {
 	//The amount of time that the effect warms up before rendering. Only relevant for effects.
 	float warmup_time;	//Measured in millisecs
 	float lod_distances[3];	//Where LoD nodes 1 to 3 sit, ascending. Node 0 is always at distance 0
+	tfx_vec3_t approx_bounds_min;	//Approximate local minimum corner recorded when saved, in editor world units
+	tfx_vec3_t approx_bounds_max;	//Approximate local maximum corner recorded when saved, in editor world units
 	tfxU32 gpu_location_count;		//Set by tfx_SetTemplateGPUCapacityForLocations, multiplies its GPU emitters' estimated capacity. 0 is one location
 	float gpu_sizing_update_rate;	//tfx_SetGPUSizingUpdateRate when tfx_GetTemplateGPUPoolSlots last sized the template, so its rings match. 0 uses the global
 

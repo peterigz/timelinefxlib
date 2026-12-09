@@ -4255,6 +4255,7 @@ tfxU32 tfx__allocate_library_particle_gpu_properties(tfx_library library) {
 	TFX_ASSERT_HANDLE(library);		//Not a valid library handle
 	library->particle_properties_version++;
 	tfx_gpu_particle_properties_t properties{};
+	properties.image_handle = { 0.5f, 0.5f };
 	properties.alpha_threshold = 0.5f;
 	properties.lighting = tfxLIGHTING_DEFAULT_BILLBOARD;
 	if (library->free_particle_gpu_properties.size()) {
@@ -5237,6 +5238,12 @@ static const tfx_property_descriptor_t tfx__property_descriptors[] = {
 	TFX_PROPERTY_CUSTOM("lod_distance_1", tfxFloat, tfxPropertyOwner_descriptor, offsetof(tfx_effect_descriptor_t, lod_distances), 0, tfxTemplatePropertyTarget_effect, tfxPropertyFlag_template, nullptr),
 	TFX_PROPERTY_CUSTOM("lod_distance_2", tfxFloat, tfxPropertyOwner_descriptor, offsetof(tfx_effect_descriptor_t, lod_distances) + sizeof(float), 0, tfxTemplatePropertyTarget_effect, tfxPropertyFlag_template, nullptr),
 	TFX_PROPERTY_CUSTOM("lod_distance_3", tfxFloat, tfxPropertyOwner_descriptor, offsetof(tfx_effect_descriptor_t, lod_distances) + sizeof(float) * 2, 0, tfxTemplatePropertyTarget_effect, tfxPropertyFlag_template, nullptr),
+	TFX_PROPERTY_FIELD("approx_bounds_min_x", tfxFloat, tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, approx_bounds_min.x, 0, 0, tfxPropertyFlag_none),
+	TFX_PROPERTY_FIELD("approx_bounds_min_y", tfxFloat, tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, approx_bounds_min.y, 0, 0, tfxPropertyFlag_none),
+	TFX_PROPERTY_FIELD("approx_bounds_min_z", tfxFloat, tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, approx_bounds_min.z, 0, 0, tfxPropertyFlag_none),
+	TFX_PROPERTY_FIELD("approx_bounds_max_x", tfxFloat, tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, approx_bounds_max.x, 0, 0, tfxPropertyFlag_none),
+	TFX_PROPERTY_FIELD("approx_bounds_max_y", tfxFloat, tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, approx_bounds_max.y, 0, 0, tfxPropertyFlag_none),
+	TFX_PROPERTY_FIELD("approx_bounds_max_z", tfxFloat, tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, approx_bounds_max.z, 0, 0, tfxPropertyFlag_none),
 	TFX_PROPERTY_FIELD("noise_base_offset_range", tfxFloat, tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, noise_base_offset_range, 0, tfxTemplatePropertyTarget_effect, tfxPropertyFlag_template | tfxPropertyFlag_clamp_min_zero),
 	TFX_PROPERTY_FIELD("emitter_handle_x", tfxFloat, tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, emitter_handle.x, 0, tfxTemplatePropertyTarget_emitter_or_ribbon, tfxPropertyFlag_template),
 	TFX_PROPERTY_FIELD("emitter_handle_y", tfxFloat, tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, emitter_handle.y, 0, tfxTemplatePropertyTarget_emitter_or_ribbon, tfxPropertyFlag_template),
@@ -5474,7 +5481,7 @@ static const tfx_property_descriptor_t tfx__property_descriptors[] = {
 #undef TFX_PROPERTY_CUSTOM
 
 static const tfxU32 tfx__property_descriptor_count = (tfxU32)(sizeof(tfx__property_descriptors) / sizeof(tfx__property_descriptors[0]));
-static_assert(tfx__property_descriptor_count == 209, "Expected 209 descriptor properties");
+static_assert(tfx__property_descriptor_count == 215, "Expected 215 descriptor properties");
 static_assert(sizeof(int) == sizeof(tfxU32), "Property table reads 32-bit int and uint fields interchangeably");
 static_assert(sizeof(tfx_color_interpolation_mode) == sizeof(int), "Enum size must match int");
 static_assert(sizeof(tfx_emission_type) == sizeof(int), "Enum size must match int");
@@ -8721,7 +8728,11 @@ tfxErrorFlags tfx__load_effect_library_package(tfx_package package, tfx_library 
 				effect_stack.push_back(current_effect);
 			} else if (context == tfxStartEmitter) {
 				in_sub_effect_header = false;
-				effect_stack.push_back(tfx__begin_emitter_block(lib, uid++));
+				tfx_effect_descriptor emitter = tfx__begin_emitter_block(lib, uid++);
+				if (package->header.file_version < 13) {
+					tfx__get_gpu_particle_properties(emitter)->image_handle = { 0.f, 0.f };
+				}
+				effect_stack.push_back(emitter);
 			} else if (context == tfxStartRibbonEmitter) {
 				in_sub_effect_header = false;
 				effect_stack.push_back(tfx__begin_ribbon_block(lib, uid++));
@@ -23941,6 +23952,41 @@ tfxINTERNAL void tfx__describe_library_emitter(tfx_text_writer_t *writer, tfx_ef
 	}
 }
 
+tfxINTERNAL bool tfx__effect_has_approximate_bounds(tfx_effect_descriptor effect) {
+	return effect && effect->type == tfxEffectType
+		&& (effect->approx_bounds_max.x > effect->approx_bounds_min.x
+			|| effect->approx_bounds_max.y > effect->approx_bounds_min.y
+			|| effect->approx_bounds_max.z > effect->approx_bounds_min.z);
+}
+
+bool tfx_GetEffectApproximateBounds(tfx_effect_descriptor effect, float out_min[3], float out_max[3]) {
+	TFX_ASSERT_HANDLE(effect);	//Not a valid descriptor handle
+	if (!tfx__effect_has_approximate_bounds(effect)) {
+		if (out_min) {
+			out_min[0] = 0.f;
+			out_min[1] = 0.f;
+			out_min[2] = 0.f;
+		}
+		if (out_max) {
+			out_max[0] = 0.f;
+			out_max[1] = 0.f;
+			out_max[2] = 0.f;
+		}
+		return false;
+	}
+	if (out_min) {
+		out_min[0] = effect->approx_bounds_min.x;
+		out_min[1] = effect->approx_bounds_min.y;
+		out_min[2] = effect->approx_bounds_min.z;
+	}
+	if (out_max) {
+		out_max[0] = effect->approx_bounds_max.x;
+		out_max[1] = effect->approx_bounds_max.y;
+		out_max[2] = effect->approx_bounds_max.z;
+	}
+	return true;
+}
+
 tfxINTERNAL void tfx__describe_library_effect(tfx_text_writer_t *writer, tfx_effect_descriptor effect) {
 	const bool at_user_locations = (effect->effect_flags & tfxEffectPropertyFlags_user_spawn_locations) != 0;
 	const float lifetime = tfx__get_effect_lifetime(effect, 16.666666667f);
@@ -23950,7 +23996,17 @@ tfxINTERNAL void tfx__describe_library_effect(tfx_text_writer_t *writer, tfx_eff
 	} else {
 		plays.Setf("%s", at_user_locations ? "each location plays until removed" : "plays until expired");
 	}
-	tfx__write_line(writer, "Effect \"%s\": %s%s", effect->path.c_str(), plays.c_str(), at_user_locations ? ", spawns at user spawn locations (tfx_AddSpawnLocation)" : "");
+	tfx_str256_t bounds;
+	if (tfx__effect_has_approximate_bounds(effect)) {
+		const tfx_vec3_t size = effect->approx_bounds_max - effect->approx_bounds_min;
+		bounds.Setf(", approx %.2f x %.2f x %.2f (x %.2f..%.2f, y %.2f..%.2f, z %.2f..%.2f)",
+			size.x, size.y, size.z,
+			effect->approx_bounds_min.x, effect->approx_bounds_max.x,
+			effect->approx_bounds_min.y, effect->approx_bounds_max.y,
+			effect->approx_bounds_min.z, effect->approx_bounds_max.z);
+	}
+	tfx__write_line(writer, "Effect \"%s\": %s%s%s", effect->path.c_str(), plays.c_str(),
+		at_user_locations ? ", spawns at user spawn locations (tfx_AddSpawnLocation)" : "", bounds.c_str());
 	for (tfx_effect_descriptor child : effect->children) {
 		if ((child->type == tfxEmitterType || child->type == tfxRibbonType) && !tfx__is_descriptor_hidden(child)) {
 			tfx__describe_library_emitter(writer, child);
@@ -23963,8 +24019,8 @@ tfxINTERNAL void tfx__describe_library_trail(tfx_text_writer_t *writer, tfx_effe
 	const tfx_shared_properties_t *shared = tfx__get_shared_emitter_properties(trail);
 	const char *angle_names[] = { "face_camera", "half_pipe", "blade" };
 	const char *angle_name = (tfxU32)properties->angle_type <= (tfxU32)tfxTrailAngle_blade ? angle_names[properties->angle_type] : "face_camera";
-	tfx__write_line(writer, "Trail \"%s\": %.0fms, %u segments, %s, layer %u (tfx_CreateTrailStyleFromLibrary)",
-		trail->path.c_str(), properties->trail_time, properties->segment_count, angle_name, shared->layer);
+	tfx__write_line(writer, "Trail \"%s\": %.0fms, %u segments, width %.2f, %s, layer %u (tfx_CreateTrailStyleFromLibrary)",
+		trail->path.c_str(), properties->trail_time, properties->segment_count, properties->width, angle_name, shared->layer);
 }
 
 tfxINTERNAL void tfx__describe_library(tfx_text_writer_t *writer, tfx_library library) {

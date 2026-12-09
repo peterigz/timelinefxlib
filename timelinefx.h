@@ -66,8 +66,8 @@
 
 	Scale: effects are authored in the editor's world units, +Y up. The editor's default preview camera has a 60 degree
 	vertical field of view, sits at (0, 3.5, 7.5) pitched down 30 degrees, and plays the effect 5 units in front of it, but
-	artists move it, so treat that as a rough guide only. The right size depends on your game: scale your camera distance,
-	or the effect with tfx_SetEffectOverallScale, to fit your world.
+	artists move it, so treat that as a rough guide only. Saved effects record an approximate local bounding box you can
+	read with tfx_GetEffectApproximateBounds (also shown by tfx_PrintLibrary) to choose tfx_SetEffectOverallScale for your world.
 
 	Currently tested on Windows, Linux and MacOS, Intel and Mac based ARM processors.
 
@@ -2104,6 +2104,19 @@ tfx_property_value_t member that holds it, a line at a time through tfx_SetPrint
 * @param path                   Path to the folder, effect or emitter, as tfx_PrintLibrary lists them
 */
 tfxAPI void tfx_PrintDescriptorProperties(tfx_library library, const char *path);
+
+/*
+Read the approximate local space bounding box recorded for an effect when the library was saved, in the editor's
+world units (+Y up). Useful for choosing tfx_SetEffectOverallScale for your game's world scale and telling whether
+the effect is centred on its origin or anchored at its base. Returns false and zeroes any non-null output when the
+effect has no recorded bounds (older library files, empty effects or host-driven User emitters). Pass an effect
+from tfx_GetLibraryDescriptor or tfx_GetEffectFromTemplate.
+* @param effect                 A valid effect descriptor
+* @param out_min                Receives the approximate minimum corner (x, y, z). May be NULL
+* @param out_max                Receives the approximate maximum corner (x, y, z). May be NULL
+* @returns                      true when the effect has recorded bounds
+*/
+tfxAPI bool tfx_GetEffectApproximateBounds(tfx_effect_descriptor effect, float out_min[3], float out_max[3]);
 
 /*
 Free all the memory used by a library, including every effect template made from it: drop your template handles, and don't
