@@ -170,6 +170,24 @@ or the backend keeps drawing instances written with the old layout:
 
 Upload between frames: an API that doesn't track hazards for you needs the GPU finished with the layers first.
 
+**Live refresh with `tfx_RefreshLibrary`.** Pass `tfx_impl_ShapeLoader`, `tfx_impl_GetUV`, `tfx_impl_ShapeRemover`, and
+`&shapes` to `tfx_RefreshLibrary`. If no shapes were added (`result.added_shape_count == 0`), existing atlas layers stay valid
+and only the changed global/library buffers need re-uploading:
+
+1. If `result.flags & tfxRefreshFlags_shapes_changed` and new shapes were loaded, pack only the new shapes into spare
+   layers of the existing texture array with `tfx_impl_BuildUnpackedShapeAtlas(&shapes, &patch_atlas, next_spare_layer, layer_size)`
+   (it leaves previously packed shapes' regions intact without needing their freed CPU pixels).
+2. If `patch_atlas` fits in your spare layers, upload it into `[next_spare_layer, next_spare_layer + patch_atlas.layer_count)`
+   with mips for those layers, advance `next_spare_layer`, free `patch_atlas.pixels`, and call `tfx_UpdateLibraryGPUImageData(library)`
+   again (`tfx_RefreshLibrary`'s internal call ran before the new shapes were packed). If you ran out of spare layers (free
+   `patch_atlas.pixels` first with `tfx_impl_FreeAtlasPixels(&patch_atlas)`) or a new frame exceeds `layer_size`, fall back
+   to the full reload flow above.
+3. Call `tfx_UpdateGlobalGPUData()` when stages use `global_library_indexes`; the frame loop's version checks upload the
+   changed properties, GPU shapes, color ramps and graph lookups automatically.
+4. On a paused or `ticks == 0` frame where `result.changed_count > 0 || result.removed_count > 0`, call
+   `tfx_UpdateStage(stage, 0)` and pass `stage_updated = true` to `tfx_impl_GatherFrame` before drawing so the stage's
+   instances match the refreshed effects immediately.
+
 ### Why an atlas
 
 The reference shaders give every shape its own texture array and pick the one a particle samples per pixel through a

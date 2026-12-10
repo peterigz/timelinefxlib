@@ -118,6 +118,8 @@ typedef struct tfx_impl_shapes_s {
 
 //The tfx_shape_loader callback
 void tfx_impl_ShapeLoader(const char *filename, tfx_image_data_t *image_data, void *raw_image_data, int image_memory_size, void *user_data);
+//The tfx_shape_remover callback for tfx_RefreshLibrary / tfx_RefreshShape. Frees the removed shape entry without touching white_shape
+void tfx_impl_ShapeRemover(tfx_image_data_t *image_data, void *user_data);
 void tfx_impl_FreeShapes(tfx_impl_shapes_t *shapes);
 //Binds tfx_GetTrailLibrary()'s shape 0 to a 1x1 white RGBA8 shape in shapes and wires tfx_impl_GetUV.
 //Call after creating at least one standalone (library == NULL) trail style so tfx_GetTrailLibrary() exists.
@@ -143,6 +145,11 @@ tfxU32 tfx_impl_GetAtlasLayerSize(const tfx_impl_shapes_t *shapes);
 //Packs every frame of every shape into layers from first_layer on and fills their regions. Frees the shape sheets. Call after
 //loading, before tfx_UpdateLibraryGPUImageData. A layer_size of 0 uses tfx_impl_GetAtlasLayerSize
 bool tfx_impl_BuildShapeAtlas(tfx_impl_shapes_t *shapes, tfx_impl_atlas_t *atlas, tfxU32 first_layer, tfxU32 layer_size);
+//Packs only shapes not yet placed in an atlas (!shape->regions && shape->pixels) into layers from first_layer on, without
+//needing the freed CPU pixels of earlier shapes. Use after tfx_RefreshLibrary / tfx_RefreshShape adds shapes into spare
+//texture-array layers, then upload atlas, free its pixels, and call tfx_UpdateLibraryGPUImageData (+ tfx_UpdateGlobalGPUData).
+//Returns false if there are no unpacked shapes or a new frame exceeds layer_size (fall back to a full reload if out of spare layers).
+bool tfx_impl_BuildUnpackedShapeAtlas(tfx_impl_shapes_t *shapes, tfx_impl_atlas_t *atlas, tfxU32 first_layer, tfxU32 layer_size);
 void tfx_impl_FreeAtlasPixels(tfx_impl_atlas_t *atlas);
 //The tfx_uv_lookup callback. The layer goes in texture_array_index, whose upper 16 bits (a bindless image index in the reference shaders) stay 0
 void tfx_impl_GetUV(void *pointer, tfx_gpu_image_data_t *image_data, int offset);
@@ -212,7 +219,7 @@ typedef struct tfx_impl_frame_s {
 } tfx_impl_frame_t;
 
 //Call every frame after any stage update and waits for it to finish. stage_updated is true when a tfx_UpdateStage* call ran this frame,
-//including tfx_UpdateStage(stage, 0) after freeing a library on a paused frame. Pass null ribbon staging if the backend doesn't
+//including tfx_UpdateStage(stage, 0) after freeing or refreshing a library on a paused frame. Pass null ribbon staging if the backend doesn't
 //draw ribbons, and only fetch the GPU particles if the backend dispatches them. The layer flags come from layer_library, because the stage
 //has one range per layer whichever library an effect came from, so keep every library's custom layers the same
 void tfx_impl_GatherFrame(tfx_stage stage, tfx_library layer_library, bool stage_updated, tfx_impl_ribbon_staging_t *ribbon_staging, bool fetch_gpu_particles, tfx_impl_frame_t *frame);

@@ -69,6 +69,13 @@
 	artists move it, so treat that as a rough guide only. Saved effects record an approximate local bounding box you can
 	read with tfx_GetEffectApproximateBounds (also shown by tfx_PrintLibrary) to choose tfx_SetEffectOverallScale for your world.
 
+	2D orthographic XY: set the camera looking down -Z onto z = 0 (+Y up) and pass front = {0, 0, -1} and camera.position
+	to tfx_SetStageCamera. Spin effects in the XY plane with tfx_SetEffectYaw (about Z, clockwise looking down -Z), or aim
+	beams and directional impacts in XY with tfx_SetEffectDirection / tfx_PointEffectAt / tfx_SetSpawnLocationDirection
+	(using tfxEffectFace_up). Anchor 2D global forces at z = 0, and set axis = {0, 0, 1} on tfxGlobalForce_vortex (defaults
+	to {0, 1, 0} for 3D XZ planes). Resize 2D Line beams with tfx_SetEffectHeightMultiplier using
+	target_distance / tfx_GetEmitterLineLength(emitter).
+
 	Currently tested on Windows, Linux and MacOS, Intel and Mac based ARM processors.
 
 	Table of contents
@@ -764,7 +771,7 @@ typedef struct tfx_global_force_info_s {
 	bool enabled;						//Default true
 	float position[3];					//World origin (+Y up), used by attract, vortex and shockwave. Default {0, 0, 0}
 	float direction[3];					//Wind direction (normalised internally). Default {1, 0, 0}
-	float axis[3];						//Vortex spin axis (normalised internally). Default {0, 1, 0}
+	float axis[3];						//Vortex spin axis (normalised internally). Default {0, 1, 0} (use {0, 0, 1} for 2D XY)
 	float strength;						//Wind, vortex (tangential; radial/axial_ratio multiply it) and shockwave (peak across shell; net delta-v ~ strength * thickness / speed): world units/s^2. Attract/repel: 1/s^2 (units/s^2 per unit of distance from origin; negative pulls inward, positive pushes outward). Default 1 (wind), -1 (attract), 5 (vortex), 10 (shockwave)
 	float radius;						//World extent for attract, vortex and shockwave. Default 5
 	float radial_ratio;					//Vortex inward/outward ratio. Default 0
@@ -1825,10 +1832,20 @@ tfxAPI void tfx_PrintLibrary(tfx_library library);
 /*
 Get the file format version that the library was loaded from. A library that was created rather than
 loaded, or one whose file had no version line, reports the current format version and 0 respectively.
+For the save counter incremented on every save (matching tfx_refresh_result_t::library_version), use tfx_GetLibraryVersion.
 * @param library		A handle to the library
-* @returns tfxU32		The file version found in the file
+* @returns tfxU32		The file format version found in the file
 */
 tfxAPI tfxU32 tfx_GetLibraryFileVersion(tfx_library library);
+
+/*
+Get the library's save version counter, incremented every time the library is saved and matched against disk by
+tfx_RefreshLibrary (the same number reported in tfx_refresh_result_t::library_version). A newly created library
+starts at 1.
+* @param library		A handle to the library
+* @returns tfxU32		The library's current save version
+*/
+tfxAPI tfxU32 tfx_GetLibraryVersion(tfx_library library);
 
 typedef enum {
 	tfxLayerFlags_none = 0,
@@ -1897,7 +1914,17 @@ are passed to shape_remover.
 
 The library's own memory is all this updates. Anything you uploaded to the gpu is your copy and goes stale,
 so check the tfxRefreshFlags_*_changed bits in the result and re-upload what they name: the gpu shape data,
-the particle properties buffer, the color ramp bitmaps and the global graph lookup buffer.
+the particle properties buffer, the color ramp bitmaps and the global graph lookup buffer. If stages use
+global_library_indexes, call tfx_UpdateGlobalGPUData() after a refresh and upload from the global versions as usual.
+
+If you pack shapes into a texture atlas after tfx_RefreshLibrary returns (so shape_loader leaves UVs unset during
+the call), tfx_RefreshLibrary's internal tfx_UpdateLibraryGPUImageData runs before the new shapes are packed. Call
+tfx_UpdateLibraryGPUImageData(library) (and tfx_UpdateGlobalGPUData() when using global indexes) again after packing
+the new shapes so their UVs are populated.
+
+If any effect on a stage was restarted or removed and you are on a paused or ticks == 0 frame, call
+tfx_UpdateStage(stage, 0) before drawing (and pass stage_updated = true to tfx_impl_GatherFrame), matching
+tfx_FreeLibrary. Otherwise the stage's instances stay out of date until the next update.
 
 The library only has to be reloaded if the file didn't parse or tfxRefreshFlags_needs_reload is set.
 
@@ -1930,7 +1957,9 @@ sheet still fits that many, otherwise the number of columns is. A frame count ch
 running that uses the shape.
 
 Check the returned flags: tfxRefreshFlags_gpu_shapes_changed and tfxRefreshFlags_particle_properties_changed
-name what to re-upload, the same as tfx_RefreshLibrary. When the shape is not refreshed the flags say why:
+name what to re-upload, the same as tfx_RefreshLibrary. Packed-atlas hosts should call tfx_UpdateLibraryGPUImageData
+(and tfx_UpdateGlobalGPUData() when using global indexes) after packing the refreshed shape, and paused stages whose
+effects restarted need tfx_UpdateStage(stage, 0) before drawing. When the shape is not refreshed the flags say why:
 tfxRefreshFlags_shape_not_found, tfxRefreshFlags_shape_matches_another, tfxRefreshFlags_shape_layout_mismatch
 or tfxRefreshFlags_unreadable, which a library loaded from memory always reports. tfxRefreshFlags_none means
 the image on disk is the one already loaded.
@@ -2139,6 +2168,17 @@ emitters). Pass an effect from tfx_GetLibraryDescriptor or tfx_GetEffectFromTemp
 * @returns                      true when the effect has recorded bounds
 */
 tfxAPI bool tfx_GetEffectApproximateBounds(tfx_effect_descriptor effect, float out_min[3], float out_max[3]);
+
+/*
+Get the authored length of a Line particle emitter along its local +Y axis in world units (the maximum value of its
+height graph, multiplied by its parent effect's global emitter height graph when present). Pass a descriptor from
+tfx_GetLibraryDescriptor or tfx_GetEmitterFromTemplate, and re-query after tfx_RefreshLibrary or template graph
+scaling. Useful for computing target_distance / authored_length for tfx_SetEffectHeightMultiplier. Returns 0 for
+non-Line emitters, ribbons, trails, effects, or folders.
+* @param emitter                A valid effect descriptor
+* @returns float                Authored Line length in world units, or 0 if not a Line emitter
+*/
+tfxAPI float tfx_GetEmitterLineLength(tfx_effect_descriptor emitter);
 
 /*
 Free all the memory used by a library, including every effect template made from it: drop your template handles, and don't
@@ -3948,28 +3988,36 @@ Waits for any in-flight stage update.
 tfxAPI bool tfx_GetNextEffectInstanceRange(tfx_stage stage, tfxU32 layer, tfx_effect_instance_range_t *out_range);
 
 /*
-Set the roll of an effect in radians. Setting any of roll, pitch or yaw replaces the effect's three rotation graphs from the next tfx_UpdateStage
-for the rest of its life, and the two angles you didn't set keep the value they had (0 before the first update). Like the other effect setters,
-call it before tfx_UpdateStage, or once the update has completed (see the threading contract).
+Set the roll of an effect in radians, rotating about +X (positive turns +Y toward -Z, clockwise looking from +X toward
+the origin). Effect Euler angles apply in extrinsic order Z (yaw) -> Y (pitch) -> X (roll); note that this convention
+(roll -> X, pitch -> Y, yaw -> Z) differs from standard +Y-up aerospace naming and is kept for compatibility with saved
+transform graphs. Use tfx_SetEffectYaw to rotate an effect in the 2D XY plane.
+
+Setting any of roll, pitch or yaw replaces the effect's three rotation graphs from the next tfx_UpdateStage for the
+rest of its life, and the two angles you didn't set keep the value they had (0 before the first update). Like the other
+effect setters, call it before tfx_UpdateStage, or once the update has completed (see the threading contract).
 * @param stage           A pointer to a tfx_stage_t where the effect is being managed.
 * @param effect_id       The id of the effect, returned when you added it to the stage
-* @param roll            The roll in radians
+* @param roll            The roll in radians (about +X, clockwise looking from +X toward the origin)
 */
 tfxAPI void tfx_SetEffectRoll(tfx_stage stage, tfxEffectID effect_id, float roll);
 
 /*
-Set the pitch of an effect in radians. See tfx_SetEffectRoll, the same rules apply.
+Set the pitch of an effect in radians, rotating about +Y (positive turns +X toward +Z, clockwise looking from +Y toward
+the origin). See tfx_SetEffectRoll for the Z (yaw) -> Y (pitch) -> X (roll) composition order and override rules.
 * @param stage           A pointer to a tfx_stage_t where the effect is being managed.
 * @param effect_id       The id of the effect, returned when you added it to the stage
-* @param pitch           The pitch in radians
+* @param pitch           The pitch in radians (about +Y, clockwise looking from +Y toward the origin)
 */
 tfxAPI void tfx_SetEffectPitch(tfx_stage stage, tfxEffectID effect_id, float pitch);
 
 /*
-Set the yaw of an effect in radians. See tfx_SetEffectRoll, the same rules apply.
+Set the yaw of an effect in radians, rotating about +Z (positive turns +Y toward +X and +X toward -Y, clockwise in the
+2D XY plane when looking down -Z). Use this to spin effects in a 2D XY game. See tfx_SetEffectRoll for the
+Z (yaw) -> Y (pitch) -> X (roll) composition order and override rules.
 * @param stage           A pointer to a tfx_stage_t where the effect is being managed.
 * @param effect_id       The id of the effect, returned when you added it to the stage
-* @param yaw             The yaw in radians
+* @param yaw             The yaw in radians (about +Z, clockwise in the 2D XY plane looking down -Z)
 */
 tfxAPI void tfx_SetEffectYaw(tfx_stage stage, tfxEffectID effect_id, float yaw);
 
@@ -4007,7 +4055,7 @@ Use tfx_SetEffectDirection when you already have a direction vector or hit norma
 * @param face            The local axis of the effect that should end up aiming at those coordinates. Use tfxEffectFace_up
 *                        unless the effect was authored to fire along a different axis.
 *                        Aiming only fixes two of the three angles, so the third is left as it is for you to drive: the
-*                        up/down/left/right faces preserve the effect's roll, the forwards/backwards faces preserve its yaw.
+*                        up/down/left/right faces preserve the effect's roll (about X), the forwards/backwards faces preserve its yaw (about Z).
 *                        Note that this overrides the effect's authored pitch, yaw and roll graphs together, so once you
 *                        call this you own all three angles for the lifetime of the effect.
 *                        Coordinates are in the library's own +Y up space. If your renderer is Z up then convert the target
@@ -4028,7 +4076,7 @@ tfxAPI void tfx_SetEffectWidthMultiplier(tfx_stage stage, tfxEffectID effect_id,
 /*
 Set the emitter height multiplier of an effect. The same as tfx_SetEffectWidthMultiplier for heights.
 On Line emitters (including edge-traversal beams), height is the line length along local +Y (for example,
-pass target_distance / authored_length, using the length shown by tfx_PrintLibrary).
+pass target_distance / tfx_GetEmitterLineLength(emitter), or the length shown by tfx_PrintLibrary).
 * @param stage           A pointer to a tfx_stage_t where the effect is being managed.
 * @param effect_id       The id of the effect, returned when you added it to the stage
 * @param height          The height multiplier, in place of the graph's value (1 unless the effect animates it)
@@ -4754,6 +4802,24 @@ tfx_DescribeAnimationManager printed a line at a time, through tfx_SetPrintCallb
 * @param animation_manager        A pointer to a tfx_animation_manager_t
 */
 tfxAPI void tfx_PrintAnimationManager(tfx_animation_manager animation_manager);
+
+/*
+Get the number of baked animations loaded into an animation manager. Use with tfx_GetAnimationName to enumerate
+loaded animations without hard-coding names.
+* @param animation_manager        A pointer to a tfx_animation_manager_t
+* @returns tfxU32                 The number of loaded animations
+*/
+tfxAPI tfxU32 tfx_GetAnimationCount(tfx_animation_manager animation_manager);
+
+/*
+Get the name of a loaded baked animation by its 0-based index (the string passed to tfx_AddAnimationInstance).
+Returns "" if index is out of range. The returned pointer stays valid until another animation is added or the
+animation manager is reset or freed.
+* @param animation_manager        A pointer to a tfx_animation_manager_t
+* @param index                    0-based index below tfx_GetAnimationCount
+* @returns const char*            The animation's name, or "" if out of range
+*/
+tfxAPI const char *tfx_GetAnimationName(tfx_animation_manager animation_manager, tfxU32 index);
 
 /*
 Get the tfx_animation_buffer_metrics_t from an animation manager. This will contain the info you need to upload the sprite data,

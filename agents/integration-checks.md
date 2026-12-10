@@ -10,7 +10,9 @@ and read every line starting `TimelineFX tip:`, `TimelineFX error:` or `Timeline
 per-emitter direction/cone, line length, base particle size, authored color/hue, max particle lifetime, spawn rate,
 global-forces flag, LoD fade/flat status and GPU ring size before tuning scales, hue shifts or camera distances; for
 baked `.tfxsd` sprite data, call `tfx_PrintAnimationManager(animation_manager)` at startup to inspect animation names,
-durations, frame counts, loop modes, peak sprite/ribbon counts, union bounds, max cull radii and shapes. The tip saying an effect
+durations, frame counts, loop modes, peak sprite/ribbon counts, union bounds, max cull radii and shapes. Use
+`tfx_GetLibraryVersion`, `tfx_GetEmitterLineLength`, `tfx_GetAnimationCount` / `tfx_GetAnimationName` and
+`tfx_GetEffectApproximateBounds` to read those values in code instead of parsing printed text. The tip saying an effect
 "spawns at user spawn locations and has none yet" fires once per effect only if it updates with 0 locations (normal for an
 intentionally idle shared burst pool; otherwise call `tfx_AddSpawnLocation`). Act on every other tip.
 
@@ -94,3 +96,8 @@ library" in timelinefx.h):
 - Then load it again while the others play and add its effects back. With every shape in one atlas texture (fixed
   bindings), it has to go back into its own layers, see "Freeing and reloading a library" in implementations/README.md.
   Its effects must draw with their own shapes and colors, and nothing else may flicker.
+- Similarly, if `tfx_RefreshLibrary` or `tfx_RefreshShape` restarts or removes effects on a paused frame (where the
+  timer doesn't tick), call `tfx_UpdateGlobalGPUData()` (for global-index stages) and `tfx_UpdateStage(stage, 0)` before
+  drawing. Otherwise the instance getters print `TimelineFX tip: tfx_RefreshLibrary updated or removed effects on this
+  stage and it hasn't updated since, so its instances are out of date. Call tfx_UpdateStage(stage, 0) before drawing.`
+  and `tfx_DescribeStage` reports an `Out of date:` line.

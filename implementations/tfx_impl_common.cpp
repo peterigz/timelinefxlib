@@ -429,6 +429,29 @@ void tfx_impl_FreeShapes(tfx_impl_shapes_t *shapes) {
 	memset(shapes, 0, sizeof(tfx_impl_shapes_t));
 }
 
+void tfx_impl_ShapeRemover(tfx_image_data_t *image_data, void *user_data) {
+	tfx_impl_shapes_t *shapes = (tfx_impl_shapes_t *)user_data;
+	if (!image_data || !shapes) {
+		return;
+	}
+	tfx_impl_shape_t *shape = (tfx_impl_shape_t *)tfx_GetImagePointer(image_data);
+	if (!shape || shape == shapes->white_shape) {
+		return;
+	}
+	for (tfxU32 index = 0; index != shapes->count; ++index) {
+		if (shapes->shapes[index] == shape) {
+			if (shape->unreadable && shapes->unreadable_count > 0) {
+				shapes->unreadable_count--;
+			}
+			shapes->shapes[index] = shapes->shapes[--shapes->count];
+			free(shape->pixels);
+			free(shape->regions);
+			free(shape);
+			return;
+		}
+	}
+}
+
 static tfx_impl_shape_t *tfx_impl__ensure_white_shape(tfx_impl_shapes_t *shapes) {
 	if (shapes->white_shape) {
 		return shapes->white_shape;
@@ -510,18 +533,20 @@ static void tfx_impl__copy_frame_to_atlas(const tfx_impl_atlas_frame_t *atlas_fr
 	}
 }
 
-static tfxU32 tfx_impl__largest_frame_side(const tfx_impl_shapes_t *shapes) {
+static tfxU32 tfx_impl__largest_frame_side(const tfx_impl_shapes_t *shapes, bool unpacked_only) {
 	tfxU32 largest_side = 0;
 	for (tfxU32 index = 0; index != shapes->count; ++index) {
 		const tfx_impl_shape_t *shape = shapes->shapes[index];
+		if (unpacked_only && (shape->regions || !shape->pixels)) {
+			continue;
+		}
 		largest_side = shape->frame_width > largest_side ? shape->frame_width : largest_side;
 		largest_side = shape->frame_height > largest_side ? shape->frame_height : largest_side;
 	}
 	return largest_side;
 }
 
-tfxU32 tfx_impl_GetAtlasLayerSize(const tfx_impl_shapes_t *shapes) {
-	tfxU32 largest_side = tfx_impl__largest_frame_side(shapes);
+static tfxU32 tfx_impl__atlas_layer_size_for_side(tfxU32 largest_side) {
 	tfxU32 layer_size = TFX_IMPL_ATLAS_MIN_LAYER_SIZE;
 	while (layer_size < largest_side + TFX_IMPL_ATLAS_PADDING * 2 && layer_size < TFX_IMPL_ATLAS_MAX_LAYER_SIZE) {
 		layer_size *= 2;
@@ -529,22 +554,29 @@ tfxU32 tfx_impl_GetAtlasLayerSize(const tfx_impl_shapes_t *shapes) {
 	return layer_size;
 }
 
-bool tfx_impl_BuildShapeAtlas(tfx_impl_shapes_t *shapes, tfx_impl_atlas_t *atlas, tfxU32 first_layer, tfxU32 layer_size) {
+tfxU32 tfx_impl_GetAtlasLayerSize(const tfx_impl_shapes_t *shapes) {
+	return tfx_impl__atlas_layer_size_for_side(tfx_impl__largest_frame_side(shapes, false));
+}
+
+static bool tfx_impl__build_shape_atlas(tfx_impl_shapes_t *shapes, tfx_impl_atlas_t *atlas, tfxU32 first_layer, tfxU32 layer_size, bool unpacked_only) {
 	memset(atlas, 0, sizeof(tfx_impl_atlas_t));
 	atlas->first_layer = first_layer;
 	tfxU32 frame_total = 0;
 	for (tfxU32 index = 0; index != shapes->count; ++index) {
-		frame_total += shapes->shapes[index]->frame_count;
+		const tfx_impl_shape_t *shape = shapes->shapes[index];
+		if (!unpacked_only || (!shape->regions && shape->pixels)) {
+			frame_total += shape->frame_count;
+		}
 	}
 	if (frame_total == 0) {
 		return false;
 	}
 	//Reserve a 1x1 white texel so standalone trails can bind after the atlas has already been built
-	if (!shapes->white_shape && tfx_impl__ensure_white_shape(shapes)) {
+	if (!unpacked_only && !shapes->white_shape && tfx_impl__ensure_white_shape(shapes)) {
 		frame_total++;
 	}
-	tfxU32 largest_side = tfx_impl__largest_frame_side(shapes);
-	atlas->layer_size = layer_size ? layer_size : tfx_impl_GetAtlasLayerSize(shapes);
+	tfxU32 largest_side = tfx_impl__largest_frame_side(shapes, unpacked_only);
+	atlas->layer_size = layer_size ? layer_size : tfx_impl__atlas_layer_size_for_side(largest_side);
 	if (largest_side + TFX_IMPL_ATLAS_PADDING * 2 > atlas->layer_size) {
 		tfx_Print("A shape frame of %u pixels is too big for a %u pixel atlas layer", largest_side, atlas->layer_size);
 		return false;
@@ -562,8 +594,9 @@ bool tfx_impl_BuildShapeAtlas(tfx_impl_shapes_t *shapes, tfx_impl_atlas_t *atlas
 	tfxU32 frame_index = 0;
 	for (tfxU32 index = 0; index != shapes->count; ++index) {
 		tfx_impl_shape_t *shape = shapes->shapes[index];
-		free(shape->regions);
-		shape->regions = (tfx_impl_atlas_region_t *)calloc(shape->frame_count, sizeof(tfx_impl_atlas_region_t));
+		if (unpacked_only && (shape->regions || !shape->pixels)) {
+			continue;
+		}
 		for (tfxU32 frame = 0; frame != shape->frame_count; ++frame) {
 			frames[frame_index].shape = shape;
 			frames[frame_index].frame = frame;
@@ -606,22 +639,39 @@ bool tfx_impl_BuildShapeAtlas(tfx_impl_shapes_t *shapes, tfx_impl_atlas_t *atlas
 	float inverse_size = 1.f / (float)atlas->layer_size;
 	for (frame_index = 0; frame_index != frame_total; ++frame_index) {
 		tfx_impl_atlas_frame_t *atlas_frame = &frames[frame_index];
+		tfx_impl_shape_t *shape = atlas_frame->shape;
+		if (atlas_frame->frame == 0) {
+			free(shape->regions);
+			shape->regions = (tfx_impl_atlas_region_t *)calloc(shape->frame_count, sizeof(tfx_impl_atlas_region_t));
+		}
 		tfx_impl__copy_frame_to_atlas(atlas_frame, atlas);
-		tfx_impl_atlas_region_t *region = &atlas_frame->shape->regions[atlas_frame->frame];
-		float left = (float)(atlas_frame->x + TFX_IMPL_ATLAS_PADDING);
-		float top = (float)(atlas_frame->y + TFX_IMPL_ATLAS_PADDING);
-		region->uv[0] = left * inverse_size;
-		region->uv[1] = top * inverse_size;
-		region->uv[2] = (left + atlas_frame->shape->frame_width) * inverse_size;
-		region->uv[3] = (top + atlas_frame->shape->frame_height) * inverse_size;
-		region->layer = atlas->first_layer + atlas_frame->layer;
+		if (shape->regions) {
+			tfx_impl_atlas_region_t *region = &shape->regions[atlas_frame->frame];
+			float left = (float)(atlas_frame->x + TFX_IMPL_ATLAS_PADDING);
+			float top = (float)(atlas_frame->y + TFX_IMPL_ATLAS_PADDING);
+			region->uv[0] = left * inverse_size;
+			region->uv[1] = top * inverse_size;
+			region->uv[2] = (left + shape->frame_width) * inverse_size;
+			region->uv[3] = (top + shape->frame_height) * inverse_size;
+			region->layer = atlas->first_layer + atlas_frame->layer;
+		}
+	}
+	for (frame_index = 0; frame_index != frame_total; ++frame_index) {
+		if (frames[frame_index].frame == 0) {
+			free(frames[frame_index].shape->pixels);
+			frames[frame_index].shape->pixels = NULL;
+		}
 	}
 	free(frames);
-	for (tfxU32 index = 0; index != shapes->count; ++index) {
-		free(shapes->shapes[index]->pixels);
-		shapes->shapes[index]->pixels = NULL;
-	}
 	return true;
+}
+
+bool tfx_impl_BuildShapeAtlas(tfx_impl_shapes_t *shapes, tfx_impl_atlas_t *atlas, tfxU32 first_layer, tfxU32 layer_size) {
+	return tfx_impl__build_shape_atlas(shapes, atlas, first_layer, layer_size, false);
+}
+
+bool tfx_impl_BuildUnpackedShapeAtlas(tfx_impl_shapes_t *shapes, tfx_impl_atlas_t *atlas, tfxU32 first_layer, tfxU32 layer_size) {
+	return tfx_impl__build_shape_atlas(shapes, atlas, first_layer, layer_size, true);
 }
 
 void tfx_impl_FreeAtlasPixels(tfx_impl_atlas_t *atlas) {

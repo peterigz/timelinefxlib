@@ -2962,6 +2962,8 @@ typedef enum {
 	tfxStageFlags_update_base_values                	= 1 << 6,
 	tfxStageFlags_dynamic_sprite_allocation         	= 1 << 7,
 	tfxStageFlags_animation_loops                   	= 1 << 9,
+	tfxStageFlags_library_refreshed                 	= 1 << 10,		//tfx_RefreshLibrary or tfx_RefreshShape restarted or expired effects since the last instance write
+	tfxStageFlags_library_refreshed_tip_shown       	= 1 << 11,
 	tfxStageFlags_single_threaded                   	= 1 << 12,
 	tfxStageFlags_double_buffer_sprites             	= 1 << 13,
 	tfxStageFlags_recording_sprites                 	= 1 << 14,

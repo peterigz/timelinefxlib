@@ -2888,6 +2888,10 @@ tfx_effect_template tfx_CreateEffectTemplate(tfx_library library, const char *na
 		return nullptr;
 	}
 	tfx_effect_descriptor found = library->effect_paths.At(name);
+	if (found->effect_flags & tfxEffectPropertyFlags_marked_for_deletion) {
+		tfxTIP("\"%s\" was removed from library \"%s\" by a refresh.", name, tfx__library_name(library));
+		return nullptr;
+	}
 	if (found->type != tfxEffectType) {
 		if (found->type == tfxTrailType) {
 			tfxTIP("\"%s\" in library \"%s\" is a ribbon trail, not an effect. Create a trail style with tfx_CreateTrailStyleFromLibrary instead.", name, tfx__library_name(library));
@@ -9198,6 +9202,11 @@ tfxU32 tfx_GetLibraryFileVersion(tfx_library library) {
 	return library->file_version;
 }
 
+tfxU32 tfx_GetLibraryVersion(tfx_library library) {
+	TFX_ASSERT_HANDLE(library);		//Not a valid library handle
+	return library->version;
+}
+
 tfxU32 tfx_GetLayerCount(tfx_library library) {
 	TFX_ASSERT_HANDLE(library);		//Not a valid library handle
 	return library->layer_count;
@@ -9564,6 +9573,7 @@ void tfx_RefreshLibrary(tfx_library library, tfx_shape_loader shape_loader, tfx_
 	}
 
 	for (tfx_stage pm : tfxStore->stages.data) {
+		bool stage_changed = false;
 		for (tfx_effect_index_t effect_index : pm->effects_in_use[pm->current_ebuff]) {
 			tfx_effect_state_t &effect_state = pm->effects[effect_index.index];
 			if (effect_state.library != library || !TFX_VALID_HANDLE(effect_state.source_effect, tfx_struct_type_effect_descriptor)) {
@@ -9572,11 +9582,17 @@ void tfx_RefreshLibrary(tfx_library library, tfx_shape_loader shape_loader, tfx_
 			tfx_effect_descriptor source_effect = effect_state.source_effect;
 			if (source_effect->effect_flags & tfxEffectPropertyFlags_marked_for_deletion) {
 				tfx_HardExpireEffect(pm, tfx__effect_id(pm, effect_index.index));
+				stage_changed = true;
 			} else if (source_effect->effect_flags & tfxEffectPropertyFlags_was_updated) {
 				tfx__restart_stage_effect(pm, effect_index.index);
+				stage_changed = true;
 			}
 		}
 		tfx__purge_expired_effects(pm);
+		if (stage_changed) {
+			pm->flags |= tfxStageFlags_library_refreshed;
+			pm->flags &= ~tfxStageFlags_library_refreshed_tip_shown;
+		}
 	}
 
 	//Cleared through the same walk the rest of the library rebuild uses, which reaches the clone each effect
@@ -9779,12 +9795,18 @@ tfxINTERNAL tfxRefreshFlags tfx__refresh_library_shape(tfx_library library, tfx_
 		//Every later shape's frames moved in the gpu shape list, and running particles may be on a frame that no longer exists
 		result |= tfxRefreshFlags_particle_properties_changed;
 		for (tfx_stage pm : tfxStore->stages.data) {
+			bool stage_changed = false;
 			for (tfx_effect_index_t effect_index : pm->effects_in_use[pm->current_ebuff]) {
 				tfx_effect_state_t &effect_state = pm->effects[effect_index.index];
 				if (effect_state.library == library && TFX_VALID_HANDLE(effect_state.source_effect, tfx_struct_type_effect_descriptor)
 					&& tfx__effect_uses_shape(effect_state.source_effect, image_hash)) {
 					tfx__restart_stage_effect(pm, effect_index.index);
+					stage_changed = true;
 				}
+			}
+			if (stage_changed) {
+				pm->flags |= tfxStageFlags_library_refreshed;
+				pm->flags &= ~tfxStageFlags_library_refreshed_tip_shown;
 			}
 		}
 	}
@@ -12967,7 +12989,7 @@ tfxINTERNAL void tfx__update_stage_tick(tfx_stage pm, double elapsed_time, bool 
 
 	pm->current_particle_count = pm->instance_buffer.current_size;
 
-	pm->flags &= ~(tfxStageFlags_update_base_values | tfxStageFlags_skip_instance_writes | tfxStageFlags_instances_not_written | tfxStageFlags_library_freed);
+	pm->flags &= ~(tfxStageFlags_update_base_values | tfxStageFlags_skip_instance_writes | tfxStageFlags_instances_not_written | tfxStageFlags_library_freed | tfxStageFlags_library_refreshed | tfxStageFlags_library_refreshed_tip_shown);
 	pm->flags |= write_instances ? 0 : tfxStageFlags_instances_not_written;
 	pm->unwritten_update_time = write_instances ? 0.0 : pm->unwritten_update_time + pm->update_time;
 }
@@ -15498,6 +15520,10 @@ tfxINTERNAL void tfx__tip_library_freed(tfx_stage pm) {
 		pm->flags |= tfxStageFlags_library_freed_tip_shown;
 		tfxTIP("tfx_FreeLibrary removed effects from this stage and it hasn't updated since, so its instances still include them. Call tfx_UpdateStage(stage, 0) before drawing.");
 	}
+	if ((pm->flags & (tfxStageFlags_library_refreshed | tfxStageFlags_library_refreshed_tip_shown)) == tfxStageFlags_library_refreshed) {
+		pm->flags |= tfxStageFlags_library_refreshed_tip_shown;
+		tfxTIP("tfx_RefreshLibrary updated or removed effects on this stage and it hasn't updated since, so its instances are out of date. Call tfx_UpdateStage(stage, 0) before drawing.");
+	}
 #endif
 }
 
@@ -16075,7 +16101,7 @@ void tfx_ClearStage(tfx_stage pm, bool free_particle_banks) {
 	//that double-dispatches age work against the same bank.
 	pm->warmup_effects[0].clear();
 	pm->warmup_effects[1].clear();
-	pm->flags &= ~(tfxStageFlags_warming_up | tfxStageFlags_skip_instance_writes | tfxStageFlags_instances_not_written | tfxStageFlags_library_freed);
+	pm->flags &= ~(tfxStageFlags_warming_up | tfxStageFlags_skip_instance_writes | tfxStageFlags_instances_not_written | tfxStageFlags_library_freed | tfxStageFlags_library_refreshed | tfxStageFlags_library_refreshed_tip_shown);
 	pm->unwritten_update_time = 0.0;
 	pm->pending_write_span = 0.0;
 	pm->last_write_span = 0.0;
@@ -23884,6 +23910,9 @@ tfxINTERNAL void tfx__describe_stage(tfx_text_writer_t *writer, tfx_stage pm) {
 	if (pm->flags & tfxStageFlags_library_freed) {
 		tfx__write_line(writer, "Out of date: tfx_FreeLibrary removed effects from this stage and it hasn't updated since, so its instances still include them. Call tfx_UpdateStage(stage, 0) before drawing");
 	}
+	if (pm->flags & tfxStageFlags_library_refreshed) {
+		tfx__write_line(writer, "Out of date: tfx_RefreshLibrary updated or removed effects on this stage and it hasn't updated since, so its instances are out of date. Call tfx_UpdateStage(stage, 0) before drawing");
+	}
 
 	tfx_vector_t<tfx_effect_instances_t> waiting_effects;
 	tfx_vector_t<tfx_library> libraries;
@@ -24043,6 +24072,26 @@ tfxINTERNAL const char *tfx__emitter_draws_nothing_reason(tfx_effect_descriptor 
 	return nullptr;
 }
 
+tfxINTERNAL bool tfx__get_emitter_line_length_range(tfx_effect_descriptor emitter, float *out_min, float *out_max) {
+	if (!emitter || emitter->type != tfxEmitterType || !emitter->library
+		|| emitter->state_properties.shared_index == tfxINVALID || emitter->state_properties.graph_list_index == tfxINVALID) {
+		return false;
+	}
+	if (tfx__get_shared_emitter_properties(emitter)->emission_type != tfxLine) {
+		return false;
+	}
+	float length_min = 0.f, length_max = 0.f, global_min = 1.f, global_max = 1.f;
+	if (!tfx__graph_value_range(tfx__get_descriptor_graph(emitter, tfxEmitter_property_height_index), &length_min, &length_max)) {
+		return false;
+	}
+	if (emitter->parent && emitter->parent->type == tfxEffectType) {
+		tfx__graph_value_range(tfx__get_descriptor_graph(emitter->parent, tfxEffect_global_emitter_height_index), &global_min, &global_max);
+	}
+	*out_min = length_min * tfx__Max(0.f, global_min);
+	*out_max = length_max * tfx__Max(0.f, global_max);
+	return true;
+}
+
 tfxINTERNAL void tfx__describe_library_emitter(tfx_text_writer_t *writer, tfx_effect_descriptor emitter) {
 	tfx_str256_t path;
 	tfx__template_path(emitter, &path);
@@ -24073,19 +24122,12 @@ tfxINTERNAL void tfx__describe_library_emitter(tfx_text_writer_t *writer, tfx_ef
 		details.Appendf(" (%s)", tfx__emission_direction_name(emitter_properties->emission_direction));
 	}
 	if (emission_type == tfxLine) {
-		float length_min = 0.f, length_max = 0.f, global_min = 1.f, global_max = 1.f;
-		if (tfx__graph_value_range(tfx__get_descriptor_graph(emitter, tfxEmitter_property_height_index), &length_min, &length_max)) {
-			if (emitter->parent && emitter->parent->type == tfxEffectType) {
-				tfx__graph_value_range(tfx__get_descriptor_graph(emitter->parent, tfxEffect_global_emitter_height_index), &global_min, &global_max);
-			}
-			length_min *= tfx__Max(0.f, global_min);
-			length_max *= tfx__Max(0.f, global_max);
-			if (length_max > 0.f) {
-				if (fabsf(length_max - length_min) < 0.005f) {
-					details.Appendf(", length %.3g", length_max);
-				} else {
-					details.Appendf(", length %.3g..%.3g", length_min, length_max);
-				}
+		float length_min = 0.f, length_max = 0.f;
+		if (tfx__get_emitter_line_length_range(emitter, &length_min, &length_max) && length_max > 0.f) {
+			if (fabsf(length_max - length_min) < 0.005f) {
+				details.Appendf(", length %.3g", length_max);
+			} else {
+				details.Appendf(", length %.3g..%.3g", length_min, length_max);
 			}
 		}
 	}
@@ -24213,6 +24255,15 @@ bool tfx_GetEffectApproximateBounds(tfx_effect_descriptor effect, float out_min[
 	return true;
 }
 
+float tfx_GetEmitterLineLength(tfx_effect_descriptor emitter) {
+	TFX_ASSERT_HANDLE(emitter);	//Not a valid descriptor handle
+	float length_min = 0.f, length_max = 0.f;
+	if (!tfx__get_emitter_line_length_range(emitter, &length_min, &length_max) || length_max <= 0.f) {
+		return 0.f;
+	}
+	return length_max;
+}
+
 tfxINTERNAL void tfx__describe_library_effect(tfx_text_writer_t *writer, tfx_effect_descriptor effect) {
 	const bool at_user_locations = (effect->effect_flags & tfxEffectPropertyFlags_user_spawn_locations) != 0;
 	const float lifetime = tfx__get_effect_lifetime(effect, 16.666666667f);
@@ -24297,7 +24348,7 @@ tfxINTERNAL void tfx__describe_library(tfx_text_writer_t *writer, tfx_library li
 		tfx__write_line(writer, "Error flags: %s", names.c_str());
 	}
 	for (tfx_effect_descriptor descriptor : library->effects) {
-		if (tfx__is_descriptor_hidden(descriptor)) {
+		if (tfx__is_descriptor_hidden(descriptor) || (descriptor->effect_flags & tfxEffectPropertyFlags_marked_for_deletion)) {
 			continue;
 		}
 		if (descriptor->type == tfxEffectType) {
@@ -24306,7 +24357,7 @@ tfxINTERNAL void tfx__describe_library(tfx_text_writer_t *writer, tfx_library li
 			tfx__describe_library_trail(writer, descriptor);
 		} else if (descriptor->type == tfxFolder) {
 			for (tfx_effect_descriptor effect : descriptor->children) {
-				if (tfx__is_descriptor_hidden(effect)) {
+				if (tfx__is_descriptor_hidden(effect) || (effect->effect_flags & tfxEffectPropertyFlags_marked_for_deletion)) {
 					continue;
 				}
 				if (effect->type == tfxEffectType) {
@@ -24411,6 +24462,19 @@ void tfx_PrintAnimationManager(tfx_animation_manager animation_manager) {
 	TFX_ASSERT_HANDLE(animation_manager);	//Not a valid animation manager handle
 	tfx_text_writer_t writer = { nullptr, 0, 0, 0, false, true };
 	tfx__describe_animation_manager(&writer, animation_manager);
+}
+
+tfxU32 tfx_GetAnimationCount(tfx_animation_manager animation_manager) {
+	TFX_ASSERT_HANDLE(animation_manager);	//Not a valid animation manager handle
+	return animation_manager->effect_animation_info.data.current_size;
+}
+
+const char *tfx_GetAnimationName(tfx_animation_manager animation_manager, tfxU32 index) {
+	TFX_ASSERT_HANDLE(animation_manager);	//Not a valid animation manager handle
+	if (index >= animation_manager->effect_animation_info.data.current_size) {
+		return "";
+	}
+	return animation_manager->effect_animation_info.data[index].name.c_str();
 }
 
 void tfx__clear_gpu_groups(tfx_stage pm) {
