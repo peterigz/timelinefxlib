@@ -15,7 +15,7 @@ these. Check before you rely on an effect's own position:
 - `tfx_EffectTemplateSpawnsAtUserLocations(template)`, or `tfx_EffectSpawnsAtUserLocations(descriptor)` when walking a
   library.
 - `tfx_PrintLibrary(library)` marks them `spawns at user spawn locations (tfx_AddSpawnLocation)`.
-- Adding one to a stage prints a tip, and `tfx_DescribeStage` lists those with no location right now.
+- Updating one with no locations yet prints a one-shot tip, and `tfx_DescribeStage` lists those with no location right now.
 
 Then add the effect once and give it a location per source:
 
@@ -46,7 +46,8 @@ with a tip the first time.
   the id.
 - Ids are generational, so setters called with the id of a removed location do nothing. Both `0` and
   `tfxINVALID_SPAWN_LOCATION` are guaranteed invalid, so zero-initialised structs (`= {}` / `= 0`) are safe; use
-  `tfx_SpawnLocationIDIsValid(id)` for a stateless check or `tfx_SpawnLocationIsValid(stage, id)` to check liveness on a stage.
+  `tfx_SpawnLocationIDIsValid(id)` for a stateless check or `tfx_SpawnLocationIsValid(stage, id)` to check liveness on a stage,
+  and `tfx_GetEffectSpawnLocationCount(stage, effect_id)` to query how many live/draining locations an effect currently holds.
 - To aim a location along a known direction vector or hit normal without worrying about position-update ordering, use
   `tfx_SetSpawnLocationDirection(stage, location, dx, dy, dz, face)` (or `tfx_PointSpawnLocationAt` for a target point).
 - To work out how many locations play at once (for GPU ring sizes), divide `tfx_GetEffectLifetime` by how often you add
@@ -55,6 +56,9 @@ with a tip the first time.
 ## Multipliers
 
 `tfx_SetSpawnLocation*Multiplier` are applied as each particle spawns, so particles already alive keep their values.
+In tight per-entity loops that update several multipliers per location, fill `tfx_CreateSpawnLocationMultipliers()` and call
+`tfx_SetSpawnLocationMultipliers(stage, location, &multipliers)` to push all 12 fields in one lookup (remembering to preserve
+any per-location `noise_offset` in the struct).
 The velocity multiplier scales base velocity, never the emitter's spawn impulse, so an impulse-driven burst barely
 changes with it. That's true on the CPU and the GPU alike, and of `tfx_SetEffectVelocityMultiplier` too. Size and
 life multipliers are a better way to make one burst look different from the next.

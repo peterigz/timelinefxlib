@@ -5932,7 +5932,7 @@ tfx__static_assert(offsetof(tfx_gpu_ribbon_emitter_t, angle_type) == 12 && offse
 typedef struct tfx_gpu_spawn_tracking_s {
 	double expire_ms;		//Once the ring time before a tick reaches this, every particle in the batch died in the tick before it
 	tfxU32 particle_count;
-	float life_spread_ms;	//Longest minus shortest remaining life, so the first particle dies at expire_ms - life_spread_ms
+	float life_spread_ms;	//Effective linear decay window (2 * (longest - mean), clamped to longest) for tfx__add_gpu_group_stats
 } tfx_gpu_spawn_tracking_t;
 
 typedef enum {
@@ -6887,6 +6887,7 @@ typedef enum {
 	tfxUserSpawnLocationListFlags_has_shape_scale = 1 << 3,
 	tfxUserSpawnLocationListFlags_expire_when_empty = 1 << 4,	//A location was added with tfxSpawnLocationAdd_expire_effect, so the effect soft expires when the list empties
 	tfxUserSpawnLocationListFlags_has_had_location = 1 << 5,	//So diagnostics can tell an effect that played out from one that never started
+	tfxUserSpawnLocationListFlags_empty_tip_checked = 1 << 6,	//So the first update with no locations only checks the once-per-effect tip once
 } tfx_user_spawn_location_list_flag_bits;
 
 //Ordered so everything the per particle gather reads comes first: position and captured_position for the transform, flags and generation
@@ -6901,20 +6902,7 @@ typedef struct tfx_user_spawn_location_s {
 	double previous_age;							//Before the last tick, -1 until the location has been through one
 } tfx_user_spawn_location_t;
 
-typedef struct tfx_user_spawn_multipliers_s {
-	float particle_width;
-	float particle_height;
-	float velocity;
-	float life;
-	float spin;
-	float intensity;
-	float splatter;
-	float weight;
-	float noise_offset;								//Added rather than multiplied, 0 by default
-	float emitter_width;							//The size of the shape the emitter spawns in, like the effect's emitter width, height and depth
-	float emitter_height;
-	float emitter_depth;
-} tfx_user_spawn_multipliers_t;
+typedef tfx_spawn_location_multipliers_t tfx_user_spawn_multipliers_t;
 
 //Per location values that the per particle gather never touches, kept in their own list indexed by the same slot so they don't widen
 //tfx_user_spawn_location_t. Only the spawn passes and the apply step read these, both of which walk locations sequentially

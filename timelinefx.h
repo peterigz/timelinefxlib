@@ -1272,13 +1272,15 @@ typedef struct tfx_gpu_particle_stats_s {
 //A stage's health in one place, see tfx_GetStageDiagnostics and tfx_DescribeStage
 typedef struct tfx_stage_diagnostics_s {
 	tfxU32 effect_count;
-	tfxU32 emitter_count;
+	tfxU32 emitter_count;					//All active particle emitters on the stage, CPU and GPU combined (unlike tfx_GetEmitterCount, which counts CPU control emitters only)
 	tfxU32 cpu_particles;					//tfx_GetParticleCount
+	tfxU32 global_force_count;				//Active global forces on the stage (tfx_GetGlobalForceCount)
 	tfx_gpu_particle_stats_t gpu;
 	tfxU32 effects_without_locations;		//Effects that spawn at user spawn locations and have none right now, which can be deliberate
 	tfxU32 unfetched_gpu_updates;			//Updates that simulated GPU particles since the last tfx_GetGPUParticleFrame
 	tfxErrorFlags library_error_flags;		//Every library a running effect came from, combined, without tfxErrorCode_shapes_changed_on_disk
 	bool gpu_simulation_on;					//tfx_StageGPUSimulationIsOn
+	bool global_forces_enabled;				//tfx_StageGlobalForcesEnabled
 } tfx_stage_diagnostics_t;
 
 //The particle pool's hot, cold and noise sections. Each offset is a multiple of 256 bytes, so a host can put all three in one
@@ -1420,8 +1422,8 @@ typedef void(*tfx_print_callback)(const char *message, void *user_data);
 //One location's share, or part of it, of the particles a User emitter spawned this tick, see tfx_SetStageSpawnCallback
 typedef struct tfx_spawn_callback_info_s {
 	tfxEffectID effect;
-	tfx_effect_descriptor emitter;
-	tfxSpawnLocationID location;			//tfxINVALID_SPAWN_LOCATION when the effect doesn't spawn at user locations
+	tfx_effect_descriptor emitter;			//The template's cloned emitter descriptor (match against tfx_GetEmitterFromTemplate, not tfx_GetLibraryDescriptor)
+	tfxSpawnLocationID location;			//tfxINVALID_SPAWN_LOCATION when the effect doesn't spawn at user locations (check with tfx_SpawnLocationIDIsValid)
 	const tfxU32 *uids;						//One per particle, a stable seed for deterministic draws
 	tfxU32 user_data;						//tfx_SetSpawnLocationUserData, 0 without a location
 	tfxU32 index_in_run;					//Where the first of these particles is among the location's spawns this tick
@@ -1577,7 +1579,7 @@ tfxAPI void tfx_GetMemoryInUse(size_t *bytes, tfxU32 *blocks);
 Send every message TimelineFX prints to your own log instead of stdout. Errors start "TimelineFX error:" and are always on:
 they only print when something has failed, such as running out of memory pools or calling tfx_BeginTimelineFX twice.
 Tips are one line messages starting "TimelineFX tip:" that point out a likely mistake once, at the moment the library sees
-it, for example an effect that spawns at user spawn locations being added to a stage. Define TFX_DISABLE_TIPS to compile
+it, for example an effect that spawns at user spawn locations updating with no locations yet. Define TFX_DISABLE_TIPS to compile
 them out. In debug builds a failed assert prints "TimelineFX assert failed:" with its condition, file and line, then
 stops the program with the C runtime's assert, which in a Windows GUI program is a dialog that waits for a click. Define
 your own TFX_ASSERT when you compile timelinefx.cpp to change that.
@@ -1729,7 +1731,6 @@ typedef enum {
 	tfxEffectTemplateFlags_marked_for_deletion					= 1 << 0,
 	tfxEffectTemplateFlags_needs_updating						= 1 << 1,
 	tfxEffectTemplateFlags_deletion_reported					= 1 << 2,		//The block on adding it to a stage has been reported once
-	tfxEffectTemplateFlags_user_location_tip_checked			= 1 << 3,
 } tfx_effect_template_flag_bits;
 
 typedef tfxU32 tfxEffectTemplateFlags;          //tfx_effect_template_flag_bits
@@ -1742,6 +1743,21 @@ typedef enum {
 } tfx_spawn_location_add_flag_bits;
 
 typedef tfxU32 tfxSpawnLocationAddFlags;        //tfx_spawn_location_add_flag_bits
+
+typedef struct tfx_spawn_location_multipliers_s {
+	float particle_width;							//Default 1
+	float particle_height;							//Default 1 (ignored when global_uniform_size is set)
+	float velocity;									//Default 1 (base velocity only, not spawn impulse)
+	float life;										//Default 1
+	float spin;										//Default 1
+	float intensity;								//Default 1 (spawn-time only)
+	float splatter;									//Default 1
+	float weight;									//Default 1
+	float noise_offset;								//Added to effect noise offset, default 0
+	float emitter_width;							//Default 1 (spawn shape X scale)
+	float emitter_height;							//Default 1 (spawn shape Y scale)
+	float emitter_depth;							//Default 1 (spawn shape Z scale)
+} tfx_spawn_location_multipliers_t;
 
 typedef enum {
 	tfxUpdateStepFlags_none = 0,
@@ -1786,10 +1802,11 @@ tfxAPI tfxErrorFlags tfx_GetLibraryErrorStatus(tfx_library library);
 What a library contains, as text: its error flags, then a line for each effect (how long it plays, any authored warmup time,
 LoD distances if enabled, whether it spawns at user spawn locations, approximate bounds, and any bookmarks on an indented line)
 followed by a line for each of its emitters (layer, emission type and direction/cone, base particle size, authored color and hue,
-which emitter an Other Emitter spawns from, how many particles a single shot emitter spawns, whether its particles are relative,
-whether it responds to global forces, whether LoD fades it, whether it draws nothing because its width or intensity is always 0,
-usually a carrier other emitters spawn from, and whether it runs on the GPU, with its ring capacity, or on the CPU and why), each
-authored trail (with layer and color/hue), and a list of the library's shapes with their indices, dimensions and frame counts.
+max particle lifetime, spawn rate or single shot count and distance spacing, which emitter an Other Emitter spawns from, whether
+its particles are relative, whether it responds to global forces, whether LoD fades it or stays flat at amount=1, whether it draws
+nothing because its width or intensity is always 0, usually a carrier other emitters spawn from, and whether it runs on the GPU,
+with its ring capacity, or on the CPU and why), each authored trail (with layer and color/hue), and a list of the library's shapes
+with their indices, dimensions and frame counts.
 Emitters are named by the "Effect/Emitter" path the tfx_SetTemplate functions take (those functions also accept full
 "Folder/Effect/Emitter" paths).
 * @param library                   A handle to a loaded library
@@ -3438,7 +3455,9 @@ tfxAPI void tfx_SetStageCamera(tfx_stage stage, const float front[3], const floa
 
 /*
 Multiplies every effect's LoD distances on this stage, for quality settings or a zoomed camera: 2 keeps full detail twice as far out. 0 turns LoD off
-for the stage. Defaults to 1. Call it between updates, as with tfx_SetStageCamera.
+for the stage. Defaults to 1. Past an effect's lod_distance_3 each emitter clamps to the last node of its own lod_amount / lod_size curves (it does
+not hard-cull automatically unless its lod_amount graph reaches 0; tfx_PrintLibrary flags emitters as "LOD fade" vs "LOD flat (amount=1)").
+Call it between updates, as with tfx_SetStageCamera.
 * @param stage           A pointer to a tfx_stage_t
 * @param scale           The multiplier, 0 or more
 */
@@ -3448,7 +3467,9 @@ tfxAPI void tfx_SetStageLODDistanceScale(tfx_stage stage, float scale);
 Set the function that places the particles of User emitters, which spawn like a Point and leave the positions to you, whenever the CPU spawns
 them: CPU emitters, and GPU emitters during warmup, on a stage without a GPU pool or when the GPU can't generate their spawns. Change the
 positions in place. Called from worker threads during tfx_UpdateStage, once per location share of a tick's spawns, or twice when the share wraps
-the particle buffer. Only read data that stays put until the update completes, and never call the stage api.
+the particle buffer. To dispatch between multiple User emitters, compare info->emitter against tfx_GetEmitterFromTemplate(template, path) (it is
+the template's cloned descriptor, not tfx_GetLibraryDescriptor), or dispatch by info->effect / info->user_data. Only read data that stays put
+until the update completes, and never call the stage api.
 * @param stage             A pointer to a tfx_stage_t where the effect is being managed
 * @param callback          The function to call, or NULL to stop calling one
 * @param user_data         Passed to every call
@@ -3717,6 +3738,22 @@ otherwise share the effect's noise offset, so giving each its own stops them all
 tfxAPI void tfx_SetSpawnLocationNoiseOffset(tfx_stage stage, tfxSpawnLocationID location_id, float noise_offset);
 
 /*
+Return a tfx_spawn_location_multipliers_t populated with defaults (all multipliers 1, noise_offset 0), ready to tweak and pass to tfx_SetSpawnLocationMultipliers.
+* @returns tfx_spawn_location_multipliers_t   Defaults struct
+*/
+tfxAPI tfx_spawn_location_multipliers_t tfx_CreateSpawnLocationMultipliers(void);
+
+/*
+Set all 12 per-location multipliers (particle/shape multipliers and noise_offset) in one call, avoiding repeated handle lookups in tight per-entity loops.
+Overwrites every field on the location (including noise_offset and emitter_width/height/depth), so callers that keep a per-location noise_offset should
+preserve it in the struct passed here. Safe to call from the stage-driving thread while tfx_UpdateStage is in flight; stale ids are silent no-ops.
+* @param stage             A pointer to a tfx_stage_t where the effect is being managed
+* @param location_id       The id returned by tfx_AddSpawnLocation
+* @param multipliers       All 12 multiplier values to apply (copied; caller need not keep the struct alive)
+*/
+tfxAPI void tfx_SetSpawnLocationMultipliers(tfx_stage stage, tfxSpawnLocationID location_id, const tfx_spawn_location_multipliers_t *multipliers);
+
+/*
 Give a spawn location a value of your own for the spawn hooks of User emitters, such as an index into your mesh, bone or trail data. 0 by default.
 * @param stage             A pointer to a tfx_stage_t where the effect is being managed
 * @param location_id       The id returned by tfx_AddSpawnLocation
@@ -3792,6 +3829,16 @@ tfxINVALID_SPAWN_LOCATION, and removed or expired locations.
 * @param location_id       The id returned by tfx_AddSpawnLocation
 */
 tfxAPI bool tfx_SpawnLocationIsValid(tfx_stage stage, tfxSpawnLocationID location_id);
+
+/*
+Return the number of live spawn locations currently attached to an effect (including locations added before the next tfx_UpdateStage and
+soft-expiring locations still draining). Returns 0 for effects that don't spawn at user locations or have expired. Safe to call from the
+stage-driving thread while tfx_UpdateStage is in flight.
+* @param stage             A pointer to a tfx_stage_t where the effect is being managed
+* @param effect_id         The id of the effect, returned when you added it to the stage
+* @returns tfxU32          Number of live spawn locations on the effect
+*/
+tfxAPI tfxU32 tfx_GetEffectSpawnLocationCount(tfx_stage stage, tfxEffectID effect_id);
 
 /*
 Move an Effect by a specified amount relative to the effect's current position
@@ -4136,11 +4183,39 @@ thread while tfx_UpdateStage is in flight; takes effect on the next tfx_UpdateSt
 tfxAPI void tfx_RemoveGlobalForce(tfx_stage stage, tfxGlobalForceID force_id);
 
 /*
-Check whether a global force id is structurally valid (not the invalid sentinel returned when a stage's 32 slots are full).
+Check whether a global force id is structurally valid (not 0 or the invalid sentinel returned when a stage's 32 slots are full).
+Use tfx_GlobalForceIsValid(stage, force_id) to check whether the force is still live on a stage.
 * @param force_id        Handle returned by tfx_AddGlobalForce
-* @returns               True if the id is valid
+* @returns               True if the id is structurally valid
 */
 tfxAPI bool tfx_GlobalForceIDIsValid(tfxGlobalForceID force_id);
+
+/*
+Check whether a global force id still refers to a live global force on a stage. Returns false for 0, removed, or cleared handles.
+Safe to call from the stage-driving thread while tfx_UpdateStage is in flight.
+* @param stage           Handle to a valid tfx_stage
+* @param force_id        Handle returned by tfx_AddGlobalForce
+* @returns               True if the force is currently live on the stage
+*/
+tfxAPI bool tfx_GlobalForceIsValid(tfx_stage stage, tfxGlobalForceID force_id);
+
+/*
+Return the number of active global forces on a stage (including forces queued by tfx_AddGlobalForce before the next update).
+Safe to call from the stage-driving thread while tfx_UpdateStage is in flight.
+* @param stage           Handle to a valid tfx_stage
+* @returns               Number of live global forces on the stage (0..tfxMAX_GLOBAL_FORCES)
+*/
+tfxAPI tfxU32 tfx_GetGlobalForceCount(tfx_stage stage);
+
+/*
+Replace all parameters of an existing global force in place (including vortex radial/axial/fluctuation settings and shockwave speed/thickness)
+without removing or reallocating its handle. Preserves the force's internal clock unless info->type changes (which resets age to 0).
+Stale handles are silent no-ops. Safe to call from the stage-driving thread while tfx_UpdateStage is in flight; takes effect on the next tfx_UpdateStage.
+* @param stage           Handle to a valid tfx_stage
+* @param force_id        Handle returned by tfx_AddGlobalForce
+* @param info            Updated force parameters (copied; caller need not keep the struct alive)
+*/
+tfxAPI void tfx_UpdateGlobalForce(tfx_stage stage, tfxGlobalForceID force_id, const tfx_global_force_info_t *info);
 
 /*
 Remove all global forces from a stage and retire every existing handle. Separate from tfx_ClearStage, which leaves global forces intact.

@@ -7,9 +7,10 @@ this says how to tell it works.
 **First:** route the library's messages to a log you can read with `tfx_SetPrintCallback`, if the host has no console,
 and read every line starting `TimelineFX tip:`, `TimelineFX error:` or `TimelineFX assert failed:`. Call
 `tfx_PrintLibrary(library)` at startup to check each effect's lifetime, LoD distances, approximate bounds, bookmarks,
-per-emitter direction/cone, base particle size, authored color/hue, global-forces flag and GPU ring size before tuning
-scales, hue shifts or camera distances. The tip saying an effect "spawns at user spawn locations" is expected
-once per effect when you add locations straight after. Act on every other one.
+per-emitter direction/cone, base particle size, authored color/hue, max particle lifetime, spawn rate, global-forces flag,
+LoD fade/flat status and GPU ring size before tuning scales, hue shifts or camera distances. The tip saying an effect
+"spawns at user spawn locations and has none yet" fires once per effect only if it updates with 0 locations (normal for an
+intentionally idle shared burst pool; otherwise call `tfx_AddSpawnLocation`). Act on every other tip.
 
 ## 1. The stage is healthy
 
@@ -31,7 +32,11 @@ and once with `tfx_SetStageGPUSimulation(stage, false)` set before the effects a
 Done when the two are within 10%. The CPU count reads high on emitters whose lives vary: `tfx_GetParticleCount` includes
 particles that died but still hold their place until the oldest in their emitter dies, and the estimate counts only the
 living, so a gap of about half the life variation over the average life is expected (6% for lives of 2000 to 2250 ms).
-Never compare against `slots_in_use`, which counts dead particles still holding their slots. To find which effect a gap
+If locations sharing one emitter modulate `tfx_SetSpawnLocationLifeMultiplier` across a wide range (for example 0.65 to 1.0),
+the CPU ring holds dead short-lived slots behind the longest-lived locations and the gap against `tfx_GetParticleCount` can
+exceed 10% even when GPU and CPU match closely. For that case either run Check 2 with uniform `life_multiplier = 1`, or
+compare `estimated_live_particles` against actual live non-zero CPU instances (and `slots_in_use` against `tfx_GetParticleCount`).
+Never compare `estimated_live_particles` against `slots_in_use`, which counts dead particles still holding their slots. To find which effect a gap
 comes from, play one at a time, or read `tfx_GetEffectGPUParticleStats(stage, effect).estimated_live_particles` for
 each. A big gap with no dropped spawns or blocked emitters means the GPU integration is losing particles: check that
 every fetch is dispatched exactly once, and that every GPU range is drawn: one per layer, or one per key from

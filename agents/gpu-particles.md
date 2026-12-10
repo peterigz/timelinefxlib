@@ -60,7 +60,10 @@ stage_info.gpu_particle_capacity += tfx_SetTemplateGPUCapacityForLocations(effec
 ```
 
 `tfx_SetTemplateGPUCapacityForLocations` stores the location count, so an amount you change after it is still followed.
-Rings are fixed when an effect is added, so change amounts before adding the effect. If you set a capacity on one emitter
+Rings are fixed when an effect is added, so change amounts before adding the effect. If you raise `tfx_SetEffectAmountMultiplier`
+above `1.0` at runtime (for example a weather storm preset at `1.75x`), those extra spawns go into the same fixed ring: size
+the template for `ceil(max_locations * max_amount_multiplier)` in `tfx_SetTemplateGPUCapacityForLocations` (or raise the ring
+with `tfx_SetTemplateEmitterGPUCapacity`). If you set a capacity on one emitter
 in step 3, take the template's slots from `tfx_GetTemplateGPUPoolSlots` afterwards instead of the earlier return.
 
 The return is already rounded the way the pool hands out rings, so the sum fits exactly. Don't add up
