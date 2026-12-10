@@ -2615,6 +2615,7 @@ tfxAPI tfx_ribbon_dispatch_t tfx_CreateRibbonDispatch(void);
 Advance to the next ribbon bucket that has ribbons to draw. Call in a while loop until it returns false. On each
 true return, ribbon_dispatch is filled with this bucket's vertex/index offsets and counts, total_segments (the
 work item count for the compute dispatch) and globals, the push-constant block for both the compute and render passes.
+Buckets are yielded in creation order (path ribbon buckets then lightweight trail buckets), not ascending sort_key order.
 Implicitly completes any in-flight stage update.
 * @param stage                     A handle to an initialised tfx_stage_t.
 * @param ribbon_dispatch           A pointer to a tfx_ribbon_dispatch_t (from tfx_CreateRibbonDispatch) updated in place.
@@ -3138,10 +3139,14 @@ tfx_EffectTemplateSpawnsAtUserLocations) spawns nothing until you give it one wi
 tfxAPI tfxEffectID tfx_AddEffectTemplateToStage(tfx_stage stage, tfx_effect_template effect);
 
 //Returns false for 0 (zero-initialised structs) and for the value a failed add returns, matching
-//tfx_GlobalForceIDIsValid, tfx_TrailStyleIDIsValid, and tfx_TrailIDIsValid. Use tfx_IsEffectExpired
-//or tfx_IsEffectOnStage to find out whether an effect is still running.
+//tfx_GlobalForceIDIsValid, tfx_TrailStyleIDIsValid, tfx_TrailIDIsValid, and tfx_AnimationIDIsValid.
+//Use tfx_IsEffectExpired or tfx_IsEffectOnStage to find out whether an effect is still running.
+//Passing 0 (or any malformed id) to a stage function that validates effect_id asserts in debug builds;
+//guard with tfx_EffectIDIsValid when a variable may still be 0.
 tfxAPI bool tfx_EffectIDIsValid(tfxEffectID id);
-//Only checks for the value a failed add returns; 0 is a valid first animation id.
+//Returns false for 0 (zero-initialised structs) and for the value a failed add returns.
+//Use tfx_IsAnimationActive to find out whether an animation instance is still playing.
+//Passing 0 (or any malformed id) to an animation manager function that validates animation_id asserts in debug builds.
 tfxAPI bool tfx_AnimationIDIsValid(tfxAnimationID id);
 
 /*
@@ -3536,9 +3541,11 @@ Effect ids are produced by tfx_AddEffectTemplateToStage and carry a generation f
 When an effect expires and is removed, or the stage is cleared, its id goes stale and is never handed out
 again even though the slot is recycled. So holding on to an id after the effect has gone is safe: calls made
 with it are silently skipped rather than landing on whatever effect took the slot. Use tfx_IsEffectExpired
-to find out when an id has gone stale. Malformed ids, such as one from a failed add (see tfx_EffectIDIsValid), still trip an assert in debug builds.
-The animation manager functions that take a tfxAnimationID are validated the same way but those ids have no
-generation, so they assert when invalid and should be treated as invalid once the instance has expired.
+to find out when an id has gone stale. Malformed ids, including 0 and a failed add (see tfx_EffectIDIsValid), still trip an assert in debug builds (unlike tfx_IsEffectExpired, tfx_IsEffectOnStage, and tfx_*SpawnLocation functions, which accept 0 without asserting).
+The animation manager functions that take a tfxAnimationID follow the same generational contract:
+ids carry a generation for their slot, so holding on to an id after the instance expires, is removed with
+tfx_RemoveAnimationInstance, or is cleared is safe (calls are silent no-ops). Use tfx_IsAnimationActive to
+check whether an instance is still playing; malformed ids (including 0 and a failed add) assert in debug builds.
 */
 
 /*
@@ -3608,8 +3615,9 @@ best left flat here.
 * @param effect_id         The id of the effect, returned when you added it to the stage
 * @param position          A float[3] array containing the x, y and z coordinates
 * @param flags             A combination of tfxSpawnLocationAddFlags, or tfxSpawnLocationAdd_none.
-                           tfxSpawnLocationAdd_transient removes the location automatically after the next update so you don't need to keep
-                           the id at all, which is what you want for a one off burst like an impact.
+                           tfxSpawnLocationAdd_transient keeps the location active and counted through the update that spawns from it, then
+                           recycles it at the start of the following tfx_UpdateStage* call (once per tfx_UpdateStageSubSteps, not per substep),
+                           so you don't need to keep the id for a one-off burst like an impact.
                            If the effect is finite, meaning every emitter stops spawning of its own accord, the location removes itself once
                            the effect has played out there, so you don't have to tidy it up yourself. Pass
                            tfxSpawnLocationAdd_no_auto_remove to keep it instead. You need that if you change the effect's life with
@@ -3719,7 +3727,8 @@ and tfx_SetEffectDepthMultiplier, and multiplied on top of them. Width, height a
 is its height. All default to 1 and take effect for particles and ribbons spawned from now on. If the emitter sets its amount by its area,
 a resized location's amount changes with it so the density stays the same, as it does for the effect.
 Trajectory emitters, which follow their line or path every frame, only take the height, as a uniform scale of the whole trajectory.
-Emitters that traverse their line or path edge ignore all three.
+Emitters that traverse their line or path edge ignore all three per-location multipliers; use tfx_SetEffectHeightMultiplier
+on the effect to resize an edge-traversal beam.
 * @param stage             A pointer to a tfx_stage_t where the effect is being managed
 * @param location_id       The id returned by tfx_AddSpawnLocation
 */
@@ -3831,9 +3840,11 @@ tfxINVALID_SPAWN_LOCATION, and removed or expired locations.
 tfxAPI bool tfx_SpawnLocationIsValid(tfx_stage stage, tfxSpawnLocationID location_id);
 
 /*
-Return the number of live spawn locations currently attached to an effect (including locations added before the next tfx_UpdateStage and
-soft-expiring locations still draining). Returns 0 for effects that don't spawn at user locations or have expired. Safe to call from the
-stage-driving thread while tfx_UpdateStage is in flight.
+Return the number of live spawn locations currently attached to an effect (including locations added before the next tfx_UpdateStage,
+transient locations during the update that spawns from them until the start of the following tfx_UpdateStage* call, and soft-expiring
+locations still draining). Returns 0 for effects that don't spawn at user locations or have expired. Validates effect_id (passing 0
+asserts in debug builds; guard with tfx_EffectIDIsValid when an effect handle may be 0). Safe to call from the stage-driving thread
+while tfx_UpdateStage is in flight.
 * @param stage             A pointer to a tfx_stage_t where the effect is being managed
 * @param effect_id         The id of the effect, returned when you added it to the stage
 * @returns tfxU32          Number of live spawn locations on the effect
@@ -4016,6 +4027,8 @@ tfxAPI void tfx_SetEffectWidthMultiplier(tfx_stage stage, tfxEffectID effect_id,
 
 /*
 Set the emitter height multiplier of an effect. The same as tfx_SetEffectWidthMultiplier for heights.
+On Line emitters (including edge-traversal beams), height is the line length along local +Y (for example,
+pass target_distance / authored_length, using the length shown by tfx_PrintLibrary).
 * @param stage           A pointer to a tfx_stage_t where the effect is being managed.
 * @param effect_id       The id of the effect, returned when you added it to the stage
 * @param height          The height multiplier, in place of the graph's value (1 unless the effect animates it)
@@ -4572,23 +4585,38 @@ Set the scale of an animation instance
 tfxAPI void tfx_SetAnimationScale(tfx_animation_manager animation_manager, tfxAnimationID animation_id, float scale);
 
 /*
-Get an animation instance from an animation manager
+Get an animation instance from an animation manager. Returns NULL if the instance has expired, been removed or cleared.
 * @param animation_manager        A pointer to a tfx_animation_manager_t where the effect animation is being managed
-* @param tfxAnimationID            The index of the effect. This is the index returned when calling tfx_AddAnimationInstance
-* @returns pointer to instance    Pointer to a tfx_animation_instance_t
+* @param animation_id             The id returned by tfx_AddAnimationInstance
+* @returns                        Pointer to a tfx_animation_instance_t, or NULL if stale
 */
 tfxAPI tfx_animation_instance_t *tfx_GetAnimationInstance(tfx_animation_manager animation_manager, tfxAnimationID animation_id);
 
 /*
-Initialise an Animation Manager for use with instance data. This must be run before using an animation manager. An animation manager is used
-to playback pre recorded particle effects as opposed to using a stage that simulates the particles in
-real time. This pre-recorded data can be uploaded to the gpu for a compute shader to do all the interpolation work
-to calculate the state of particles between frames for smooth animation.
+Returns true if animation_id still refers to a live instance in the animation manager. Returns false without asserting
+for 0, a failed add, or an instance that has expired, been removed or been cleared.
 * @param animation_manager        A pointer to a tfx_animation_manager_t where the effect animation is being managed
-* @param max_instances            The maximum number of animation instances that you want to be able to play at one time.
-* @param initial_capacity        Optionally, you can set an initial capacity for the sprite data. The data will grow if you add
-								beyond this amount but it gives you a chance to reserve a decent amount to start with to
-								save too much mem copies as the data grows
+* @param animation_id             The id returned by tfx_AddAnimationInstance
+* @returns bool                   True while the instance is still active
+*/
+tfxAPI bool tfx_IsAnimationActive(tfx_animation_manager animation_manager, tfxAnimationID animation_id);
+
+/*
+Immediately stops and removes a single animation instance, freeing its slot for reuse on the same frame and
+retiring its handle. Stale ids (already expired, removed or cleared) are silent no-ops; malformed ids (including 0)
+assert in debug builds.
+* @param animation_manager        A pointer to a tfx_animation_manager_t where the effect animation is being managed
+* @param animation_id             The id returned by tfx_AddAnimationInstance
+*/
+tfxAPI void tfx_RemoveAnimationInstance(tfx_animation_manager animation_manager, tfxAnimationID animation_id);
+
+/*
+Create and initialise an animation manager for playing pre-recorded sprite data on the GPU as opposed to simulating
+particles in real time on a stage. The pre-recorded frames can be uploaded once and interpolated between frames in a
+compute shader.
+* @param max_instances                 The maximum number of animation instances that can play at one time (up to 65535)
+* @param initial_sprite_data_capacity  Optional initial sprite capacity to reserve up front; grows automatically as data is added
+* @returns tfx_animation_manager       Handle to the new animation manager, or NULL if out of memory
 */
 tfxAPI tfx_animation_manager tfx_CreateAnimationManager(tfxU32 max_instances, tfxU32 initial_sprite_data_capacity);
 
@@ -4650,8 +4678,8 @@ Add an animation instance to the animation manager. It starts at the origin with
 * @param animation_manager        A pointer to a tfx_animation_manager_t where the effect animation is being managed
 * @param path                    tfxKey path hash of the effect name and path: effect.path_hash
 * @param start_frame            Starting frame of the animation
-* @returns                        The index id of the animation instance. You can use this to reference the animation when changing position, scale etc
-								It fails tfx_AnimationIDIsValid if there is no room in the animation manager or the effect recorded nothing
+* @returns                        Generational id of the animation instance, used with tfx_SetAnimationPosition, tfx_SetAnimationScale, tfx_RemoveAnimationInstance etc.
+								Fails tfx_AnimationIDIsValid if the manager is full, the effect recorded nothing, or path isn't loaded (unknown path asserts in debug)
 */
 tfxAPI tfxAnimationID tfx_AddAnimationInstanceByKey(tfx_animation_manager animation_manager, tfxKey path, tfxU32 start_frame);
 
@@ -4660,15 +4688,15 @@ Add an animation instance to the animation manager. It starts at the origin with
 * @param animation_manager        A pointer to a tfx_animation_manager_t where the effect animation is being managed
 * @param path                    const char * name of the effect. If the effect was in a folder then specify the whole path
 * @param start_frame            Starting frame of the animation
-* @returns                        The index id of the animation instance. You can use this to reference the animation when changing position, scale etc
-								It fails tfx_AnimationIDIsValid if there is no room in the animation manager or the effect recorded nothing
+* @returns                        Generational id of the animation instance, used with tfx_SetAnimationPosition, tfx_SetAnimationScale, tfx_RemoveAnimationInstance etc.
+								Fails tfx_AnimationIDIsValid if the manager is full, the effect recorded nothing, or path isn't loaded (unknown path asserts in debug)
 */
 tfxAPI tfxAnimationID tfx_AddAnimationInstance(tfx_animation_manager animation_manager, const char *path, tfxU32 start_frame);
 
 /*
 Update an animation manager to advance the time and frames of all instances currently playing.
 * @param animation_manager        A pointer to a tfx_animation_manager_t that you want to update
-* @param start_frame            Starting frame of the animation
+* @param elapsed                  Elapsed time in milliseconds to advance all playing animation instances
 */
 tfxAPI void tfx_UpdateAnimationManager(tfx_animation_manager animation_manager, float elapsed);
 
@@ -4694,9 +4722,8 @@ from being drawn
 tfxAPI void tfx_ClearAllAnimationInstances(tfx_animation_manager animation_manager);
 
 /*
-Clears all data from the animation manager including sprite data, metrics and instances. Essentially resetting everything back to
-it's initialisation point
-from being drawn
+Clears all data from the animation manager including sprite data, metrics and instances, resetting everything back to
+its initial empty state.
 * @param animation_manager        A pointer to a tfx_animation_manager_t that you want to reset
 */
 tfxAPI void tfx_ResetAnimationManager(tfx_animation_manager animation_manager);
@@ -4709,6 +4736,24 @@ deregistered from the shutdown sweep so it won't be freed twice.
 * @param animation_manager        A pointer to a tfx_animation_manager_t that you want to free
 */
 tfxAPI void tfx_FreeAnimationManager(tfx_animation_manager animation_manager);
+
+/*
+Writes a short plain-text summary of what an animation manager has loaded: total animations, shapes, update
+frequency, sprite/ribbon data size, each animation's name (the string tfx_AddAnimationInstance takes), duration,
+frame count, loop mode, peak sprite and ribbon counts, union bounding box and max cull radius, and the shapes list
+with their indices, dimensions and frame counts.
+* @param animation_manager        A pointer to a tfx_animation_manager_t
+* @param buffer                   Filled with as many whole lines as fit, always null terminated. Can be NULL with a size of 0
+* @param buffer_size              The size of buffer in bytes
+* @returns tfxU32                 The buffer size the whole text needs, terminator included
+*/
+tfxAPI tfxU32 tfx_DescribeAnimationManager(tfx_animation_manager animation_manager, char *buffer, tfxU32 buffer_size);
+
+/*
+tfx_DescribeAnimationManager printed a line at a time, through tfx_SetPrintCallback if one is set.
+* @param animation_manager        A pointer to a tfx_animation_manager_t
+*/
+tfxAPI void tfx_PrintAnimationManager(tfx_animation_manager animation_manager);
 
 /*
 Get the tfx_animation_buffer_metrics_t from an animation manager. This will contain the info you need to upload the sprite data,
@@ -4729,17 +4774,17 @@ tfxAPI tfxU32 tfx_GetTotalSpritesThatNeedDrawing(tfx_animation_manager animation
 
 /*
 Get the total number of ribbons that need to be drawn by an animation manager this frame. You can use this in your renderer
-to draw your sprite instances
+to draw your ribbon instances
 * @param animation_manager        A pointer to a tfx_animation_manager_t where the effect animation is being managed
-* @returns                        tfxU32 of the number of ribbons to draw
+* @returns tfxU32                 The number of ribbons to draw
 */
 tfxAPI tfxU32 tfx_GetTotalRibbonsThatNeedDrawing(tfx_animation_manager animation_manager);
 
 /*
 Get the total number of instances being processed by an animation manager. This will not necessarily be the same number as
-the instances being rendered if some are being culled in your custom callback if your using one.
-* @param animation_manager        A pointer to a tfx_animation_manager_t that you want to clear
-* @returns int                    The number of instances being updated
+the instances being rendered if some are being culled in your custom callback if you're using one.
+* @param animation_manager        A pointer to a tfx_animation_manager_t where the effect animation is being managed
+* @returns tfxU32                 The number of instances being updated
 */
 tfxAPI tfxU32 tfx_GetTotalInstancesBeingUpdated(tfx_animation_manager animation_manager);
 
@@ -4766,16 +4811,16 @@ Get the total number of instance_data in an animation manger's sprite data buffe
 tfxAPI tfxU32 tfx_GetTotalSpriteDataCount(tfx_animation_manager animation_manager);
 
 /*
-Get the total byte size of instance_data in an animation manger's sprite data buffer
+Get the total byte size of instance_data in an animation manager's sprite data buffer
 * @param animation_manager        A pointer to a tfx_animation_manager_t to get the sprite data from
-* @returns size_t                 The number of instance_data in the buffer
+* @returns size_t                 Size in bytes of the sprite data buffer
 */
 tfxAPI size_t tfx_GetSpriteDataSizeInBytes(tfx_animation_manager animation_manager);
 
 /*
-Get the total byte size of ribbon_data in an animation manger's ribbon data buffer
-* @param animation_manager        A pointer to a tfx_animation_manager_t to get the sprite data from
-* @returns tfxU32                The number of instance_data in the buffer
+Get the total byte size of ribbon_data in an animation manager's ribbon data buffer
+* @param animation_manager        A pointer to a tfx_animation_manager_t to get the ribbon data from
+* @returns size_t                 Size in bytes of the ribbon data buffer
 */
 tfxAPI size_t tfx_GetRibbonDataSizeInBytes(tfx_animation_manager animation_manager);
 
@@ -4788,8 +4833,8 @@ tfxAPI void *tfx_GetSpriteDataBufferPointer(tfx_animation_manager animation_mana
 
 /*
 Get the buffer memory address for the ribbon data in an animation manager
-* @param animation_manager        A pointer to a tfx_animation_manager_t to get the sprite data from
-* @returns void*                  A pointer to the sprite data memory
+* @param animation_manager        A pointer to a tfx_animation_manager_t to get the ribbon data from
+* @returns void*                  A pointer to the ribbon data memory
 */
 tfxAPI void *tfx_GetRibbonDataBufferPointer(tfx_animation_manager animation_manager);
 
@@ -4803,7 +4848,7 @@ tfxAPI size_t tfx_GetOffsetsSizeInBytes(tfx_animation_manager animation_manager)
 /*
 Get the buffer pointer for the offsets buffer in an animation manager for sprite data
 * @param animation_manager        A pointer to a tfx_animation_manager_t to get the sprite data from
-* @returns size_t                Size in bytes of the offsets buffer
+* @returns void*                 Pointer to the sprite offsets buffer
 */
 tfxAPI void *tfx_GetOffsetsBufferPointer(tfx_animation_manager animation_manager);
 
@@ -4817,7 +4862,7 @@ tfxAPI size_t tfx_GetRibbonOffsetsSizeInBytes(tfx_animation_manager animation_ma
 /*
 Get the buffer pointer for the offsets buffer in an animation manager for ribbon data
 * @param animation_manager        A pointer to a tfx_animation_manager_t to get the ribbon data from
-* @returns size_t                Size in bytes of the offsets buffer
+* @returns void*                 Pointer to the ribbon offsets buffer
 */
 tfxAPI void *tfx_GetRibbonOffsetsBufferPointer(tfx_animation_manager animation_manager);
 
@@ -4867,7 +4912,7 @@ tfxAPI size_t tfx_GetAnimationRibbonSegmentsSizeInBytes(tfx_animation_manager an
 /*
 Get the size in bytes of the animation ribbon data list
 * @param animation_manager        A pointer to a tfx_animation_manager_t to get the ribbon data from
-* @returns size_t                Size in bytes of the ribbon segments bufffer
+* @returns size_t                 Size in bytes of the ribbon data buffer
 */
 tfxAPI size_t tfx_GetAnimationRibbonDataSizeInBytes(tfx_animation_manager animation_manager);
 
@@ -4900,9 +4945,9 @@ Get the buffer memory address for the ribbon segments data in an animation manag
 tfxAPI void *tfx_GetAnimationRibbonSegmentsBufferPointer(tfx_animation_manager animation_manager);
 
 /*
-Get the buffer memory address for the ribbon segments data in an animation manager
-* @param animation_manager        A pointer to a tfx_animation_manager_t to get the sprite data from
-* @returns void*                  A pointer to the ribbon segments data memory
+Get the buffer memory address for the ribbon data in an animation manager
+* @param animation_manager        A pointer to a tfx_animation_manager_t to get the ribbon data from
+* @returns void*                  A pointer to the ribbon data memory
 */
 tfxAPI void *tfx_GetAnimationRibbonDataBufferPointer(tfx_animation_manager animation_manager);
 

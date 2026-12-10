@@ -42,12 +42,14 @@ with a tip the first time.
   - add an effect per burst and pass `tfxSpawnLocationAdd_expire_effect`, which soft expires the effect once it has no
     locations left, so it ends with its last particle like any finite effect.
   A location kept with `tfxSpawnLocationAdd_no_auto_remove` never goes, so it never lets `_expire_effect` fire.
-- `tfxSpawnLocationAdd_transient` removes the location after the next update, for one-off bursts where you don't keep
-  the id.
+- `tfxSpawnLocationAdd_transient` keeps the location active and counted through the update that spawns from it, then
+  recycles it at the start of the following `tfx_UpdateStage*` call (once per `tfx_UpdateStageSubSteps`, not per substep),
+  for one-off bursts where you don't keep the id.
 - Ids are generational, so setters called with the id of a removed location do nothing. Both `0` and
   `tfxINVALID_SPAWN_LOCATION` are guaranteed invalid, so zero-initialised structs (`= {}` / `= 0`) are safe; use
   `tfx_SpawnLocationIDIsValid(id)` for a stateless check or `tfx_SpawnLocationIsValid(stage, id)` to check liveness on a stage,
-  and `tfx_GetEffectSpawnLocationCount(stage, effect_id)` to query how many live/draining locations an effect currently holds.
+  and `tfx_GetEffectSpawnLocationCount(stage, effect_id)` to query how many live/draining locations an effect currently holds
+  (guard with `tfx_EffectIDIsValid(effect_id)` if `effect_id` may still be `0`, as `effect_id` validation asserts on `0` in debug).
 - To aim a location along a known direction vector or hit normal without worrying about position-update ordering, use
   `tfx_SetSpawnLocationDirection(stage, location, dx, dy, dz, face)` (or `tfx_PointSpawnLocationAt` for a target point).
 - To work out how many locations play at once (for GPU ring sizes), divide `tfx_GetEffectLifetime` by how often you add

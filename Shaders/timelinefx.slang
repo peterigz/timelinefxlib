@@ -5553,7 +5553,7 @@ void tfx_sprite_playback(uint3 thread_id : SV_DispatchThreadID) {
 	const float4 lerped_quaternion = lerp(tfx_unpack16bit_quaternion(captured.quaternion), tfx_unpack16bit_quaternion(current.quaternion), lerp_amount);
 	const float2 lerped_scale = lerp(tfx_unpack_uscaled16x2(captured.size), tfx_unpack_uscaled16x2(current.size), lerp_amount) * tfx_size_unpack_scale * spawn_scale * animation.scale;
 	const float3 lerped_alignment = lerp(tfx_unpack_snorm8x3(captured.alignment), tfx_unpack_snorm8x3(current.alignment), lerp_amount);
-	const float lerped_stretch = lerp(captured.position.w, current.position.w, lerp_amount) * spawn_scale;
+	const float lerped_stretch = lerp(captured.position.w, current.position.w, lerp_amount) * spawn_scale * animation.scale;
 	const float2 lerped_intensity_gradient_map = lerp(tfx_unpack_uscaled16x2(captured.intensity_gradient_map), tfx_unpack_uscaled16x2(current.intensity_gradient_map), lerp_amount) * tfx_color_unpack_scale;
 	const float3 lerped_curved_alpha_life = lerp(tfx_unpack_unorm8x4(captured.curved_alpha_life).xyz, curved_alpha_life.xyz, lerp_amount);
 
@@ -5640,7 +5640,7 @@ void tfx_ribbon_playback(uint3 thread_id : SV_DispatchThreadID) {
 	const float captured_hue = tfx_half_to_float(captured.flags >> 16);
 	const float hue_delta = tfx_half_to_float(current.flags >> 16) - captured_hue;
 	const float lerped_hue = captured_hue + (hue_delta - round(hue_delta)) * lerp_amount;
-	ribbon.scale = tfx_float_to_half(lerp(captured.scale, current.scale, lerp_amount)) | (tfx_float_to_half(lerped_hue) << 16);
+	ribbon.scale = tfx_float_to_half(lerp(captured.scale, current.scale, lerp_amount) * animation.scale) | (tfx_float_to_half(lerped_hue) << 16);
 	tfx_store_ribbon(push.ribbon_output_index, index, ribbon);
 }
 

@@ -9837,6 +9837,10 @@ void tfx_SetTemplateUserDataAll(tfx_effect_template t, void *data) {
 }
 
 tfx_animation_manager tfx__create_animation_manager(tfxU32 max_instances) {
+	TFX_ASSERT(max_instances <= tfxANIMATION_MAX_INSTANCES);	//Animation ids pack the slot in 16 bits, so at most 65535 instances
+	if (max_instances > tfxANIMATION_MAX_INSTANCES) {
+		max_instances = tfxANIMATION_MAX_INSTANCES;
+	}
 	tfx_animation_manager animation_manager = tfxNEW(tfx_animation_manager);
 	TFX_ASSERT(animation_manager);	//Unable to allocate the animation manager, out of memory?
 	if (!animation_manager) {
@@ -9847,6 +9851,7 @@ tfx_animation_manager tfx__create_animation_manager(tfxU32 max_instances) {
 	//Register the animation manager in the store so that tfx_EndTimelineFX can sweep up any that the user didn't free themselves.
 	tfxStore->animation_managers.Insert((tfxKey)animation_manager, animation_manager);
 	animation_manager->instances.reserve(max_instances);
+	animation_manager->instance_generations.reserve(max_instances);
 	animation_manager->free_instances.reserve(max_instances);
 	animation_manager->render_queue.reserve(max_instances);
 	animation_manager->offsets.reserve(max_instances);
@@ -9874,21 +9879,28 @@ tfx_animation_manager tfx_CreateAnimationManager(tfxU32 max_instances, tfxU32 in
 
 tfxAnimationID tfx__allocate_animation_instance(tfx_animation_manager animation_manager) {
 	TFX_ASSERT_HANDLE(animation_manager);		//Not a valid animation manager handle!
+	tfxU32 slot = 0;
 	if (animation_manager->free_instances.current_size > 0) {
-		tfxU32 index = animation_manager->free_instances.pop_back();
-		animation_manager->instances_in_use[animation_manager->current_in_use_buffer].push_back(index);
-		return index;
+		slot = animation_manager->free_instances.pop_back();
+		animation_manager->instance_generations[slot] |= tfxANIMATION_GEN_OCCUPIED;
+	} else {
+		tfx_animation_instance_t instance;
+		slot = animation_manager->instances.current_size;
+		TFX_ASSERT(animation_manager->instances.capacity != animation_manager->instances.current_size);	//At capacity! not enough room to add another instance.
+		animation_manager->instances.push_back(instance);
+		if (slot < animation_manager->instance_generations.current_size) {
+			animation_manager->instance_generations[slot] |= tfxANIMATION_GEN_OCCUPIED;
+		} else {
+			animation_manager->instance_generations.push_back(1u | tfxANIMATION_GEN_OCCUPIED);
+		}
 	}
-	tfx_animation_instance_t instance;
-	tfxU32 index = animation_manager->instances.current_size;
-	TFX_ASSERT(animation_manager->instances.capacity != animation_manager->instances.current_size);        //At capacity! not enough room to add another instance.
-	animation_manager->instances.push_back(instance);
-	animation_manager->instances_in_use[animation_manager->current_in_use_buffer].push_back(index);
-	return index;
+	animation_manager->instances_in_use[animation_manager->current_in_use_buffer].push_back(slot);
+	return tfx__make_animation_id(slot, animation_manager->instance_generations[slot] & tfxANIMATION_GEN_MASK);
 }
 
 void tfx__free_animation_instance(tfx_animation_manager animation_manager, tfxU32 index) {
 	TFX_ASSERT_HANDLE(animation_manager);		//Not a valid animation manager handle!
+	tfx__bump_animation_generation(&animation_manager->instance_generations[index]);
 	animation_manager->free_instances.push_back(index);
 }
 
@@ -10178,9 +10190,13 @@ tfx_sprite_data_settings_t *tfx_GetEffectSpriteDataSettings(tfx_library library,
 
 tfxAnimationID tfx_AddAnimationInstanceByKey(tfx_animation_manager animation_manager, tfxKey path, tfxU32 start_frame) {
 	TFX_ASSERT_HANDLE(animation_manager);		//Not a valid animation manager handle!
-	TFX_ASSERT(animation_manager->effect_animation_info.ValidKey(path));                //You must have added the effect sprite data to the animation manager
+	TFX_ASSERT(animation_manager->effect_animation_info.ValidKey(path));		//You must have added the effect sprite data to the animation manager
+	if (!animation_manager->effect_animation_info.ValidKey(path)) {
+		return tfxINVALID;
+	}
 	//Call tfx_AddSpriteData to do so
-	if (animation_manager->instances_in_use->current_size >= animation_manager->instances_in_use->capacity) {
+	const tfx_vector_t<tfxU32> &in_use = animation_manager->instances_in_use[animation_manager->current_in_use_buffer];
+	if (in_use.current_size >= in_use.capacity) {
 		return tfxINVALID;
 	}
 	tfxU32 info_index = animation_manager->effect_animation_info.GetIndex(path);
@@ -10190,8 +10206,11 @@ tfxAnimationID tfx_AddAnimationInstanceByKey(tfx_animation_manager animation_man
 		return tfxINVALID;
 	}
 	TFX_ASSERT(start_frame < metrics.frames_after_compression);
-	tfxAnimationID index = tfx__allocate_animation_instance(animation_manager);
-	tfx_animation_instance_t &instance = animation_manager->instances[index];
+	if (start_frame >= metrics.frames_after_compression) {
+		start_frame = 0;
+	}
+	tfxAnimationID animation_id = tfx__allocate_animation_instance(animation_manager);
+	tfx_animation_instance_t &instance = animation_manager->instances[tfx__animation_slot(animation_id)];
 	//Hosts upload the whole struct, and a recycled slot still holds the last instance's position
 	instance = {};
 	instance.scale = 1.f;
@@ -10205,7 +10224,7 @@ tfxAnimationID tfx_AddAnimationInstanceByKey(tfx_animation_manager animation_man
 	instance.offset_into_sprite_data = metrics.start_offset;
 	instance.sprite_count = metrics.frame_meta[start_frame].total_sprites;
 	instance.frame_count = metrics.frame_count;
-	return index;
+	return animation_id;
 }
 
 tfxAnimationID tfx_AddAnimationInstance(tfx_animation_manager animation_manager, const char *path, tfxU32 start_frame) {
@@ -10310,6 +10329,7 @@ void tfx_CycleAnimationManager(tfx_animation_manager animation_manager) {
 
 void tfx_ClearAllAnimationInstances(tfx_animation_manager animation_manager) {
 	TFX_ASSERT_HANDLE(animation_manager);		//Not a valid animation manager handle!
+	tfx__retire_animation_slots(animation_manager);
 	animation_manager->free_instances.clear();
 	animation_manager->instances_in_use[0].clear();
 	animation_manager->instances_in_use[1].clear();
@@ -10321,6 +10341,7 @@ void tfx_ClearAllAnimationInstances(tfx_animation_manager animation_manager) {
 
 void tfx_ResetAnimationManager(tfx_animation_manager animation_manager) {
 	TFX_ASSERT_HANDLE(animation_manager);		//Not a valid animation manager handle!
+	tfx__retire_animation_slots(animation_manager);
 	animation_manager->free_instances.clear();
 	animation_manager->instances_in_use[0].clear();
 	animation_manager->instances_in_use[1].clear();
@@ -10363,6 +10384,7 @@ void tfx_FreeAnimationManager(tfx_animation_manager animation_manager) {
 	animation_manager->instances_in_use[1].free();
 	animation_manager->render_queue.free();
 	animation_manager->instances.free();
+	animation_manager->instance_generations.free();
 	animation_manager->offsets.free();
 	animation_manager->sprite_data.free();
 	animation_manager->emitter_properties.free();
@@ -11240,7 +11262,7 @@ bool tfx_EffectIDIsValid(tfxEffectID id) {
 }
 
 bool tfx_AnimationIDIsValid(tfxAnimationID id) {
-	return id != tfxINVALID;
+	return id != tfxINVALID && tfx__animation_generation(id) != 0 && tfx__animation_slot(id) < tfxANIMATION_MAX_INSTANCES;
 }
 
 void tfx_SetEffectTemplateWarmupTime(tfx_effect_template effect_template, float millisecs) {
@@ -18133,6 +18155,42 @@ tfxINTERNAL bool tfx__gpu_drop_from_update_length(tfx_effect_descriptor emitter,
 	return update_length > 1000.0 / tfx__gpu_sizing_rate(emitter) + 0.5;
 }
 
+//Formats both the one-shot drop tip (dropped_spawns == 0) and tfx_DescribeStage's drop line (dropped_spawns > 0)
+tfxINTERNAL void tfx__format_gpu_drop_message(char *buffer, size_t buffer_size, tfx_effect_descriptor emitter, tfxU32 ring_capacity, tfxU32 peak_locations, float update_length, tfxU64 dropped_spawns) {
+	tfx_str256_t path;
+	tfx__template_path(emitter, &path);
+	tfx_str512_t prefix;
+	if (dropped_spawns) {
+		prefix.Setf("Dropping spawns: GPU emitter \"%s\" dropped %llu spawns", path.c_str(), (unsigned long long)dropped_spawns);
+	} else {
+		prefix.Setf("GPU emitter \"%s\" is dropping spawns", path.c_str());
+	}
+	const char *verb = dropped_spawns ? "was" : "is";
+	const char *period = dropped_spawns ? "" : ".";
+	const tfxU32 sized_locations = tfx__gpu_ring_sized_locations(emitter);
+	if (tfx__gpu_drop_from_update_length(emitter, peak_locations, update_length)) {
+		if (dropped_spawns) {
+			snprintf(buffer, buffer_size, "%s: its ring of %u is sized for %u location%s at %.3g updates a second, but updates of up to %.1f ms dropped them. Set tfx_SetGPUSizingUpdateRate to your slowest update rate before you size the pool, or catch up with tfx_UpdateStageSubSteps, or raise the ring with tfx_SetTemplateEmitterGPUCapacity",
+				prefix.c_str(), ring_capacity, sized_locations, sized_locations == 1 ? "" : "s", tfx__gpu_sizing_rate(emitter), update_length);
+		} else {
+			snprintf(buffer, buffer_size, "%s: its ring of %u is sized for %u location%s at %.3g updates a second, but this update was %.1f ms. Set tfx_SetGPUSizingUpdateRate to your slowest update rate before you size the pool, or catch up with tfx_UpdateStageSubSteps, or raise the ring with tfx_SetTemplateEmitterGPUCapacity.",
+				prefix.c_str(), ring_capacity, sized_locations, sized_locations == 1 ? "" : "s", tfx__gpu_sizing_rate(emitter), update_length);
+		}
+	} else if (emitter->state_properties.gpu_capacity_override && peak_locations > 1) {
+		snprintf(buffer, buffer_size, "%s because its ring of %u, set with tfx_SetTemplateEmitterGPUCapacity, %s full with %u spawn locations playing on it. Raise it, to about %u if %u was meant for one location%s",
+			prefix.c_str(), ring_capacity, verb, peak_locations, tfx__gpu_capacity_for_locations(ring_capacity, peak_locations), ring_capacity, period);
+	} else if (peak_locations > sized_locations) {
+		snprintf(buffer, buffer_size, "%s because its ring of %u %s full, with %u spawn locations playing on it. Size the template with tfx_SetTemplateGPUCapacityForLocations(template, N), N being the most locations that ever play at once, at least %u%s",
+			prefix.c_str(), ring_capacity, verb, peak_locations, peak_locations, period);
+	} else if (peak_locations > 0 && !emitter->state_properties.gpu_capacity_override) {
+		snprintf(buffer, buffer_size, "%s because its ring of %u (sized for %u location%s) %s full with %u active (overlapping transient/recent bursts or life/amount multipliers > 1). Raise N past %u in tfx_SetTemplateGPUCapacityForLocations, or raise the ring with tfx_SetTemplateEmitterGPUCapacity%s",
+			prefix.c_str(), ring_capacity, sized_locations, sized_locations == 1 ? "" : "s", verb, peak_locations, sized_locations, period);
+	} else {
+		snprintf(buffer, buffer_size, "%s because its ring of %u %s full. Raise it with tfx_SetTemplateEmitterGPUCapacity%s",
+			prefix.c_str(), ring_capacity, verb, period);
+	}
+}
+
 void tfx__spawn_particles(tfx_stage pm, tfx_spawn_work_entry_t *work_entry) {
 	tfx_particle_emitter_state_t &emitter = pm->emitters[work_entry->emitter_index];
 	const tfx_shared_properties_t &shared_properties = *work_entry->shared_properties;
@@ -18210,24 +18268,16 @@ void tfx__spawn_particles(tfx_stage pm, tfx_spawn_work_entry_t *work_entry) {
 			group.dropped_spawns += dropped;
 			const float update_length = (float)pm->frame_length;
 			group.dropped_update_length = tfx__Max(group.dropped_update_length, update_length);
+			//Every location of an effect shares the ring, so record the peak active count when drops happen
+			const tfxU32 location_count = work_entry->user_spawn_locations ? work_entry->user_spawn_locations->active_slots.current_size : 0;
+			group.dropped_location_count = tfx__Max(group.dropped_location_count, location_count);
 #ifndef TFX_DISABLE_TIPS
 			if (!(group.flags & tfxGPUGroupFlags_drop_tip_checked)) {
 				group.flags |= tfxGPUGroupFlags_drop_tip_checked;
 				if (tfx__first_emitter_tip(pm, emitter.source_emitter, tfxEmitterTip_dropped_spawns)) {
-					tfx_str256_t path;
-					tfx__template_path(emitter.source_emitter, &path);
-					//Every location of an effect shares the ring, so overlapping locations are the usual cause
-					const tfxU32 location_count = work_entry->user_spawn_locations ? work_entry->user_spawn_locations->active_slots.current_size : 0;
-					const tfxU32 sized_locations = tfx__gpu_ring_sized_locations(emitter.source_emitter);
-					if (tfx__gpu_drop_from_update_length(emitter.source_emitter, location_count, update_length)) {
-						tfxTIP("GPU emitter \"%s\" is dropping spawns: its ring of %u is sized for %u locations at %.3g updates a second, but this update was %.1f ms. Set tfx_SetGPUSizingUpdateRate to your slowest update rate before you size the pool, or catch up with tfx_UpdateStageSubSteps, or raise the ring with tfx_SetTemplateEmitterGPUCapacity.", path.c_str(), group.capacity, sized_locations, tfx__gpu_sizing_rate(emitter.source_emitter), update_length);
-					} else if (emitter.source_emitter->state_properties.gpu_capacity_override && location_count > 1) {
-						tfxTIP("GPU emitter \"%s\" is dropping spawns because its ring of %u, set with tfx_SetTemplateEmitterGPUCapacity, is full with %u spawn locations playing on it. Raise it, to about %u if %u was meant for one location.", path.c_str(), group.capacity, location_count, tfx__gpu_capacity_for_locations(group.capacity, location_count), group.capacity);
-					} else if (location_count > 1) {
-						tfxTIP("GPU emitter \"%s\" is dropping spawns because its ring of %u is full, with %u spawn locations playing on it. Size the template with tfx_SetTemplateGPUCapacityForLocations(template, N), N being the most locations that ever play at once, at least %u.", path.c_str(), group.capacity, location_count, location_count);
-					} else {
-						tfxTIP("GPU emitter \"%s\" is dropping spawns because its ring of %u is full. Raise it with tfx_SetTemplateEmitterGPUCapacity.", path.c_str(), group.capacity);
-					}
+					char message[1024];
+					tfx__format_gpu_drop_message(message, sizeof(message), emitter.source_emitter, group.capacity, location_count, update_length, 0);
+					tfxTIP("%s", message);
 				}
 			}
 #endif
@@ -23755,7 +23805,7 @@ typedef struct tfx_emitter_problem_s {
 	tfx_effect_descriptor emitter;
 	tfxU32 blocked_instances;
 	tfxU32 ring_capacity;
-	tfxU32 location_count;				//The most spawn locations any of its dropping instances has right now
+	tfxU32 location_count;				//Peak spawn locations on ticks that dropped spawns
 	float dropped_update_length;
 	tfxU64 dropped_spawns;
 } tfx_emitter_problem_t;
@@ -23810,31 +23860,20 @@ tfxINTERNAL void tfx__describe_stage(tfx_text_writer_t *writer, tfx_stage pm) {
 			problem->dropped_spawns += group.dropped_spawns;
 			problem->ring_capacity = tfx__Max(problem->ring_capacity, group.capacity);
 			problem->dropped_update_length = tfx__Max(problem->dropped_update_length, group.dropped_update_length);
-			const tfx_user_spawn_locations_t *location_list = pm->effects[pm->emitters[group.emitter_index].parent_index].user_spawn_locations;
-			if (location_list) {
-				problem->location_count = tfx__Max(problem->location_count, location_list->active_slots.current_size);
-			}
+			problem->location_count = tfx__Max(problem->location_count, group.dropped_location_count);
 		}
 	}
 	for (const tfx_emitter_problem_t &problem : emitter_problems) {
-		tfx_str256_t path;
-		tfx__template_path(problem.emitter, &path);
 		if (problem.blocked_instances) {
+			tfx_str256_t path;
+			tfx__template_path(problem.emitter, &path);
 			tfx__write_line(writer, "Blocked: GPU emitter \"%s\" got no ring in %u instances, so it spawns nothing. It needs %u slots and %u of the pool's %u are free. Raise gpu_particle_capacity",
 				path.c_str(), problem.blocked_instances, tfx__round_up_gpu_ring_capacity(tfx_GetEmitterGPUCapacity(problem.emitter)), gpu.capacity - gpu.allocated, gpu.capacity);
 		}
-		if (problem.dropped_spawns && tfx__gpu_drop_from_update_length(problem.emitter, problem.location_count, problem.dropped_update_length)) {
-			tfx__write_line(writer, "Dropping spawns: GPU emitter \"%s\" dropped %llu spawns: its ring of %u is sized for %u locations at %.3g updates a second, but updates of up to %.1f ms dropped them. Set tfx_SetGPUSizingUpdateRate to your slowest update rate before you size the pool, or catch up with tfx_UpdateStageSubSteps, or raise the ring with tfx_SetTemplateEmitterGPUCapacity",
-				path.c_str(), (unsigned long long)problem.dropped_spawns, problem.ring_capacity, tfx__gpu_ring_sized_locations(problem.emitter), tfx__gpu_sizing_rate(problem.emitter), problem.dropped_update_length);
-		} else if (problem.dropped_spawns && problem.emitter->state_properties.gpu_capacity_override && problem.location_count > 1) {
-			tfx__write_line(writer, "Dropping spawns: GPU emitter \"%s\" dropped %llu spawns because its ring of %u, set with tfx_SetTemplateEmitterGPUCapacity, was full with %u spawn locations playing on it. Raise it, to about %u if %u was meant for one location",
-				path.c_str(), (unsigned long long)problem.dropped_spawns, problem.ring_capacity, problem.location_count, tfx__gpu_capacity_for_locations(problem.ring_capacity, problem.location_count), problem.ring_capacity);
-		} else if (problem.dropped_spawns && problem.location_count > 1) {
-			tfx__write_line(writer, "Dropping spawns: GPU emitter \"%s\" dropped %llu spawns because its ring of %u was full, with %u spawn locations playing on it. Size the template with tfx_SetTemplateGPUCapacityForLocations(template, N), N being the most locations that ever play at once, at least %u",
-				path.c_str(), (unsigned long long)problem.dropped_spawns, problem.ring_capacity, problem.location_count, problem.location_count);
-		} else if (problem.dropped_spawns) {
-			tfx__write_line(writer, "Dropping spawns: GPU emitter \"%s\" dropped %llu spawns because its ring of %u was full. Raise it with tfx_SetTemplateEmitterGPUCapacity",
-				path.c_str(), (unsigned long long)problem.dropped_spawns, problem.ring_capacity);
+		if (problem.dropped_spawns) {
+			char message[1024];
+			tfx__format_gpu_drop_message(message, sizeof(message), problem.emitter, problem.ring_capacity, problem.location_count, problem.dropped_update_length, problem.dropped_spawns);
+			tfx__write_line(writer, "%s", message);
 		}
 	}
 	emitter_problems.free();
@@ -24033,6 +24072,23 @@ tfxINTERNAL void tfx__describe_library_emitter(tfx_text_writer_t *writer, tfx_ef
 	if (!tfx__is_point_emission(emission_type)) {
 		details.Appendf(" (%s)", tfx__emission_direction_name(emitter_properties->emission_direction));
 	}
+	if (emission_type == tfxLine) {
+		float length_min = 0.f, length_max = 0.f, global_min = 1.f, global_max = 1.f;
+		if (tfx__graph_value_range(tfx__get_descriptor_graph(emitter, tfxEmitter_property_height_index), &length_min, &length_max)) {
+			if (emitter->parent && emitter->parent->type == tfxEffectType) {
+				tfx__graph_value_range(tfx__get_descriptor_graph(emitter->parent, tfxEffect_global_emitter_height_index), &global_min, &global_max);
+			}
+			length_min *= tfx__Max(0.f, global_min);
+			length_max *= tfx__Max(0.f, global_max);
+			if (length_max > 0.f) {
+				if (fabsf(length_max - length_min) < 0.005f) {
+					details.Appendf(", length %.3g", length_max);
+				} else {
+					details.Appendf(", length %.3g..%.3g", length_min, length_max);
+				}
+			}
+		}
+	}
 	float range_min = 0.f, range_max = 0.f;
 	if (tfx__graph_value_range(tfx__get_descriptor_graph(emitter, tfxEmitter_property_emission_range_index), &range_min, &range_max)) {
 		if (tfx__is_point_emission(emission_type) || emitter_properties->emission_direction == tfxSpecified || range_max > 0.001f) {
@@ -24218,6 +24274,21 @@ tfxINTERNAL void tfx__describe_library_trail(tfx_text_writer_t *writer, tfx_effe
 		trail->path.c_str(), properties->trail_time, properties->segment_count, properties->width, angle_name, shared->layer, has_color ? ", color " : "", has_color ? color.c_str() : "");
 }
 
+tfxINTERNAL void tfx__describe_shapes(tfx_text_writer_t *writer, const tfx_storage_map_t<tfx_image_data_t> *shapes) {
+	const tfxU32 shape_count = shapes->data.current_size;
+	if (shape_count == 0) {
+		return;
+	}
+	tfx__write_line(writer, "Shapes (%u):", shape_count);
+	for (tfxU32 shape_index = 0; shape_index != shape_count; ++shape_index) {
+		const tfx_image_data_t &shape = shapes->data[shape_index];
+		const tfxU32 frames = shape.animation_frames >= 1.f ? (tfxU32)shape.animation_frames : 1u;
+		tfx__write_line(writer, "  [%u] \"%s\" %ux%u (%u frame%s)",
+			shape_index, shape.name.c_str(), (tfxU32)shape.image_size.x, (tfxU32)shape.image_size.y,
+			frames, frames == 1u ? "" : "s");
+	}
+}
+
 tfxINTERNAL void tfx__describe_library(tfx_text_writer_t *writer, tfx_library library) {
 	const char *library_name = library->library_file_path.data && library->library_file_path.data[0] ? library->library_file_path.data : "loaded from memory";
 	tfx__write_line(writer, "Library \"%s\"", library_name);
@@ -24246,16 +24317,7 @@ tfxINTERNAL void tfx__describe_library(tfx_text_writer_t *writer, tfx_library li
 			}
 		}
 	}
-	if (library->particle_shapes.Size() > 0) {
-		tfx__write_line(writer, "Shapes (%u):", library->particle_shapes.Size());
-		for (tfxU32 shape_index = 0; shape_index != library->particle_shapes.Size(); ++shape_index) {
-			const tfx_image_data_t &shape = library->particle_shapes.data[shape_index];
-			tfxU32 frames = shape.animation_frames >= 1.f ? (tfxU32)shape.animation_frames : 1u;
-			tfx__write_line(writer, "  [%u] \"%s\" %ux%u (%u frame%s)",
-				shape_index, shape.name.c_str(), (tfxU32)shape.image_size.x, (tfxU32)shape.image_size.y,
-				frames, frames == 1u ? "" : "s");
-		}
-	}
+	tfx__describe_shapes(writer, &library->particle_shapes);
 }
 
 tfxU32 tfx_DescribeLibrary(tfx_library library, char *buffer, tfxU32 buffer_size) {
@@ -24273,6 +24335,82 @@ void tfx_PrintLibrary(tfx_library library) {
 	TFX_ASSERT_HANDLE(library);	//Not a valid library handle
 	tfx_text_writer_t writer = { nullptr, 0, 0, 0, false, true };
 	tfx__describe_library(&writer, library);
+}
+
+tfxINTERNAL void tfx__describe_animation_manager(tfx_text_writer_t *writer, tfx_animation_manager animation_manager) {
+	const tfxU32 animation_count = animation_manager->effect_animation_info.data.current_size;
+	const tfxU32 shape_count = animation_manager->particle_shapes.data.current_size;
+	const double sprites_kb = (double)animation_manager->sprite_data.current_size * sizeof(tfx_instance_t) / 1024.0;
+	tfx_str64_t ribbons;
+	if (animation_manager->ribbon_data.current_size > 0) {
+		const double ribbons_kb = (double)animation_manager->ribbon_data.current_size * sizeof(tfx_ribbon_instance_data_t) / 1024.0;
+		ribbons.Setf(", ribbons %.1f KB", ribbons_kb);
+	}
+	tfx__write_line(writer, "Animation Manager: %u animation%s, %u shape%s, %.3g Hz, sprites %.1f KB%s",
+		animation_count, animation_count == 1u ? "" : "s",
+		shape_count, shape_count == 1u ? "" : "s",
+		animation_manager->update_frequency, sprites_kb, ribbons.c_str());
+	for (const tfx_sprite_data_metrics_t &metrics : animation_manager->effect_animation_info.data) {
+		tfxU32 peak_sprites = 0;
+		float max_radius = 0.f;
+		bool has_bounds = false;
+		tfx_vec3_t bounds_min = { 0.f, 0.f, 0.f };
+		tfx_vec3_t bounds_max = { 0.f, 0.f, 0.f };
+		for (const tfx_frame_meta_t &frame : metrics.frame_meta) {
+			peak_sprites = tfx__Max(peak_sprites, frame.total_sprites);
+			if (frame.radius > 0.f) {
+				max_radius = tfx__Max(max_radius, frame.radius);
+				if (!has_bounds) {
+					bounds_min = frame.min_corner;
+					bounds_max = frame.max_corner;
+					has_bounds = true;
+				} else {
+					bounds_min.x = tfx__Min(bounds_min.x, frame.min_corner.x);
+					bounds_min.y = tfx__Min(bounds_min.y, frame.min_corner.y);
+					bounds_min.z = tfx__Min(bounds_min.z, frame.min_corner.z);
+					bounds_max.x = tfx__Max(bounds_max.x, frame.max_corner.x);
+					bounds_max.y = tfx__Max(bounds_max.y, frame.max_corner.y);
+					bounds_max.z = tfx__Max(bounds_max.z, frame.max_corner.z);
+				}
+			}
+		}
+		tfxU32 peak_ribbons = 0;
+		for (const tfx_ribbon_frame_meta_t &frame : metrics.ribbon_frame_meta) {
+			peak_ribbons = tfx__Max(peak_ribbons, frame.ribbon_count);
+		}
+		tfx_str512_t details;
+		details.Setf("%.0fms, %u frame%s (%s), peak %u sprites",
+			metrics.animation_length_in_time, metrics.frame_count, metrics.frame_count == 1u ? "" : "s",
+			(metrics.animation_flags & tfxAnimationFlags_loop) ? "loops" : "plays once", peak_sprites);
+		if (peak_ribbons > 0) {
+			details.Appendf(", peak %u ribbons", peak_ribbons);
+		}
+		if (has_bounds) {
+			const tfx_vec3_t size = bounds_max - bounds_min;
+			details.Appendf(", bounds %.2f x %.2f x %.2f (x %.2f..%.2f, y %.2f..%.2f, z %.2f..%.2f), max cull radius %.2f",
+				size.x, size.y, size.z,
+				bounds_min.x, bounds_max.x, bounds_min.y, bounds_max.y, bounds_min.z, bounds_max.z, max_radius);
+		}
+		tfx__write_line(writer, "Animation \"%s\": %s", metrics.name.c_str(), details.c_str());
+	}
+	tfx__describe_shapes(writer, &animation_manager->particle_shapes);
+}
+
+tfxU32 tfx_DescribeAnimationManager(tfx_animation_manager animation_manager, char *buffer, tfxU32 buffer_size) {
+	TFX_ASSERT_HANDLE(animation_manager);	//Not a valid animation manager handle
+	TFX_ASSERT(buffer || buffer_size == 0);
+	tfx_text_writer_t writer = { buffer, buffer_size, 0, 0, false, false };
+	if (buffer_size) {
+		buffer[0] = '\0';
+	}
+	tfx__describe_animation_manager(&writer, animation_manager);
+	return writer.needed + 1;
+}
+
+void tfx_PrintAnimationManager(tfx_animation_manager animation_manager) {
+	TFX_ASSERT_HANDLE(animation_manager);	//Not a valid animation manager handle
+	tfx_text_writer_t writer = { nullptr, 0, 0, 0, false, true };
+	tfx__describe_animation_manager(&writer, animation_manager);
 }
 
 void tfx__clear_gpu_groups(tfx_stage pm) {
@@ -25598,10 +25736,6 @@ void tfx__free_sprite_data(tfx_sprite_data_t *sprite_data) {
 	sprite_data->has_ribbons = false;
 }
 
-bool tfx__valid_animation_id(tfx_animation_manager animation_manager, tfxAnimationID id) {
-	return id != tfxINVALID && animation_manager->instances.current_size > id;
-}
-
 tfx_stage_info_t tfx_CreateStageInfo(tfx_stage_setup setup) {
 	tfx_stage_info_t info = { 0 };
 	info.warmup_delta_time = 1000.0 / 60.0;
@@ -26410,19 +26544,42 @@ tfxU32 tfx_GetEffectSpawnLocationCount(tfx_stage stage, tfxEffectID effect_id) {
 	return user_location_list ? user_location_list->requests.current_size - user_location_list->free_slots.current_size : 0;
 }
 
-void tfx_SetAnimationPosition(tfx_animation_manager animation_manager, tfxAnimationID effect_index, const float position[3]) {
-	TFX_VALIDATE_ANIMATION(animation_manager, effect_index, );
-	animation_manager->instances[effect_index].position = { position[0], position[1], position[2] };
+void tfx_SetAnimationPosition(tfx_animation_manager animation_manager, tfxAnimationID animation_id, const float position[3]) {
+	TFX_ASSERT_HANDLE(animation_manager);	//Not a valid animation manager handle
+	TFX_VALIDATE_ANIMATION(animation_manager, animation_id, );
+	animation_manager->instances[tfx__animation_slot(animation_id)].position = { position[0], position[1], position[2] };
 }
 
 tfx_animation_instance_t *tfx_GetAnimationInstance(tfx_animation_manager animation_manager, tfxAnimationID animation_id) {
+	TFX_ASSERT_HANDLE(animation_manager);	//Not a valid animation manager handle
 	TFX_VALIDATE_ANIMATION(animation_manager, animation_id, nullptr);
-	return &animation_manager->instances[animation_id];
+	return &animation_manager->instances[tfx__animation_slot(animation_id)];
 }
 
-void tfx_SetAnimationScale(tfx_animation_manager animation_manager, tfxAnimationID effect_index, float scale) {
-	TFX_VALIDATE_ANIMATION(animation_manager, effect_index, );
-	animation_manager->instances[effect_index].scale = scale;
+void tfx_SetAnimationScale(tfx_animation_manager animation_manager, tfxAnimationID animation_id, float scale) {
+	TFX_ASSERT_HANDLE(animation_manager);	//Not a valid animation manager handle
+	TFX_VALIDATE_ANIMATION(animation_manager, animation_id, );
+	animation_manager->instances[tfx__animation_slot(animation_id)].scale = scale;
+}
+
+bool tfx_IsAnimationActive(tfx_animation_manager animation_manager, tfxAnimationID animation_id) {
+	TFX_ASSERT_HANDLE(animation_manager);	//Not a valid animation manager handle
+	return tfx__valid_animation_id(animation_manager, animation_id);
+}
+
+void tfx_RemoveAnimationInstance(tfx_animation_manager animation_manager, tfxAnimationID animation_id) {
+	TFX_ASSERT_HANDLE(animation_manager);	//Not a valid animation manager handle
+	TFX_VALIDATE_ANIMATION(animation_manager, animation_id, );
+	const tfxU32 slot = tfx__animation_slot(animation_id);
+	tfx_vector_t<tfxU32> &in_use = animation_manager->instances_in_use[animation_manager->current_in_use_buffer];
+	for (tfxU32 index = 0; index != in_use.current_size; ++index) {
+		if (in_use[index] == slot) {
+			in_use[index] = in_use[in_use.current_size - 1];
+			in_use.pop_back();
+			break;
+		}
+	}
+	tfx__free_animation_instance(animation_manager, slot);
 }
 
 void tfx_MoveEffectVec3(tfx_stage pm, tfxEffectID effect_index, const float amount[3]) {

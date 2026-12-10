@@ -28,7 +28,7 @@ off to their GPU rings in frame-width age buckets on the first normal update.
 | --- | --- | --- |
 | Rings allocated but `estimated_live_particles` 0, or a `No spawn locations right now` line | The effect isn't spawning. Usually it spawns at user spawn locations and has none | `tfx_AddSpawnLocation` (see user-spawn-locations.md) |
 | `blocked_emitters` > 0, or a `Blocked:` line | The pool was too full to give the emitter a ring, so it spawns nothing | Size the pool from `tfx_SetTemplateGPUCapacityForLocations`, below |
-| `dropped_spawns` > 0, or a `Dropping spawns:` line | The emitter's ring is too small for how many locations overlap, or for how long the updates are when the line names an update length. A line that says the ring was set with `tfx_SetTemplateEmitterGPUCapacity` means that capacity is shared by every location playing | A larger location count in `tfx_SetTemplateGPUCapacityForLocations`, `tfx_SetGPUSizingUpdateRate` for slow or single call catch-up updates, or a larger `tfx_SetTemplateEmitterGPUCapacity` |
+| `dropped_spawns` > 0, or a `Dropping spawns:` line | The emitter's ring is too small for how many locations overlap (including transient bursts whose particles live in the ring for `max_life` ms, or `life`/`amount` multipliers > 1.0), or for how long the updates are when the line names an update length. A line that says the ring was set with `tfx_SetTemplateEmitterGPUCapacity` means that capacity is shared by every location playing | A larger location count in `tfx_SetTemplateGPUCapacityForLocations`, `tfx_SetGPUSizingUpdateRate` for slow or single call catch-up updates, or a larger `tfx_SetTemplateEmitterGPUCapacity` |
 | An `Unfetched:` line, or `unfetched_gpu_updates` climbing | The host updates the stage without calling `tfx_GetGPUParticleFrame` | Fetch and dispatch on every frame the stage updated |
 | `slots_in_use` well above `estimated_live_particles` | Normal: a dead particle keeps its slot until every particle spawned in the same tick has died | Nothing. Compare `estimated_live_particles` with the CPU, never `slots_in_use` |
 | A `Library ... tfxErrorCode_` line | The library loaded with problems. `file_version_out_of_date` alone isn't one: the library loaded fine | Re-save it in the editor |
@@ -60,11 +60,14 @@ stage_info.gpu_particle_capacity += tfx_SetTemplateGPUCapacityForLocations(effec
 ```
 
 `tfx_SetTemplateGPUCapacityForLocations` stores the location count, so an amount you change after it is still followed.
-Rings are fixed when an effect is added, so change amounts before adding the effect. If you raise `tfx_SetEffectAmountMultiplier`
-above `1.0` at runtime (for example a weather storm preset at `1.75x`), those extra spawns go into the same fixed ring: size
-the template for `ceil(max_locations * max_amount_multiplier)` in `tfx_SetTemplateGPUCapacityForLocations` (or raise the ring
-with `tfx_SetTemplateEmitterGPUCapacity`). If you set a capacity on one emitter
-in step 3, take the template's slots from `tfx_GetTemplateGPUPoolSlots` afterwards instead of the earlier return.
+Rings are fixed when an effect is added, so change amounts before adding the effect. Note that `tfxSpawnLocationAdd_transient`
+locations recycle after one update, while the particles they spawned stay in the ring for `max_life` ms: size N for the
+total bursts whose particles overlap over `max_life` (`ceil(max_life / ms_between_bursts)`), not just the number attached
+on one tick. Likewise, if you raise `tfx_SetEffectAmountMultiplier`, `tfx_SetEffectLifeMultiplier`, or per-location `life`
+multipliers above `1.0` at runtime (for example a weather storm preset at `1.75x`), those extra or longer-lived particles
+share the same fixed ring: size the template for `ceil(max_locations * max_amount_multiplier * max_life_multiplier)` in
+`tfx_SetTemplateGPUCapacityForLocations` (or raise the ring with `tfx_SetTemplateEmitterGPUCapacity`). If you set a capacity
+on one emitter in step 3, take the template's slots from `tfx_GetTemplateGPUPoolSlots` afterwards instead of the earlier return.
 
 The return is already rounded the way the pool hands out rings, so the sum fits exactly. Don't add up
 `tfx_GetEmitterGPUCapacity` yourself, which misses the rounding.

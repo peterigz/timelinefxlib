@@ -7,8 +7,10 @@ this says how to tell it works.
 **First:** route the library's messages to a log you can read with `tfx_SetPrintCallback`, if the host has no console,
 and read every line starting `TimelineFX tip:`, `TimelineFX error:` or `TimelineFX assert failed:`. Call
 `tfx_PrintLibrary(library)` at startup to check each effect's lifetime, LoD distances, approximate bounds, bookmarks,
-per-emitter direction/cone, base particle size, authored color/hue, max particle lifetime, spawn rate, global-forces flag,
-LoD fade/flat status and GPU ring size before tuning scales, hue shifts or camera distances. The tip saying an effect
+per-emitter direction/cone, line length, base particle size, authored color/hue, max particle lifetime, spawn rate,
+global-forces flag, LoD fade/flat status and GPU ring size before tuning scales, hue shifts or camera distances; for
+baked `.tfxsd` sprite data, call `tfx_PrintAnimationManager(animation_manager)` at startup to inspect animation names,
+durations, frame counts, loop modes, peak sprite/ribbon counts, union bounds, max cull radii and shapes. The tip saying an effect
 "spawns at user spawn locations and has none yet" fires once per effect only if it updates with 0 locations (normal for an
 intentionally idle shared burst pool; otherwise call `tfx_AddSpawnLocation`). Act on every other tip.
 

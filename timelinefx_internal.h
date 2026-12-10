@@ -142,9 +142,16 @@ if (!tfx__valid_trail_id(stage, trail_id)) { \
 } \
 } while (0)
 
+#define tfxANIMATION_SLOT_BITS 16
+#define tfxANIMATION_SLOT_MASK ((1u << tfxANIMATION_SLOT_BITS) - 1u)
+#define tfxANIMATION_MAX_INSTANCES tfxANIMATION_SLOT_MASK
+#define tfxANIMATION_GEN_MASK 0xFFFFu
+#define tfxANIMATION_GEN_OCCUPIED 0x80000000u
+
+//Stale animation ids (expired, removed or cleared) are silent no-ops; malformed ids assert in debug
 #define TFX_VALIDATE_ANIMATION(animation_manager, animation_id, return_value) do { \
 if (!tfx__valid_animation_id(animation_manager, animation_id)) { \
-	TFX_ASSERT(0 && "Invalid animation id passed to TimelineFX API function"); \
+	TFX_ASSERT(tfx__animation_id_in_range(animation_manager, animation_id) && "Invalid animation id passed to TimelineFX API function"); \
 	return return_value; \
 } \
 } while (0)
@@ -5978,6 +5985,7 @@ typedef struct tfx_gpu_particle_group_s {
 	tfxU32  removed_spawn_count;		//This tick's spawns the spawner flagged removed, so the bank's live count needs no walk
 	tfxU64  dropped_spawns;				//Spawns refused because the ring was full
 	float   dropped_update_length;		//The longest update, in milliseconds, that dropped spawns
+	tfxU32  dropped_location_count;		//Peak active spawn locations on ticks that dropped spawns
 	struct tfx_spawn_work_entry_s *generated_spawn;	//Set for a tick whose spawns the kernel generates, until tfx__record_gpu_groups writes their block
 	tfxGPUGroupFlags flags;
 	//Tracking ring: one entry per update tick that spawned anything, grows if it fills
@@ -6789,6 +6797,8 @@ typedef struct tfx_animation_manager_s {
 	tfx_vector_t<tfx_instance_t> sprite_data;
 	//List of active instances that are currently playing
 	tfx_vector_t<tfx_animation_instance_t> instances;
+	//Generation per slot (low 16 bits = generation 1..65535, bit 31 = occupied), preserved across clear/reset
+	tfx_vector_t<tfxU32> instance_generations;
 	//List of instances in use. These index into the instances list above
 	tfx_vector_t<tfxU32> instances_in_use[2];
 	//List of free instance indexes
@@ -7443,6 +7453,29 @@ tfxINTERNAL inline bool tfx__valid_trail_id(tfx_stage stage, tfxTrailID trail_id
 	}
 	const tfx_trail_request_t &request = stage->requested_trails[slot];
 	return (request.pending_flags & tfxTrailRequestFlags_occupied) != 0 && request.generation == tfx__trail_generation(trail_id);
+}
+//An animation id packs slot in the low 16 bits (0..65534, 0xFFFF reserved) and generation (starting at 1) in the upper 16 bits
+tfxINTERNAL inline tfxU32 tfx__animation_slot(tfxAnimationID animation_id) { return animation_id & tfxANIMATION_SLOT_MASK; }
+tfxINTERNAL inline tfxU32 tfx__animation_generation(tfxAnimationID animation_id) { return animation_id >> tfxANIMATION_SLOT_BITS; }
+tfxINTERNAL inline tfxAnimationID tfx__make_animation_id(tfxU32 slot, tfxU32 generation) { return (slot & tfxANIMATION_SLOT_MASK) | (generation << tfxANIMATION_SLOT_BITS); }
+tfxINTERNAL inline void tfx__bump_animation_generation(tfxU32 *generation_word) {
+	tfxU32 next = ((*generation_word & tfxANIMATION_GEN_MASK) + 1u) & tfxANIMATION_GEN_MASK;
+	*generation_word = next ? next : 1u;
+}
+tfxINTERNAL inline bool tfx__animation_id_in_range(tfx_animation_manager animation_manager, tfxAnimationID animation_id) {
+	return animation_id != tfxINVALID && tfx__animation_generation(animation_id) != 0 && tfx__animation_slot(animation_id) < animation_manager->instance_generations.current_size;
+}
+tfxINTERNAL inline bool tfx__valid_animation_id(tfx_animation_manager animation_manager, tfxAnimationID animation_id) {
+	if (!tfx__animation_id_in_range(animation_manager, animation_id)) {
+		return false;
+	}
+	const tfxU32 generation = animation_manager->instance_generations[tfx__animation_slot(animation_id)];
+	return (generation & tfxANIMATION_GEN_OCCUPIED) != 0 && (generation & tfxANIMATION_GEN_MASK) == tfx__animation_generation(animation_id);
+}
+tfxINTERNAL inline void tfx__retire_animation_slots(tfx_animation_manager animation_manager) {
+	for (tfxU32 &generation : animation_manager->instance_generations) {
+		tfx__bump_animation_generation(&generation);
+	}
 }
 tfxINTERNAL inline tfxU32 tfx__trail_points_log2(tfxU32 trail_points) {
 	TFX_ASSERT(trail_points >= tfxTRAIL_MIN_POINTS && trail_points <= tfxTRAIL_MAX_POINTS && (trail_points & (trail_points - 1u)) == 0u);
@@ -10074,7 +10107,6 @@ tfxINTERNAL bool tfx__valid_effect_id(tfx_stage pm, tfxEffectID id);
 tfxINTERNAL bool tfx__effect_id_in_range(tfx_stage pm, tfxEffectID id);
 tfxINTERNAL void tfx__free_effect_slot(tfx_stage pm, tfx_effect_index_t effect_index);
 tfxINTERNAL void tfx__retire_effect_slots(tfx_stage pm);
-tfxINTERNAL bool tfx__valid_animation_id(tfx_animation_manager animation_manager, tfxAnimationID id);
 
 //--------------------------------
 //Effect templates

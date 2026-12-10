@@ -121,8 +121,8 @@ void tfx_impl_ShapeLoader(const char *filename, tfx_image_data_t *image_data, vo
 void tfx_impl_FreeShapes(tfx_impl_shapes_t *shapes);
 //Binds tfx_GetTrailLibrary()'s shape 0 to a 1x1 white RGBA8 shape in shapes and wires tfx_impl_GetUV.
 //Call after creating at least one standalone (library == NULL) trail style so tfx_GetTrailLibrary() exists.
-//Works either before tfx_impl_BuildShapeAtlas (then call tfx_UpdateLibraryGPUImageData(tfx_GetTrailLibrary()) after building)
-//or after tfx_impl_BuildShapeAtlas (uses the 1x1 white texel reserved during build and updates GPU image data straight away).
+//Recommended: call after tfx_impl_BuildShapeAtlas (uses the 1x1 white texel reserved during build and updates GPU image
+//data automatically). Also works before tfx_impl_BuildShapeAtlas (then call tfx_UpdateLibraryGPUImageData(tfx_GetTrailLibrary()) after building).
 void tfx_impl_RegisterTrailWhiteShape(tfx_impl_shapes_t *shapes);
 //Clears the standalone trail library's shape 0 pointer before tfx_impl_FreeShapes frees the shape list.
 void tfx_impl_ClearTrailWhiteShape(void);
