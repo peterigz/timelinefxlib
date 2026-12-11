@@ -720,36 +720,6 @@ tfx_quaternion_t tfx__euler_to_quaternion(float pitch, float yaw, float roll) {
 	return q;
 }
 
-void tfx__wide_euler_to_packed_quaternion(tfxWideFloat pitch, tfxWideFloat yaw, tfxWideFloat roll, tfxWideInt *out_xy, tfxWideInt *out_zw) {
-	const tfxWideFloat w32767 = tfxWideSetSingle(32767.f);
-	const tfxWideFloat half = tfxWideSetSingle(.5f);
-
-	tfxWideFloat cp, sp, cy, sy, cr, sr;
-	tfxWideSinCos(tfxWideMul(pitch, half), &sp, &cp);
-	tfxWideSinCos(tfxWideMul(yaw, half), &sy, &cy);
-	tfxWideSinCos(tfxWideMul(roll, half), &sr, &cr);
-
-	tfxWideFloat cpcy = tfxWideMul(cp, cy);
-	tfxWideFloat spsy = tfxWideMul(sp, sy);
-	tfxWideFloat spcy = tfxWideMul(sp, cy);
-	tfxWideFloat cpsy = tfxWideMul(cp, sy);
-
-	tfxWideFloat w = tfxWideMulAdd(cr, cpcy, tfxWideMul(sr, spsy));
-	tfxWideFloat z = tfxWideMulSub(sr, cpcy, tfxWideMul(cr, spsy));
-	tfxWideFloat x = tfxWideMulAdd(cr, spcy, tfxWideMul(sr, cpsy));
-	tfxWideFloat y = tfxWideMulSub(cr, cpsy, tfxWideMul(sr, spcy));
-
-	const tfxWideInt mask_ffff = tfxWideSetSinglei(0xFFFF);
-
-	tfxWideInt p_x = tfxWideAndi(tfxWideConverti(tfxWideMul(x, w32767)), mask_ffff);
-	tfxWideInt p_y = tfxWideShiftLeft(tfxWideAndi(tfxWideConverti(tfxWideMul(y, w32767)), mask_ffff), 16);
-	tfxWideInt p_z = tfxWideAndi(tfxWideConverti(tfxWideMul(z, w32767)), mask_ffff);
-	tfxWideInt p_w = tfxWideShiftLeft(tfxWideAndi(tfxWideConverti(tfxWideMul(w, w32767)), mask_ffff), 16);
-
-	*out_xy = tfxWideOri(p_x, p_y);
-	*out_zw = tfxWideOri(p_z, p_w);
-}
-
 tfx_quaternion_t tfx__quaternion_from_axis_angle(float x, float y, float z, float angle) {
 	float half_angle = angle * .5f;
 	float sin_half_angle = sinf(half_angle);
@@ -14437,12 +14407,21 @@ tfxINTERNAL inline void tfx__wide_location_roll_to_packed_quaternion(const tfx_i
 	//A half turn about another axis has no twist, so it adds nothing rather than packing a zero quaternion
 	const tfxWideFloat twist_w = tfxWideOr(tfxWideAnd(has_twist, tfxWideMul(location_qw, inverse_length)), tfxWideAndNot(has_twist, tfxWIDEONE.m));
 	const tfxWideFloat twist_x = tfxWideAnd(has_twist, tfxWideMul(location_qx, inverse_length));
-	//tfx__wide_euler_to_packed_quaternion puts a lone roll in w and z
+	//A lone roll packs into z and w with x and y zero
 	const tfxWideFloat qw = tfxWideSub(tfxWideMul(cos_roll, twist_w), tfxWideMul(sin_roll, twist_x));
 	const tfxWideFloat qz = tfxWideAdd(tfxWideMul(sin_roll, twist_w), tfxWideMul(cos_roll, twist_x));
 	block->packed_quaternion_xy.m = tfxWideSetZeroi;
 	const tfxWideInt packed_z = tfxWideAndi(tfxWideConverti(tfxWideMul(qz, pass->snorm_scale)), pass->mask_ffff);
 	const tfxWideInt packed_w = tfxWideShiftLeft(tfxWideAndi(tfxWideConverti(tfxWideMul(qw, pass->snorm_scale)), pass->mask_ffff), 16);
+	block->packed_quaternion_zw.m = tfxWideOri(packed_z, packed_w);
+}
+
+tfxINTERNAL inline void tfx__wide_roll_to_packed_quaternion(const tfx_instance_pass_t *pass, tfxWideFloat roll, tfx_instance_block_t *block) {
+	tfxWideFloat sin_roll, cos_roll;
+	tfxWideSinCos(tfxWideMul(roll, pass->half), &sin_roll, &cos_roll);
+	block->packed_quaternion_xy.m = tfxWideSetZeroi;
+	const tfxWideInt packed_z = tfxWideAndi(tfxWideConverti(tfxWideMul(sin_roll, pass->snorm_scale)), pass->mask_ffff);
+	const tfxWideInt packed_w = tfxWideShiftLeft(tfxWideAndi(tfxWideConverti(tfxWideMul(cos_roll, pass->snorm_scale)), pass->mask_ffff), 16);
 	block->packed_quaternion_zw.m = tfxWideOri(packed_z, packed_w);
 }
 
@@ -14465,7 +14444,7 @@ tfxINTERNAL inline void tfx__block_particle_spin(const tfx_instance_pass_t *pass
 			tfx__wide_location_roll_to_packed_quaternion(pass, rotation_roll, block);
 			return;
 		}
-		tfx__wide_euler_to_packed_quaternion(tfxWideSetZero, tfxWideSetZero, rotation_roll, &block->packed_quaternion_xy.m, &block->packed_quaternion_zw.m);
+		tfx__wide_roll_to_packed_quaternion(pass, rotation_roll, block);
 		return;
 	}
 
