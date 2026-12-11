@@ -20449,18 +20449,6 @@ tfxINTERNAL void tfx__spawn_particle_path_start(tfx_stage_t &pm, tfx_spawn_work_
 	const float linear_radius = extrusion * .5f;
 	const float point_y_scaled = point.y * emitter.emitter_size.y;
 	const float point_z_scaled = point.z * emitter.emitter_size.z;
-	float arc_radius = 0.f;
-	float arc_norm_x = 0.f;
-	float arc_norm_z = 0.f;
-	if (!is_linear_extrusion) {
-		float length_squared = point.x * point.x + point.z * point.z;
-		if (length_squared != 0.f) {
-			arc_radius = 1.f / tfx__quake_sqrt(length_squared);
-			float len = sqrtf(length_squared);
-			arc_norm_x = point.x / len;
-			arc_norm_z = point.z / len;
-		}
-	}
 	tfx_soa_buffer_t &particle_buffer = pm.particle_array_buffers[emitter.particles_index];
 	const tfxU32 capacity = particle_buffer.capacity;
 	tfxU32 index = entry->amount_to_spawn ? tfx__get_circular_index(&particle_buffer, entry->spawn_start_index) : 0;
@@ -20489,10 +20477,8 @@ tfxINTERNAL void tfx__spawn_particle_path_start(tfx_stage_t &pm, tfx_spawn_work_
 			path_offset = tfx_RandomRangeZeroToMax(&random, arc_size) + arc_offset;
 			float sin_path_offset = sinf(path_offset);
 			float cos_path_offset = cosf(path_offset);
-			float rx = arc_norm_x * cos_path_offset - arc_norm_z * sin_path_offset;
-			float rz = arc_norm_x * sin_path_offset + arc_norm_z * cos_path_offset;
-			local_position_x = rx * arc_radius * emitter.emitter_size.x;
-			local_position_z = rz * arc_radius * emitter.emitter_size.z;
+			local_position_x = (point.x * cos_path_offset - point.z * sin_path_offset) * emitter.emitter_size.x;
+			local_position_z = (point.x * sin_path_offset + point.z * cos_path_offset) * emitter.emitter_size.z;
 			local_position_y = point_y_scaled;
 		}
 
@@ -20633,17 +20619,10 @@ tfxINTERNAL void tfx__spawn_particle_path(tfx_stage_t &pm, tfx_spawn_work_entry_
 		}
 		else {
 			path_offset = tfx_RandomRangeZeroToMax(&random, arc_size) + arc_offset;
-			float length_squared = point.x * point.x + point.z * point.z;
-			float length = length_squared == 0.f ? 0.f : tfx__quake_sqrt(length_squared);
-			float radius = length_squared == 0.f ? 0.f : 1.f / length;
-			float norm_x = point.x * length;
-			float norm_z = point.z * length;
 			float sin_path_offset = sinf(path_offset);
 			float cos_path_offset = cosf(path_offset);
-			float rx = norm_x * cos_path_offset - norm_z * sin_path_offset;
-			float rz = norm_x * sin_path_offset + norm_z * cos_path_offset;
-			local_position_x = rx * radius * emitter_size.x;
-			local_position_z = rz * radius * emitter_size.z;
+			local_position_x = (point.x * cos_path_offset - point.z * sin_path_offset) * emitter_size.x;
+			local_position_z = (point.x * sin_path_offset + point.z * cos_path_offset) * emitter_size.z;
 			local_position_y = point.y * emitter_size.y;
 			if (properties.emission_direction == tfxPathGradient) {
 				//Rotate the gradient by the same arc offset that was applied to the position, then scale by the

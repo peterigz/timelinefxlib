@@ -9575,19 +9575,10 @@ struct tfx_apply_path_position {
 		tfxWideArray point_z;
 		tfx__wide_catmull_rom_spline_3d(&node_index, t.m, ctx.path->buffers.node_soa.x, ctx.path->buffers.node_soa.y, ctx.path->buffers.node_soa.z, &point_x.m, &ctx.position_y.m, &point_z.m);
 		if (ctx.path->settings.extrusion_type == tfxExtrusionArc) {
-			tfxWideFloat radius = tfxWideAdd(tfxWideMul(point_x.m, point_x.m), tfxWideMul(point_z.m, point_z.m));
-			tfxWideFloat length_mask = tfxWideGreater(radius, tfxWideSetZero);
-			//rsqrt(0) is infinite, so a point on the Y axis would make 0 * inf = NaN
-			radius = tfxWideAnd(length_mask, tfxWideMul(tfxWideRSqrt(radius), radius));
-			tfxWideArray angle;
-			tfxWideArray rx;
-			tfxWideArray rz;
-			angle.m = tfxWideAtan2(point_z.m, point_x.m);
-			angle.m = tfxWideAnd(length_mask, angle.m);
-			angle.m = tfxWideAdd(angle.m, ctx.path_offset);
-			tfxWideSinCos(angle.m, &rz.m, &rx.m);
-			ctx.position_x.m = tfxWideMul(rx.m, radius);
-			ctx.position_z.m = tfxWideMul(rz.m, radius);
+			tfxWideFloat sin_offset, cos_offset;
+			tfxWideSinCos(ctx.path_offset, &sin_offset, &cos_offset);
+			ctx.position_x.m = tfxWideSub(tfxWideMul(point_x.m, cos_offset), tfxWideMul(point_z.m, sin_offset));
+			ctx.position_z.m = tfxWideAdd(tfxWideMul(point_x.m, sin_offset), tfxWideMul(point_z.m, cos_offset));
 		} else {
 			ctx.position_x.m = tfxWideAdd(point_x.m, ctx.path_offset);
 			ctx.position_z.m = point_z.m;
