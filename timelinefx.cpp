@@ -20131,8 +20131,6 @@ tfxINTERNAL void tfx__spawn_particle_area(tfx_stage_t &pm, tfx_spawn_work_entry_
 	const bool clockwise = (shared_flags & tfxSharedEmitterPropertyFlags_grid_spawn_clockwise) != 0;
 
 	tfx_vec3_t half_emitter_size = emitter.emitter_size * .5f;
-	const float inverse_half_size_x = half_emitter_size.x != 0.f ? 1.f / half_emitter_size.x : 0.f;
-	const float inverse_half_size_z = half_emitter_size.z != 0.f ? 1.f / half_emitter_size.z : 0.f;
 	tfx_soa_buffer_t &particle_buffer = pm.particle_array_buffers[emitter.particles_index];
 	const tfxU32 capacity = particle_buffer.capacity;
 	tfxU32 index = entry->amount_to_spawn ? tfx__get_circular_index(&particle_buffer, entry->spawn_start_index) : 0;
