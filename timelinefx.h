@@ -303,7 +303,7 @@ typedef enum {
 	tfxEffect_global_life_index,
 	tfxEffect_global_amount_index,
 	tfxEffect_global_velocity_index,
-	tfxEffect_global_noise_index,
+	tfxEffect_global_force_index,
 	tfxEffect_global_width_index,
 	tfxEffect_global_height_index,
 	tfxEffect_global_weight_index,
@@ -1754,7 +1754,7 @@ typedef tfxU32 tfxSpawnLocationAddFlags;        //tfx_spawn_location_add_flag_bi
 typedef struct tfx_spawn_location_multipliers_s {
 	float particle_width;							//Default 1
 	float particle_height;							//Default 1 (ignored when global_uniform_size is set)
-	float velocity;									//Default 1 (base velocity only, not spawn impulse)
+	float velocity;									//Default 1 (scales both base velocity and spawn impulse)
 	float life;										//Default 1
 	float spin;										//Default 1
 	float intensity;								//Default 1 (spawn-time only)
@@ -3745,8 +3745,7 @@ Life: how long particles and ribbons spawned here last. A location that's counti
 expiring with a time worked out for you, has its countdown lengthened to cover a larger multiplier, but a smaller one never shortens it.
 Particle width and height: the base size of particles spawned here, and width is also the width of ribbons. If the effect is set to a uniform
 particle size then width scales both and height does nothing, as it does for the effect.
-Velocity, spin and weight: the base velocity, spin (all three axes) and weight of particles spawned here. Velocity never scales the
-emitter's spawn impulse, so it barely changes a burst that gets its speed from the impulse.
+Velocity, spin and weight: the base velocity (including spawn impulse), spin (all three axes) and weight of particles spawned here.
 Intensity: the intensity of particles spawned here.
 Splatter: the random offset given to particles and ribbons spawned here.
 * @param stage             A pointer to a tfx_stage_t where the effect is being managed
@@ -4123,7 +4122,7 @@ Set the velocity multiplier of an effect. Multiplies on top of the effect's own 
 stays until you change it. 1 is no change.
 * @param stage           A pointer to a tfx_stage_t where the effect is being managed
 * @param effect_id       The id of the effect, returned when you added it to the stage
-* @param velocity        The base velocity of particles spawned from now on. Spawn impulse isn't scaled.
+* @param velocity        The base velocity and spawn impulse of particles spawned from now on.
 */
 tfxAPI void tfx_SetEffectVelocityMultiplier(tfx_stage stage, tfxEffectID effect_id, float velocity);
 

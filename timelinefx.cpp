@@ -2234,7 +2234,7 @@ static const tfx_graph_default_t tfx__effect_graph_defaults[] = {
 	TFX_GRAPH_DEFAULT(tfxEffect_global_life_index, tfxGlobal_life, 1.f, tfxGlobalPercentPreset),
 	TFX_GRAPH_DEFAULT(tfxEffect_global_amount_index, tfxGlobal_amount, 1.f, tfxGlobalPercentPreset),
 	TFX_GRAPH_DEFAULT(tfxEffect_global_velocity_index, tfxGlobal_velocity, 1.f, tfxGlobalPercentPreset),
-	TFX_GRAPH_DEFAULT(tfxEffect_global_noise_index, tfxGlobal_noise, 1.f, tfxGlobalPercentPreset),
+	TFX_GRAPH_DEFAULT(tfxEffect_global_force_index, tfxGlobal_force, 1.f, tfxGlobalPercentPreset),
 	TFX_GRAPH_DEFAULT(tfxEffect_global_width_index, tfxGlobal_width, 1.f, tfxGlobalPercentPreset),
 	TFX_GRAPH_DEFAULT(tfxEffect_global_height_index, tfxGlobal_height, 1.f, tfxGlobalPercentPreset),
 	TFX_GRAPH_DEFAULT(tfxEffect_global_weight_index, tfxGlobal_weight, 1.f, tfxGlobalPercentPreset),
@@ -4828,7 +4828,8 @@ static const tfx_graph_name_entry_t tfx__graph_name_entries[] = {
 	TFX_GRAPH_NAME_GLOBAL("global_life", tfxEffect_global_life_index),
 	TFX_GRAPH_NAME_GLOBAL("global_amount", tfxEffect_global_amount_index),
 	TFX_GRAPH_NAME_GLOBAL("global_velocity", tfxEffect_global_velocity_index),
-	TFX_GRAPH_NAME_GLOBAL("global_noise", tfxEffect_global_noise_index),
+	TFX_GRAPH_NAME_GLOBAL("global_force", tfxEffect_global_force_index),
+	TFX_GRAPH_NAME_GLOBAL("global_noise", tfxEffect_global_force_index),
 	TFX_GRAPH_NAME_GLOBAL("global_width", tfxEffect_global_width_index),
 	TFX_GRAPH_NAME_GLOBAL("global_height", tfxEffect_global_height_index),
 	TFX_GRAPH_NAME_GLOBAL("global_weight", tfxEffect_global_weight_index),
@@ -5739,7 +5740,7 @@ tfxINTERNAL void tfx__migrate_legacy_noise_to_force(tfx_effect_descriptor emitte
 	tfx_force_t *force = tfx__add_emitter_force(emitter, tfxForceNoise);
 	if (!force) return;
 	force->noise.algorithm = algorithm;
-	//A strength of 1 over the unbounded radius of 0 is the global_noise x velocity_turbulance field the emitter
+	//A strength of 1 over the unbounded radius of 0 is the global_force x velocity_turbulance field the emitter
 	//already had, because the effect's global scalar is folded into strength at setup.
 	force->strength = 1.f;
 }
@@ -12072,7 +12073,6 @@ void tfx__simulate_emitter_control(tfx_stage pm, tfxU32 index, bool is_recording
 	tfx_vector_t<tfx_instance_t> *sprite_instances = !is_recording ? &pm->instance_buffer : &pm->instance_buffer_for_recording[pm->current_sprite_buffer][emitter.layer];
 	const tfx_effect_state_t &parent_effect = pm->effects[emitter.parent_index];
 	const float global_stretch = parent_effect.stretch;
-	const float global_noise = parent_effect.noise;
 	const float global_intensity = parent_effect.spawn_controls.intensity;
 	const float effect_hue = tfx__emitter_effect_hue(pm, emitter.parent_index, emitter.state_properties.shared_flags);
 	tfxU32 running_sprite_index = 0;
@@ -12121,7 +12121,6 @@ void tfx__simulate_emitter_control(tfx_stage pm, tfxU32 index, bool is_recording
 		//If there was a start_diff in the first batch then that needs to be carried over to subsequent batches to ensure all sprites are updated.
 		work_entry.running_sprite_offset = running_sprite_index;
 		work_entry.global_stretch = global_stretch;
-		work_entry.global_noise = global_noise;
 		work_entry.global_intensity = global_intensity;
 		work_entry.effect_hue = effect_hue;
 		//Take in to account start_diff when updating the particles_to_udpate and running_sprite_index
@@ -13432,7 +13431,7 @@ tfxINTERNAL void tfx__setup_anisotropic_noise(tfx_control_work_entry_t *work_ent
 //Unlike the other position dependent types a noise field has a perfectly good unbounded form, so a radius of zero means
 //"everywhere" rather than "nothing". Only a bounded field needs an origin to measure from or a profile to fade by.
 void tfx__resolve_noise_force(const tfx_force_t *force, tfx_particle_emitter_state_t *emitter, tfx_effect_state_t *parent_effect, tfx_quaternion_t *inverse_emitter_rotation, bool to_local_space, float overall_scale, tfx_resolved_noise_force_t *resolved_noise) {
-	resolved_noise->strength = force->strength * parent_effect->noise;
+	resolved_noise->strength = force->strength * parent_effect->force;
 	resolved_noise->falloff_distance = 0.f;
 	resolved_noise->origin = { 0.f, 0.f, 0.f };
 	resolved_noise->profile_graph = nullptr;
@@ -13716,7 +13715,7 @@ void tfx_setup_forces_policy::apply(tfx_control_work_entry_t *work_entry, tfx_po
 		//emitter space let a force be carried around by whatever it is attached to.
 		tfx_force_space_t space;
 		tfx__get_force_space(&pm, emitter, work_entry->overall_scale, &space);
-		float global_force_scalar = parent_effect->noise;
+		float global_force_scalar = parent_effect->force;
 
 		//Wind is position independent, so the whole wind group collapses to one vector and only reaches resolved_forces
 		//when some user spawn locations haven't reached its delay. The position dependent types cannot collapse, so they
@@ -13852,7 +13851,6 @@ void tfx_setup_forces_policy::apply(tfx_control_work_entry_t *work_entry, tfx_po
 								ctx.flags |= tfx__graph_has_bezier_curves(ctx.motion_randomness_graph) ? tfx_ctx_policy_flag_motion_randomness_is_bezier_graph : 0;
 								ctx.flags |= tfx__graph_can_oscillate(ctx.motion_randomness_graph) ? tfx_ctx_policy_flag_motion_randomness_has_oscillator : 0;
 							}
-							ctx.global_noise = tfxWideSetSingle(work_entry->global_noise);
 							tfx__setup_anisotropic_noise(work_entry, ctx);
 							resolved_count++;
 							break;
@@ -17266,25 +17264,26 @@ tfxINTERNAL tfxU32 tfx__bitmap_point_count(tfx_library library, tfxSharedEmitter
 
 //The amount a single emitter with match_amount_to_grid_points spawns so that every grid point gets one particle
 tfxINTERNAL float tfx__grid_points_spawn_amount(tfx_library library, const tfx_common_state_properties_t &state_properties, const tfx_shared_properties_t *shared_properties, float spawn_quantity) {
-	float x = tfxMax(shared_properties->grid_points.x, 1.f);
-	float y = tfxMax(shared_properties->grid_points.y, 1.f);
-	float z = tfxMax(shared_properties->grid_points.z, 1.f);
+	const tfxU32 grid_points[3] = {
+		(tfxU32)tfx__Max(shared_properties->grid_points.x, 1.f),
+		(tfxU32)tfx__Max(shared_properties->grid_points.y, 1.f),
+		(tfxU32)tfx__Max(shared_properties->grid_points.z, 1.f)
+	};
 	switch (shared_properties->emission_type) {
 	case tfx_emission_type::tfxArea:
-		if (state_properties.shared_flags & tfxSharedEmitterPropertyFlags_fill_area) {
-			return x * y * z;
-		}
-		else if (state_properties.property_flags & tfxEmitterPropertyFlags_area_open_ends) {
-			return x * z * 2 + y * z * 2 - 4 * z;
-		}
-		return x * z * 2 + (y - 2) * (x * 2 + z * 2 - 4);
 	case tfx_emission_type::tfxCylinder:
-		return x * y;
 	case tfx_emission_type::tfxEllipse:
 	case tfx_emission_type::tfxDisc:
-		return x;
-	case tfx_emission_type::tfxLine:
-		return y;
+	case tfx_emission_type::tfxLine: {
+		tfxGPUSpawnBlockFlags flags = tfxGPUSpawnBlockFlags_none;
+		if (state_properties.shared_flags & tfxSharedEmitterPropertyFlags_fill_area) {
+			flags |= tfxGPUSpawnBlockFlags_fill_area;
+		}
+		if (state_properties.property_flags & tfxEmitterPropertyFlags_area_open_ends) {
+			flags |= tfxGPUSpawnBlockFlags_open_ends;
+		}
+		return (float)tfx__grid_march_length(shared_properties->emission_type, flags, grid_points);
+	}
 	case tfx_emission_type::tfxIcosphere:
 		//The subdivision level the spawner uses, where 0 is a level
 		return (float)tfx__icosphere_point_count((tfxU32)shared_properties->grid_points.x);
@@ -18481,8 +18480,9 @@ tfxINTERNAL void tfx__spawn_particle_user_location_tweaks(tfx_stage_t &pm, tfx_s
 	const bool spin_pitch_and_yaw = (emitter.state_flags & tfxEmitterStateFlags_can_spin_pitch_and_yaw) != 0;
 	const float spawn_impulse = entry->properties->spawn_impulse;
 	const float spawn_impulse_variation = entry->properties->spawn_impulse_variation;
-	//The micro update launched along the normal before the location turned it
-	const bool relaunch_impulse = spawn_impulse != 0.f || spawn_impulse_variation != 0.f;
+	//The micro update launched along the normal before the location turned or scaled velocity
+	const bool is_trajectory_path_or_line = (emitter.state_properties.control_profile & tfxEmitterControlProfile_trajectory) && (entry->emission_type == tfxPath || entry->emission_type == tfxLine);
+	const bool relaunch_impulse = !is_trajectory_path_or_line && (spawn_impulse != 0.f || spawn_impulse_variation != 0.f);
 
 	tfx_particle_soa_t &bank = *entry->particle_data;
 	//Matches how the effect's own particle height multiplier is applied in tfx__spawn_particle_size
@@ -18557,14 +18557,14 @@ tfxINTERNAL void tfx__spawn_particle_user_location_tweaks(tfx_stage_t &pm, tfx_s
 				tfx_vec3_t normal = tfx__unpack10bit_unsigned(bank.velocity_normal[index]);
 				normal = tfx__rotate_vector_quaternion(&rotation, normal);
 				bank.velocity_normal[index] = tfx__pack10bit_unsigned(&normal);
-				if (relaunch_impulse) {
-					//The same draw and packed normal as the micro update and tfx_apply_velocity's relaunch
-					const float impulse = spawn_impulse + tfx__white_unit(bank.uid[index], tfxSPAWN_IMPULSE_HASH_AXIS) * spawn_impulse_variation;
-					const tfx_vec3_t launch_normal = tfx__unpack10bit_unsigned(bank.velocity_normal[index]);
-					bank.velocity_x[index] = impulse * launch_normal.x;
-					bank.velocity_y[index] = impulse * launch_normal.y;
-					bank.velocity_z[index] = impulse * launch_normal.z;
-				}
+			}
+			if (relaunch_impulse && (rotate_run || scale_velocity)) {
+				//The same draw and packed normal as the micro update and tfx_apply_velocity's relaunch
+				const float impulse = (spawn_impulse + tfx__white_unit(bank.uid[index], tfxSPAWN_IMPULSE_HASH_AXIS) * spawn_impulse_variation) * bank.base_velocity[index];
+				const tfx_vec3_t launch_normal = tfx__unpack10bit_unsigned(bank.velocity_normal[index]);
+				bank.velocity_x[index] = impulse * launch_normal.x;
+				bank.velocity_y[index] = impulse * launch_normal.y;
+				bank.velocity_z[index] = impulse * launch_normal.z;
 			}
 			if (rotate_angle_run) {
 				if (spin_pitch_and_yaw) {
@@ -19326,13 +19326,6 @@ void tfx__generate_gpu_spawn(const tfx_gpu_spawn_block_t *block, const tfx_gpu_s
 	}
 	const tfxU32 velocity_normal = tfx__pack10bit_unsigned(&direction);
 
-	tfx_vec3_t velocity(0.f, 0.f, 0.f);
-	if (block->spawn_impulse != 0.f || block->spawn_impulse_variation != 0.f) {
-		//The axis tfx_apply_velocity relaunches a looping single on, and the packed normal it relaunches along
-		const float impulse = block->spawn_impulse + tfx__white_unit(uid, tfxSPAWN_IMPULSE_HASH_AXIS) * block->spawn_impulse_variation;
-		velocity = tfx__unpack10bit_unsigned(velocity_normal) * impulse;
-	}
-
 	float base_weight = 0.f;
 	if (block->weight) {
 		base_weight = block->weight;
@@ -19395,6 +19388,13 @@ void tfx__generate_gpu_spawn(const tfx_gpu_spawn_block_t *block, const tfx_gpu_s
 		if (flags & tfxGPUSpawnBlockFlags_noise_offsets) {
 			noise_offset += multipliers->noise_offset;
 		}
+	}
+
+	tfx_vec3_t velocity(0.f, 0.f, 0.f);
+	if (block->spawn_impulse != 0.f || block->spawn_impulse_variation != 0.f) {
+		//The axis tfx_apply_velocity relaunches a looping single on, and the packed normal it relaunches along
+		const float impulse = (block->spawn_impulse + tfx__white_unit(uid, tfxSPAWN_IMPULSE_HASH_AXIS) * block->spawn_impulse_variation) * base_velocity;
+		velocity = tfx__unpack10bit_unsigned(velocity_normal) * impulse;
 	}
 
 	*image_frame = flags & tfxGPUSpawnBlockFlags_random_start_frame ? tfx__hash_unit(uid, tfxSpawnHashAxis_start_frame) * block->animation_frames : block->start_frame;
@@ -21320,6 +21320,7 @@ tfxINTERNAL void tfx__spawn_particle_micro_update(tfx_stage_t &pm, tfx_spawn_wor
 	const float spawn_impulse = entry->properties->spawn_impulse;
 	const float spawn_impulse_variation = entry->properties->spawn_impulse_variation;
 	const bool has_spawn_impulse = spawn_impulse != 0.f || spawn_impulse_variation != 0.f;
+	const bool is_trajectory_path_or_line = (emitter.state_properties.control_profile & tfxEmitterControlProfile_trajectory) && (emission_type == tfxPath || emission_type == tfxLine);
 	//The shapes that write their own normal: path and spawn on ribbon gradients, and an unfilled area's faces. Anything else would read
 	//whatever normal the bank slot last held, so Path Gradient on another shape and Surface on a filled area are taken as Specified
 	const bool spawner_wrote_normal = (emission_direction == tfxPathGradient && (emission_type == tfxPath || emission_type == tfxSpawnOnRibbon))
@@ -21480,7 +21481,8 @@ tfxINTERNAL void tfx__spawn_particle_micro_update(tfx_stage_t &pm, tfx_spawn_wor
 			//relaunched at the exact same speed when it loops, without storing a magnitude per particle.
 			//draw is -1 to 1 so the variation is applied either side of the spawn impulse
 			const float draw = tfx__white_unit(entry->particle_data->uid[index], tfxSPAWN_IMPULSE_HASH_AXIS);
-			const float impulse = spawn_impulse + draw * spawn_impulse_variation;
+			const float velocity_scale = is_trajectory_path_or_line ? entry->parent_spawn_controls->velocity : entry->particle_data->base_velocity[index];
+			const float impulse = (spawn_impulse + draw * spawn_impulse_variation) * velocity_scale;
 			tfx_vec3_t launch_normal = tfx__unpack10bit_unsigned(velocity_normal_packed);
 			velocity_x = impulse * launch_normal.x;
 			velocity_y = impulse * launch_normal.y;
@@ -21720,7 +21722,7 @@ void tfx__update_effect_state(tfx_stage pm, tfxU32 index) {
 	tfx_vec3_t &local_rotations = pm->effects[index].local_rotations;
 	tfx_vec3_t &emitter_size = pm->effects[index].emitter_size;
 	float &overall_scale = pm->effects[index].overall_scale;
-	float &noise = pm->effects[index].noise;
+	float &force = pm->effects[index].force;
 	tfxEffectStateFlags &state_flags = pm->effects[index].state_flags;
 
 	tfx_graph_list_t &graph_list = library->graphs[graph_list_index];
@@ -21740,7 +21742,7 @@ void tfx__update_effect_state(tfx_stage pm, tfxU32 index) {
 	spawn_controls.splatter *= spawn_multipliers.splatter;
 	spawn_controls.weight *= spawn_multipliers.weight;
 	pm->effects[index].hue = tfx__sample_multi_node_graph(&graph_list.graphs[tfxEffect_global_hue_index], age, oscillator_time) * (1.f / 360.f) + pm->effects[index].hue_offset;
-	noise = tfx__sample_multi_node_graph(&graph_list.graphs[tfxEffect_global_noise_index], age, oscillator_time);
+	force = tfx__sample_multi_node_graph(&graph_list.graphs[tfxEffect_global_force_index], age, oscillator_time);
 	if (!(state_flags & tfxEffectStateFlags_override_width_multiplier)) {
 		emitter_size.x = tfx__sample_multi_node_graph(&graph_list.graphs[tfxEffect_global_emitter_width_index], age, oscillator_time);
 	}
@@ -21839,6 +21841,22 @@ tfxINTERNAL float tfx__peak_graph_sum(tfx_graph_t *base, tfx_graph_t *variation,
 	return tfx__Max(peak, tfx__sample_graph_sum(base, variation, global, last_frame));
 }
 
+tfxINTERNAL float tfx__peak_graph_with_global(tfx_graph_t *base, tfx_graph_t *variation, tfx_graph_t *global) {
+	float last_frame = tfx__Max(tfx__get_graph_last_frame(base, 60.f), tfx__get_graph_last_frame(variation, 60.f));
+	if (global) {
+		//The global graph can still raise the value after the emitter's own graphs end
+		last_frame = tfx__Max(last_frame, tfx__get_graph_last_frame(global, 60.f));
+	}
+	if (last_frame > 0.f) {
+		return tfx__peak_graph_sum(base, variation, global, last_frame);
+	}
+	float value = tfx__get_graph_first_value(base) + tfx__get_graph_first_value(variation);
+	if (global) {
+		value *= tfx__get_graph_max_value(global);
+	}
+	return value;
+}
+
 //The longest life the emitter gives, with every graph node sampled exactly: the CPU head bump drops particles at this age without testing their life
 tfxINTERNAL float tfx__get_max_life(tfx_effect_descriptor emitter) {
 	tfx_graph_list_t &graph_list = emitter->library->graphs[emitter->state_properties.graph_list_index];
@@ -21846,20 +21864,7 @@ tfxINTERNAL float tfx__get_max_life(tfx_effect_descriptor emitter) {
 	tfx_graph_t *life = &graph_list.graphs[is_ribbon ? (tfxU32)tfxRibbon_base_life_index : (tfxU32)tfxEmitter_base_life_index];
 	tfx_graph_t *life_variation = &graph_list.graphs[is_ribbon ? (tfxU32)tfxRibbon_variation_life_index : (tfxU32)tfxEmitter_variation_life_index];
 	tfx_graph_t *global_life = emitter->parent ? &emitter->parent->library->graphs[emitter->parent->state_properties.graph_list_index].graphs[tfxEffect_global_life_index] : nullptr;
-	float last_frame = tfx__Max(tfx__get_graph_last_frame(life, 60.f), tfx__get_graph_last_frame(life_variation, 60.f));
-	float max_life;
-	if (last_frame > 0.f) {
-		//The global graph can still raise the life after the emitter's own graphs end
-		if (global_life) {
-			last_frame = tfx__Max(last_frame, tfx__get_graph_last_frame(global_life, 60.f));
-		}
-		max_life = tfx__peak_graph_sum(life, life_variation, global_life, last_frame);
-	} else {
-		max_life = tfx__get_graph_first_value(life) + tfx__get_graph_first_value(life_variation);
-		if (global_life) {
-			max_life *= tfx__get_graph_max_value(global_life);
-		}
-	}
+	float max_life = tfx__peak_graph_with_global(life, life_variation, global_life);
 	//Both scale each particle's life by the factor graph, sampled at its source particle's or ribbon's age
 	const tfx_emission_type emission_type = tfx__get_shared_emitter_properties(emitter)->emission_type;
 	if (!is_ribbon && (emission_type == tfxOtherEmitter || emission_type == tfxSpawnOnRibbon)) {
@@ -21903,16 +21908,8 @@ tfxINTERNAL tfxU32 tfx__estimate_particles_in_flight(tfx_effect_descriptor child
 	//Scan across the emitter's age to find the peak spawn rate, accounting for
 	//amount variation and the parent effect's global amount multiplier.
 	tfx_graph_t *amount_variation_graph = &child->library->graphs[child->state_properties.graph_list_index].graphs[is_ribbon ? (tfxU32)tfxRibbon_variation_amount_index : (tfxU32)tfxEmitter_variation_amount_index];
-	float amount_last_frame = tfx__get_graph_last_frame(amount_graph, 60.f);
-	float variation_last_frame = tfx__get_graph_last_frame(amount_variation_graph, 60.f);
-	float max_amount_per_sec = 0.f;
-	float last_frame = fmaxf(amount_last_frame, variation_last_frame);
-	if (last_frame > 0) {
-		tfx_graph_t *global_amount_graph = child->parent ? &child->parent->library->graphs[child->parent->state_properties.graph_list_index].graphs[tfxEffect_global_amount_index] : nullptr;
-		max_amount_per_sec = tfx__peak_graph_sum(amount_graph, amount_variation_graph, global_amount_graph, last_frame);
-	} else {
-		max_amount_per_sec = tfx__get_graph_first_value(amount_graph) + tfx__get_graph_first_value(amount_variation_graph);
-	}
+	tfx_graph_t *global_amount_graph = child->parent ? &child->parent->library->graphs[child->parent->state_properties.graph_list_index].graphs[tfxEffect_global_amount_index] : nullptr;
+	float max_amount_per_sec = tfx__peak_graph_with_global(amount_graph, amount_variation_graph, global_amount_graph);
 	max_amount_per_sec *= tfx__max_spawn_ratio_scale(child, shared_properties->emission_type) * source_particles;
 	if (!is_ribbon && shared_properties->emission_type != tfxOtherEmitter && !spawns_on_ribbon) {
 		//Distance spawns skip the spawn ratio, and with no limit there's nothing to count, which sanitize stops a GPU emitter having
@@ -22345,7 +22342,7 @@ tfxINTERNAL void tfx__pack_gpu_force_rows(tfx_stage pm, tfx_particle_emitter_sta
 	tfx_effect_state_t *parent_effect = &pm->effects[emitter.parent_index];
 	tfx_force_space_t space;
 	tfx__get_force_space(pm, &emitter, parent_effect->overall_scale, &space);
-	const float global_force_scalar = parent_effect->noise;
+	const float global_force_scalar = parent_effect->force;
 
 	const tfx_emission_type emission_type = emitter.library->shared_properties[emitter.state_properties.shared_index].emission_type;
 	const bool has_force_locations = tfx__force_frame_user_spawn_locations(pm, emitter, emission_type) != nullptr;

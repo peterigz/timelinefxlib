@@ -3143,12 +3143,6 @@ tfx_generated_spawn tfx_generate_spawn(tfx_gpu_spawn_block_a block_a, tfx_gpu_sp
 	}
 	spawn.velocity_normal = tfx_pack10bit_unsigned(direction);
 
-	spawn.velocity = float3(0.0, 0.0, 0.0);
-	if (block_c.spawn_impulse != 0.0 || block_c.spawn_impulse_variation != 0.0) {
-		const float impulse = block_c.spawn_impulse + tfx_white_unit(uid, tfx_spawn_impulse_hash_axis) * block_c.spawn_impulse_variation;
-		spawn.velocity = tfx_unpack10bit(spawn.velocity_normal) * impulse;
-	}
-
 	spawn.base_weight = 0.0;
 	if (block_b.weight != 0.0) {
 		spawn.base_weight = block_b.weight;
@@ -3208,6 +3202,12 @@ tfx_generated_spawn tfx_generate_spawn(tfx_gpu_spawn_block_a block_a, tfx_gpu_sp
 		if ((flags & tfx_spawn_noise_offsets) != 0) {
 			spawn.noise_offset += multipliers.noise_offset;
 		}
+	}
+
+	spawn.velocity = float3(0.0, 0.0, 0.0);
+	if (block_c.spawn_impulse != 0.0 || block_c.spawn_impulse_variation != 0.0) {
+		const float impulse = (block_c.spawn_impulse + tfx_white_unit(uid, tfx_spawn_impulse_hash_axis) * block_c.spawn_impulse_variation) * spawn.base_velocity;
+		spawn.velocity = tfx_unpack10bit(spawn.velocity_normal) * impulse;
 	}
 
 	spawn.image_frame = (flags & tfx_spawn_random_start_frame) != 0 ? tfx_hash_unit(uid, tfx_spawn_axis_start_frame) * block_b.animation_frames : block_c.start_frame;

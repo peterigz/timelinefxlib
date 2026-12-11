@@ -2369,7 +2369,7 @@ typedef enum {
 	tfxGlobal_life,
 	tfxGlobal_amount,
 	tfxGlobal_velocity,
-	tfxGlobal_noise,
+	tfxGlobal_force,
 	tfxGlobal_width,
 	tfxGlobal_height,
 	tfxGlobal_weight,
@@ -5652,7 +5652,7 @@ typedef struct TFX_ALIGN_AFFIX(16) tfx_effect_state_s {
 	float amount_multiplier;						//tfx_SetEffectAmountMultiplier, 1 is no change, 0 holds spawning without expiring
 	tfx_vec3_t emitter_size;
 	float stretch;
-	float noise;
+	float force;
 	float overall_scale;
 	float noise_base_offset;
 	float hue;							//Turns this update, the global hue graph plus hue_offset
@@ -6489,7 +6489,6 @@ typedef struct tfx_control_work_entry_s {
 	float overall_scale;
 	float global_stretch;
 	float global_intensity;
-	float global_noise;
 	float effect_hue;					//Turns, 0 for an emitter excluded from global hue
 }tfx_control_work_entry_t;
 
@@ -8419,7 +8418,6 @@ struct tfx_position_policy_context {
 	tfxWideFloat lookup_velocity_turbulance;
 	tfxWideFloat lookup_noise_resolution;
 	tfxWideFloat node_count;
-	tfxWideFloat global_noise;
 	tfxWideFloat emitter_width, emitter_height, emitter_depth;
 	tfxWideFloat emitter_offset_x, emitter_offset_y, emitter_offset_z;
 	tfxWideFloat path_position;
@@ -9104,7 +9102,7 @@ tfxINTERNAL inline void tfx__wide_apply_noise_simplex_force(const tfx_force_reso
 	tfxWideFloat noise_z = tfx__wide_simplex_noise_3d(x, y, z_offset);
 	tfx__wide_normalise_vec3(noise_x, noise_y, noise_z);
 
-	//strength already carries the effect's global noise scalar, folded in at setup.
+	//strength already carries the effect's global force scalar, folded in at setup.
 	tfxWideFloat amplitude = tfxWideMul(force->strength, ctx.lookup_velocity_turbulance);
 	tfx__wide_finish_noise_force<at_locations>(force, bank, index, ctx, frame, amplitude, noise_x, noise_y, noise_z);
 }
@@ -9144,7 +9142,7 @@ tfxINTERNAL inline void tfx__wide_apply_noise_curl_force(const tfx_force_resolve
 	tfxWideFloat noise_y = tfxWideMul(tfxWideSub(dpsi1_dz, dpsi3_dx), curl_scale);
 	tfxWideFloat noise_z = tfxWideMul(tfxWideSub(dpsi2_dx, dpsi1_dy), curl_scale);
 
-	//strength already carries the effect's global noise scalar, folded in at setup.
+	//strength already carries the effect's global force scalar, folded in at setup.
 	tfxWideFloat amplitude = tfxWideMul(force->strength, ctx.lookup_velocity_turbulance);
 	tfx__wide_finish_noise_force<at_locations>(force, bank, index, ctx, frame, amplitude, noise_x, noise_y, noise_z);
 }
@@ -9158,7 +9156,7 @@ tfxINTERNAL inline void tfx__wide_apply_noise_value_force(const tfx_force_resolv
 	tfx__wide_value_noise_3d(x, y, z, noise_x, noise_y, noise_z);
 	tfx__wide_normalise_vec3(noise_x, noise_y, noise_z);
 
-	//strength already carries the effect's global noise scalar, folded in at setup.
+	//strength already carries the effect's global force scalar, folded in at setup.
 	tfxWideFloat amplitude = tfxWideMul(force->strength, ctx.lookup_velocity_turbulance);
 	tfx__wide_finish_noise_force<at_locations>(force, bank, index, ctx, frame, amplitude, noise_x, noise_y, noise_z);
 }
@@ -9174,7 +9172,7 @@ tfxINTERNAL inline void tfx__wide_apply_white_noise_force(const tfx_force_resolv
 	if (ctx.flags & tfx_ctx_policy_flag_motion_randomness_has_oscillator) {
 		lookup_motion_randomness = tfxOSCILLATOR_WIDE_APPLY(lookup_motion_randomness, motion_randomness_time, ctx.motion_randomness_graph->wide_oscillator);
 	}
-	//The effect's global noise scalar is already folded into force->strength at setup.
+	//The effect's global force scalar is already folded into force->strength at setup.
 	const tfxWideFloat influence = tfxWideMul(ctx.motion_randomness_base, lookup_motion_randomness);
 
 	const tfxWideFloat inv_period_scale = tfxWideSetSingle(1.f / (250.f * 300.f));      //resolution 300 -> 250ms bucket
@@ -9465,7 +9463,8 @@ struct tfx_apply_velocity {
 		if (ctx.flags & tfx_ctx_policy_flag_spawn_impulse_on_loop) {
 			//Handle the impulse adding back to velocity after the age loops back to 0
 			tfxWideFloat draw = tfx__wide_white_unit(particle_uid, tfxWideSetSinglei(tfxSPAWN_IMPULSE_HASH_AXIS));
-			tfxWideFloat impulse = tfxWideAdd(ctx.spawn_impulse, tfxWideMul(draw, ctx.spawn_impulse_variation));
+			tfxWideFloat base_velocity = tfxWideLoad(&bank.base_velocity[index]);
+			tfxWideFloat impulse = tfxWideMul(tfxWideAdd(ctx.spawn_impulse, tfxWideMul(draw, ctx.spawn_impulse_variation)), base_velocity);
 			tfxWideFloat relaunched = tfxWideEquals(age, tfxWideSetZero);
 			previous_velocity_x = tfxWideOr(tfxWideAnd(relaunched, tfxWideMul(normal_x, impulse)), tfxWideAndNot(relaunched, previous_velocity_x));
 			previous_velocity_y = tfxWideOr(tfxWideAnd(relaunched, tfxWideMul(normal_y, impulse)), tfxWideAndNot(relaunched, previous_velocity_y));

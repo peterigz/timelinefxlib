@@ -61,9 +61,8 @@ with a tip the first time.
 In tight per-entity loops that update several multipliers per location, fill `tfx_CreateSpawnLocationMultipliers()` and call
 `tfx_SetSpawnLocationMultipliers(stage, location, &multipliers)` to push all 12 fields in one lookup (remembering to preserve
 any per-location `noise_offset` in the struct).
-The velocity multiplier scales base velocity, never the emitter's spawn impulse, so an impulse-driven burst barely
-changes with it. That's true on the CPU and the GPU alike, and of `tfx_SetEffectVelocityMultiplier` too. Size and
-life multipliers are a better way to make one burst look different from the next.
+The velocity multiplier scales both base velocity and the emitter's spawn impulse, on the CPU and the GPU alike, as does
+`tfx_SetEffectVelocityMultiplier`.
 
 Hue is effect-wide (`tfx_SetEffectHue`), not per spawn location. If a shared fleet effect needs a small fixed set of
 color variants (for example fire, ice and poison projectiles), create one `tfx_CreateEffectTemplate` per variant and
