@@ -19202,7 +19202,7 @@ tfxINTERNAL tfx_vec3_t tfx__generate_shape_offset(const tfx_gpu_spawn_block_t *b
 		//cos(phi) uniform in the polar band keeps the surface evenly covered, and cbrt the volume
 		const float theta = unit_u * tfxPI2;
 		const float cos_phi = block->arc_size + unit_v * (block->arc_offset - block->arc_size);
-		const float radius = fill_area ? powf(unit_w, 1.f / 3.f) : 1.f;
+		const float radius = fill_area ? cbrtf(unit_w) : 1.f;
 		const float sin_phi = sqrtf(tfx__Max(0.f, 1.f - cos_phi * cos_phi));
 		return tfx_vec3_t(half_size.x * radius * sin_phi * cosf(theta), half_size.y * radius * cos_phi, half_size.z * radius * sin_phi * sinf(theta));
 	}
@@ -20135,6 +20135,8 @@ tfxINTERNAL void tfx__spawn_particle_area(tfx_stage_t &pm, tfx_spawn_work_entry_
 	const bool clockwise = (shared_flags & tfxSharedEmitterPropertyFlags_grid_spawn_clockwise) != 0;
 
 	tfx_vec3_t half_emitter_size = emitter.emitter_size * .5f;
+	const float inverse_half_size_x = half_emitter_size.x != 0.f ? 1.f / half_emitter_size.x : 0.f;
+	const float inverse_half_size_z = half_emitter_size.z != 0.f ? 1.f / half_emitter_size.z : 0.f;
 	tfx_soa_buffer_t &particle_buffer = pm.particle_array_buffers[emitter.particles_index];
 	const tfxU32 capacity = particle_buffer.capacity;
 	tfxU32 index = entry->amount_to_spawn ? tfx__get_circular_index(&particle_buffer, entry->spawn_start_index) : 0;
@@ -20265,11 +20267,11 @@ tfxINTERNAL void tfx__spawn_particle_ellipsoid(tfx_stage_t &pm, tfx_spawn_work_e
 			if (unit_radius >= 1.f) unit_radius -= 1.f;
 			theta = unit_theta * tfxPI2;
 			cos_phi = dome_cosine_lower + unit_phi * (dome_cosine_upper - dome_cosine_lower);
-			radius = fill_area ? powf(unit_radius, 1.f / 3.f) : 1.f;
+			radius = fill_area ? cbrtf(unit_radius) : 1.f;
 		} else {
 			theta = tfx_RandomRangeZeroToMax(&random, tfxPI2);
 			cos_phi = tfx_RandomRangeFromTo(&random, dome_cosine_lower, dome_cosine_upper);
-			radius = fill_area ? powf(tfx_RandomRangeZeroToMax(&random, 1.f), 1.f / 3.f) : 1.f;
+			radius = fill_area ? cbrtf(tfx_RandomRangeZeroToMax(&random, 1.f)) : 1.f;
 		}
 		float sin_phi = sqrtf(tfx__Max(0.f, 1.f - cos_phi * cos_phi));
 		float sin_theta = sinf(theta);
@@ -20842,7 +20844,7 @@ tfxINTERNAL tfx_vec3_t tfx__ribbon_spawn_shape_offset(const tfx_ribbon_spawn_sha
 		float theta = tfx_RandomRangeZeroToMax(random, tfxPI2);
 		float cos_phi = tfx_RandomRangeFromTo(random, shape.dome_cosine_lower, shape.dome_cosine_upper);
 		//cbrt gives an even spread through the volume
-		float radius = shape.fill_area ? powf(tfx_RandomRangeZeroToMax(random, 1.f), 1.f / 3.f) : 1.f;
+		float radius = shape.fill_area ? cbrtf(tfx_RandomRangeZeroToMax(random, 1.f)) : 1.f;
 		float sin_phi = sqrtf(tfx__Max(0.f, 1.f - cos_phi * cos_phi));
 		tfx_vec3_t unit_direction = { sin_phi * cosf(theta), cos_phi, sin_phi * sinf(theta) };
 		//The ellipsoid gradient scaled by the product of the half sizes, so a flat axis doesn't divide by zero
@@ -21039,13 +21041,14 @@ void tfx__spawn_static_ribbons(tfx_stage_t &pm, tfx_ribbon_work_entry_t *entry, 
 				ribbon.position += relative_ribbons ? offset : tfx__rotate_vector_quaternion(&spawn_rotation, offset);
 			}
 			if (splatter) {
+				const float splatter_squared = splatter * splatter;
 				tfx_vec3_t splat = {
 					tfx_RandomRangeFromTo(&random, -splatter, splatter),
 					tfx_RandomRangeFromTo(&random, -splatter, splatter),
 					tfx_RandomRangeFromTo(&random, -splatter, splatter)
 				};
 
-				while (powf(splat.x / splatter, 2.f) + powf(splat.y / splatter, 2.f) + powf(splat.z / splatter, 2.f) > 1.f) {
+				while (splat.x * splat.x + splat.y * splat.y + splat.z * splat.z > splatter_squared) {
 					splat.x = tfx_RandomRangeFromTo(&random, -splatter, splatter);
 					splat.y = tfx_RandomRangeFromTo(&random, -splatter, splatter);
 					splat.z = tfx_RandomRangeFromTo(&random, -splatter, splatter);
@@ -21120,6 +21123,8 @@ tfxINTERNAL void tfx__spawn_particle_cylinder(tfx_stage_t &pm, tfx_spawn_work_en
 	const float grid_segment_size_x = arc_size / tfxMax(grid_points.x, 1.f);
 	const float grid_segment_size_y = emitter.emitter_size.y / tfxMax(grid_points.y - 1.f, 1.f);
 	tfx_vec3_t half_emitter_size = emitter.emitter_size * .5f;
+	const float inverse_half_size_x = half_emitter_size.x != 0.f ? 1.f / half_emitter_size.x : 0.f;
+	const float inverse_half_size_z = half_emitter_size.z != 0.f ? 1.f / half_emitter_size.z : 0.f;
 	tfx_soa_buffer_t &particle_buffer = pm.particle_array_buffers[emitter.particles_index];
 	const tfxU32 capacity = particle_buffer.capacity;
 	tfxU32 index = entry->amount_to_spawn ? tfx__get_circular_index(&particle_buffer, entry->spawn_start_index) : 0;
@@ -21183,9 +21188,13 @@ tfxINTERNAL void tfx__spawn_particle_cylinder(tfx_stage_t &pm, tfx_spawn_work_en
 			local_position_y = tfx_RandomRangeFromTo(&random, 0.f, emitter.emitter_size.y);
 			local_position_z = tfx_RandomRangeFromTo(&random, 0.f, emitter.emitter_size.z);
 
-			while ((powf(local_position_x - half_emitter_size.x, 2) / powf(half_emitter_size.x, 2)) + (powf(local_position_z - half_emitter_size.z, 2) / powf(half_emitter_size.z, 2)) > 1) {
+			float offset_x = (local_position_x - half_emitter_size.x) * inverse_half_size_x;
+			float offset_z = (local_position_z - half_emitter_size.z) * inverse_half_size_z;
+			while (offset_x * offset_x + offset_z * offset_z > 1.f) {
 				local_position_x = tfx_RandomRangeFromTo(&random, 0.f, emitter.emitter_size.x);
 				local_position_z = tfx_RandomRangeFromTo(&random, 0.f, emitter.emitter_size.z);
+				offset_x = (local_position_x - half_emitter_size.x) * inverse_half_size_x;
+				offset_z = (local_position_z - half_emitter_size.z) * inverse_half_size_z;
 			}
 			local_position_x -= half_emitter_size.x;
 			local_position_z -= half_emitter_size.z;
@@ -21294,11 +21303,12 @@ tfxINTERNAL void tfx__spawn_particle_micro_update(tfx_stage_t &pm, tfx_spawn_wor
 
 			//----Splatter
 			float final_splatter = splatter * factor;
+			const float final_splatter_squared = final_splatter * final_splatter;
 			float splatx = tfx_RandomRangeFromTo(&random, -final_splatter, final_splatter);
 			float splaty = tfx_RandomRangeFromTo(&random, -final_splatter, final_splatter);
 			float splatz = tfx_RandomRangeFromTo(&random, -final_splatter, final_splatter);
 
-			while (powf(splatx / final_splatter, 2.f) + powf(splaty / final_splatter, 2.f) + powf(splatz / final_splatter, 2.f) > 1.f) {
+			while (splatx * splatx + splaty * splaty + splatz * splatz > final_splatter_squared) {
 				splatx = tfx_RandomRangeFromTo(&random, -final_splatter, final_splatter);
 				splaty = tfx_RandomRangeFromTo(&random, -final_splatter, final_splatter);
 				splatz = tfx_RandomRangeFromTo(&random, -final_splatter, final_splatter);
