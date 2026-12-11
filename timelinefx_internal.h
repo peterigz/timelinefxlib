@@ -6949,6 +6949,7 @@ typedef struct tfx_stage_s {
 	float max_frame_length;
 	double warmup_delta_time;
 	tfxWideFloat frame_length_wide;
+	tfxWideFloat inverse_frame_length_wide;
 	double update_time;
 	tfxWideFloat update_time_wide;
 	double unwritten_update_time;		//Seconds of ticks since the last one that wrote instances, which the next write's captured positions span
@@ -8411,7 +8412,7 @@ struct tfx_position_policy_context {
 	tfxWideFloat spawn_impulse;
 	tfxWideFloat spawn_impulse_variation;
 	tfxWideFloat life;
-	tfxWideFloat velocity_adjuster;
+	tfxWideFloat position_step_scale;
 	tfxWideFloat overall_scale_wide;
 	tfxWideFloat lookup_velocity;
 	tfxWideFloat lookup_weight;
@@ -9486,9 +9487,8 @@ struct tfx_apply_velocity {
 		//Weight
 		acceleration_y = tfxWideSub(acceleration_y, ctx.weight);
 
-		ctx.age_fraction = tfxWideMin(tfxWideDiv(age, pm->frame_length_wide), tfxWIDEONE.m);
+		ctx.age_fraction = tfxWideMin(tfxWideMul(age, pm->inverse_frame_length_wide), tfxWIDEONE.m);
 
-		tfxWideFloat frame_fraction = tfxWideAdd(tfxWideSub(ctx.age_fraction, tfxWIDEONE.m), tfxWIDEONE.m);
 		tfxWideFloat particle_drag_alpha = ctx.drag_alpha;
 		tfxWideFloat particle_acceleration_scale = ctx.acceleration_scale;
 		if (ctx.flags & tfx_ctx_policy_flag_drag_variation) {
@@ -9496,13 +9496,13 @@ struct tfx_apply_velocity {
 			particle_drag_alpha = tfxWideMulAdd(ctx.drag_alpha_variation, draw, particle_drag_alpha);
 			particle_acceleration_scale = tfxWideMulAdd(ctx.acceleration_scale_variation, draw, particle_acceleration_scale);
 		}
-		tfxWideFloat drag_alpha = tfxWideMul(particle_drag_alpha, frame_fraction);
-		tfxWideFloat acceleration_scale = tfxWideMul(particle_acceleration_scale, frame_fraction);
+		tfxWideFloat drag_alpha = tfxWideMul(particle_drag_alpha, ctx.age_fraction);
+		tfxWideFloat acceleration_scale = tfxWideMul(particle_acceleration_scale, ctx.age_fraction);
 		tfxWideFloat one_minus_drag_alpha = tfxWideSub(tfxWIDEONE.m, drag_alpha);
 
-		ctx.velocity_x = tfxWideAdd(tfxWideMul(one_minus_drag_alpha, previous_velocity_x), tfxWideMul(acceleration_scale, acceleration_x));
-		ctx.velocity_y = tfxWideAdd(tfxWideMul(one_minus_drag_alpha, previous_velocity_y), tfxWideMul(acceleration_scale, acceleration_y));
-		ctx.velocity_z = tfxWideAdd(tfxWideMul(one_minus_drag_alpha, previous_velocity_z), tfxWideMul(acceleration_scale, acceleration_z));
+		ctx.velocity_x = tfxWideMulAdd(one_minus_drag_alpha, previous_velocity_x, tfxWideMul(acceleration_scale, acceleration_x));
+		ctx.velocity_y = tfxWideMulAdd(one_minus_drag_alpha, previous_velocity_y, tfxWideMul(acceleration_scale, acceleration_y));
+		ctx.velocity_z = tfxWideMulAdd(one_minus_drag_alpha, previous_velocity_z, tfxWideMul(acceleration_scale, acceleration_z));
 
 		tfxWideStore(&bank.velocity_x[index], ctx.velocity_x);
 		tfxWideStore(&bank.velocity_y[index], ctx.velocity_y);
@@ -9619,13 +9619,10 @@ struct tfx_apply_store_path_position_edge_traversal {
 
 struct tfx_apply_position {
 	static inline void apply(tfxU32 index, tfx_stage pm, tfx_particle_soa_t &bank, tfx_position_policy_context &ctx) {
-		const tfxWideFloat age_fraction = ctx.age_fraction;
-		ctx.velocity_x = tfxWideMul(tfxWideMul(tfxWideMul(ctx.velocity_x, pm->update_time_wide), ctx.velocity_adjuster), age_fraction);
-		ctx.velocity_y = tfxWideMul(tfxWideMul(tfxWideMul(ctx.velocity_y, pm->update_time_wide), ctx.velocity_adjuster), age_fraction);
-		ctx.velocity_z = tfxWideMul(tfxWideMul(tfxWideMul(ctx.velocity_z, pm->update_time_wide), ctx.velocity_adjuster), age_fraction);
-		ctx.position_x.m = tfxWideAdd(ctx.position_x.m, tfxWideMul(ctx.velocity_x, ctx.overall_scale_wide));
-		ctx.position_y.m = tfxWideAdd(ctx.position_y.m, tfxWideMul(ctx.velocity_y, ctx.overall_scale_wide));
-		ctx.position_z.m = tfxWideAdd(ctx.position_z.m, tfxWideMul(ctx.velocity_z, ctx.overall_scale_wide));
+		const tfxWideFloat step_scale = tfxWideMul(ctx.position_step_scale, ctx.age_fraction);
+		ctx.position_x.m = tfxWideMulAdd(ctx.velocity_x, step_scale, ctx.position_x.m);
+		ctx.position_y.m = tfxWideMulAdd(ctx.velocity_y, step_scale, ctx.position_y.m);
+		ctx.position_z.m = tfxWideMulAdd(ctx.velocity_z, step_scale, ctx.position_z.m);
 		tfxWideStore(&bank.position_x[index], ctx.position_x.m);
 		tfxWideStore(&bank.position_y[index], ctx.position_y.m);
 		tfxWideStore(&bank.position_z[index], ctx.position_z.m);

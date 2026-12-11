@@ -12161,8 +12161,10 @@ void tfx__simulate_emitter_age(tfx_stage pm, tfxU32 index) {
 
 void tfx__set_stage_timings(tfx_stage pm, double elapsed_time, double max_frame_length) {
 	pm->frame_length = tfx__Min(elapsed_time, max_frame_length);
-	//Particle ages are divided by this, and on NEON a zero length update's 0 / 0 would survive the min that clamps it
-	pm->frame_length_wide = tfxWideSetSingle(tfx__Max((float)pm->frame_length, FLT_MIN));
+	//Particle ages are scaled by 1 / frame_length, and on NEON a zero length update's 0 / 0 would survive the min that clamps it
+	const float safe_frame_length = tfx__Max((float)pm->frame_length, FLT_MIN);
+	pm->frame_length_wide = tfxWideSetSingle(safe_frame_length);
+	pm->inverse_frame_length_wide = tfxWideSetSingle(1.f / safe_frame_length);
 	pm->update_time = pm->frame_length / 1000.0;
 	pm->update_time_wide = tfxWideSetSingle((float)pm->update_time);
 }
@@ -24219,7 +24221,8 @@ float tfx__sample_graph(tfx_graph_t *graph, float t) {
 
 template <typename LifePolicy, typename ForcePolicy>
 tfxINTERNAL void tfx__update_particles_position_with_forces(tfx_control_work_entry_t *work_entry, tfx_position_policy_context &ctx) {
-	ctx.velocity_adjuster = tfxWideSetSingle(tfx__sample_multi_node_graph(&work_entry->graphs->graphs[tfxEmitter_overtime_velocity_adjuster_index], (float)ctx.emitter->age, ctx.emitter->oscillator_time));
+	const float velocity_adjuster = tfx__sample_multi_node_graph(&work_entry->graphs->graphs[tfxEmitter_overtime_velocity_adjuster_index], (float)ctx.emitter->age, ctx.emitter->oscillator_time);
+	ctx.position_step_scale = tfxWideSetSingle((float)work_entry->pm->update_time * velocity_adjuster * work_entry->overall_scale);
 	if (!(ctx.flags & (tfx_ctx_policy_flag_global_position_forces | tfx_ctx_policy_flag_global_forces_relative))) {
 		tfx__update_particles_position<
 			LifePolicy,
