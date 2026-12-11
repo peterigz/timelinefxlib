@@ -728,16 +728,16 @@ tfx_quaternion_t tfx__quaternion_from_axis_angle(float x, float y, float z, floa
 }
 
 tfx_vec3_t tfx__cylinder_surface_normal(float x, float z, float width, float depth) {
-	// Calculate the gradient of the ellipse equation
+	//Calculate the gradient of the ellipse equation
 	float dx = 2.f * x / (width * width);
 	float dz = 2.f * z / (depth * depth);
 
-	// Normalize the gradient vector to obtain the surface normal
-	float length = 1.f / tfx__quake_sqrt(dx * dx + dz * dz);
+	//Normalize the gradient vector to obtain the surface normal
+	float inverse_length = tfx__quake_sqrt(dx * dx + dz * dz);
 	tfx_vec3_t normal;
-	normal.x = dx / length;
+	normal.x = dx * inverse_length;
 	normal.y = 0.f;
-	normal.z = dz / length;
+	normal.z = dz * inverse_length;
 
 	return normal;
 }
@@ -747,12 +747,12 @@ tfx_vec3_t tfx__ellipse_surface_normal(float x, float y, float z, float width, f
 	float dy = 2.f * y / (height * height);
 	float dz = 2.f * z / (depth * depth);
 
-	// Normalize the gradient vector to obtain the surface normal
-	float length = 1.f / tfx__quake_sqrt(dx * dx + dy * dy + dz * dz);
+	//Normalize the gradient vector to obtain the surface normal
+	float inverse_length = tfx__quake_sqrt(dx * dx + dy * dy + dz * dz);
 	tfx_vec3_t normal;
-	normal.x = dx / length;
-	normal.y = dy / length;
-	normal.z = dz / length;
+	normal.x = dx * inverse_length;
+	normal.y = dy * inverse_length;
+	normal.z = dz * inverse_length;
 
 	return normal;
 }
@@ -845,11 +845,8 @@ void tfx__wide_catmull_rom_spline_3d(tfxWideArrayi *pi, tfxWideFloat t, float *x
 	*vz = tfxWideMul(tfxWideAdd(tfxWideAdd(tfxWideAdd(tfxWideMul(pz0, b0), tfxWideMul(pz1, b1)), tfxWideMul(pz2, b2)), tfxWideMul(pz3, b3)), tfxWideSetSingle(.5f));
 }
 
-//Quake 3 inverse square root
-
-
 float tfx__vec3_length_fast(tfx_vec3_t const *v) {
-	return 1.f / tfx__quake_sqrt(tfx__dot_product_vec3(v, v));
+	return sqrtf(tfx__dot_product_vec3(v, v));
 }
 
 
@@ -1949,16 +1946,13 @@ tfx_vec3_t tfx__vector_in_cone(tfx_vec3_t cone_direction, float z, float phi) {
 	tfx_vec3_t rotation_axis(-cone_direction.y, cone_direction.x, 0.f);
 	rotation_axis = tfx__normalize_vec3_fast(&rotation_axis);
 
-	// Calculate the rotation angle (acos of dot product of (0, 0, 1) and cone_direction)
-	float rotation_angle = acosf(tfx__Clamp(-1.f, 1.f, cone_direction.z));
-	float cos = cosf(rotation_angle);
-	float sin = sinf(rotation_angle);
-	//return (a->x * b->x + a->y * b->y + a->z * b->z);
+	//Rotation angle is acos(dot((0, 0, 1), cone_direction)), so its cosine is clamped z and sine is sqrt(1 - z^2)
+	float cos_angle = tfx__Clamp(-1.f, 1.f, cone_direction.z);
+	float sin_angle = sqrtf(1.f - cos_angle * cos_angle);
 	float dot = (rotation_axis.x * x + rotation_axis.y * y);
 
-	// Rotate the random vector to align with the cone direction
-	// Use Rodrigues' rotation formula
-	tfx_vec3_t rotated_vector = random_vector * cos + tfx__cross_product_vec3(rotation_axis, random_vector) * sin + rotation_axis * dot * (1.f - cos);
+	//Rotate the random vector to align with the cone direction using Rodrigues' rotation formula
+	tfx_vec3_t rotated_vector = random_vector * cos_angle + tfx__cross_product_vec3(rotation_axis, random_vector) * sin_angle + rotation_axis * dot * (1.f - cos_angle);
 
 	return rotated_vector;
 }
