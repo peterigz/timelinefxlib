@@ -814,6 +814,16 @@ tfxINTERNAL tfx_vec3_t tfx__tilt_direction_relative_to_frame(tfx_vec3_t directio
 	return tfx__rotate_vector_quaternion(&tilt, forward);
 }
 
+//Tilt a surface normal in its own local tangent frame (pitch toward local up, yaw around local up)
+tfxINTERNAL tfx_vec3_t tfx__tilt_surface_normal(tfx_vec3_t normal, float cos_pitch, float sin_pitch, float cos_yaw, float sin_yaw) {
+	tfx_vec3_t forward = tfx__normalize_vec3(&normal);
+	tfx_vec3_t reference_up = fabsf(forward.y) > 0.999f ? tfx_vec3_t(0.f, 0.f, 1.f) : tfx_vec3_t(0.f, 1.f, 0.f);
+	tfx_vec3_t right = tfx__cross_product_vec3(reference_up, forward);
+	right = tfx__normalize_vec3(&right);
+	tfx_vec3_t up = tfx__cross_product_vec3(forward, right);
+	return forward * (cos_pitch * cos_yaw) + up * sin_pitch - right * (cos_pitch * sin_yaw);
+}
+
 void tfx__wide_catmull_rom_spline_3d(tfxWideArrayi *pi, tfxWideFloat t, float *x, float *y, float *z, tfxWideFloat *vx, tfxWideFloat *vy, tfxWideFloat *vz) {
 	//This calculates the position on a catmull rom spline for 4 (sse) or 8 (avx) particles at a time.
 	//pi contains the first index in the path node list, t is the % of the segment on the path to calcuate for. 
@@ -2016,7 +2026,18 @@ tfx_vec3_t tfx__get_emission_direction_3d(tfx_random_t *random, tfx_particle_emi
 	return tfx__normalize_vec3_fast(&v);
 }
 
-tfxINTERNAL inline tfx_emission_orientation_t tfx__make_emission_orientation(const tfx_particle_emitter_state_t &emitter, tfx_emission_type emission_type, float emission_pitch, float emission_yaw, float cone) {
+//Surface emitters whose normals vary across the shape (Disc, filled Bitmap and filled Area fire straight off local +Y)
+tfxINTERNAL inline bool tfx__surface_uses_local_frame(tfx_emission_type emission_type, tfx_emission_direction emission_direction, bool fill_area) {
+	if (emission_direction != tfxSurface) {
+		return false;
+	}
+	if (emission_type == tfxEllipse || emission_type == tfxIcosphere || emission_type == tfxCylinder) {
+		return true;
+	}
+	return (emission_type == tfxArea || emission_type == tfxBitmap) && !fill_area;
+}
+
+tfxINTERNAL inline tfx_emission_orientation_t tfx__make_emission_orientation(const tfx_particle_emitter_state_t &emitter, tfx_emission_type emission_type, tfx_emission_direction emission_direction, float emission_pitch, float emission_yaw, float cone) {
 	tfx_emission_orientation_t orientation;
 	orientation.sin_pitch = sinf(emission_pitch);
 	orientation.cos_pitch = cosf(emission_pitch);
@@ -2027,17 +2048,23 @@ tfxINTERNAL inline tfx_emission_orientation_t tfx__make_emission_orientation(con
 	orientation.fan_axis = tfx_vec3_t(-orientation.cos_pitch * orientation.sin_yaw, -orientation.sin_pitch, orientation.cos_pitch * orientation.cos_yaw);
 	orientation.remap_camera = tfx__is_point_emission(emission_type) && (emitter.state_properties.property_flags & tfxEmitterPropertyFlags_orient_to_camera) != 0;
 	orientation.rotate_to_world = (emitter.state_properties.shared_flags & tfxSharedEmitterPropertyFlags_relative_position) == 0;
+	orientation.surface_local_frame = (emission_pitch != 0.f || emission_yaw != 0.f)
+		&& tfx__surface_uses_local_frame(emission_type, emission_direction, (emitter.state_properties.shared_flags & tfxSharedEmitterPropertyFlags_fill_area) != 0);
 	return orientation;
 }
 
 //The emission direction before the cone: to_handle turned by the emission pitch and yaw, then by the emitter for non relative particles
 tfx_vec3_t tfx__orient_emission_direction(const tfx_particle_emitter_state_t &emitter, tfx_vec3_t to_handle, const tfx_emission_orientation_t *orientation, const tfx_emission_step_t *emission_step) {
-	// Apply rotations directly to the original vector
 	tfx_vec3_t direction;
-	direction.y = to_handle.y * orientation->cos_pitch - to_handle.z * orientation->sin_pitch;
-	direction.z = to_handle.y * orientation->sin_pitch + to_handle.z * orientation->cos_pitch;
-	direction.x = to_handle.x * orientation->cos_yaw - direction.z * orientation->sin_yaw;
-	direction.z = to_handle.x * orientation->sin_yaw + direction.z * orientation->cos_yaw;
+	if (orientation->surface_local_frame) {
+		direction = tfx__tilt_surface_normal(to_handle, orientation->cos_pitch, orientation->sin_pitch, orientation->cos_yaw, orientation->sin_yaw);
+	} else {
+		//Apply rotations directly to the original vector
+		direction.y = to_handle.y * orientation->cos_pitch - to_handle.z * orientation->sin_pitch;
+		direction.z = to_handle.y * orientation->sin_pitch + to_handle.z * orientation->cos_pitch;
+		direction.x = to_handle.x * orientation->cos_yaw - direction.z * orientation->sin_yaw;
+		direction.z = to_handle.x * orientation->sin_yaw + direction.z * orientation->cos_yaw;
+	}
 	tfx_vec3_t v = direction;
 	if (emission_step) {
 		v = tfx__apply_emission_step(direction, orientation->fan_axis, emission_step);
@@ -18719,7 +18746,7 @@ void tfx__build_gpu_spawn_block(tfx_stage pm, const tfx_spawn_work_entry_t *entr
 
 	const tfx_spawn_emission_t emission = tfx__resolve_spawn_emission(entry, emitter);
 	block->splatter = emission.splatter;
-	const tfx_emission_orientation_t point_orientation = tfx__make_emission_orientation(emitter, tfxPoint, emission.pitch, emission.yaw, 0.f);
+	const tfx_emission_orientation_t point_orientation = tfx__make_emission_orientation(emitter, tfxPoint, tfxSpecified, emission.pitch, emission.yaw, 0.f);
 	const tfx_vec3_t direction = tfx__orient_emission_direction(emitter, tfx_vec3_t(0.f, 1.f, 0.f), &point_orientation, nullptr);
 	block->emission_direction.x = direction.x;
 	block->emission_direction.y = direction.y;
@@ -18767,12 +18794,20 @@ void tfx__build_gpu_spawn_block(tfx_stage pm, const tfx_spawn_work_entry_t *entr
 		block->spawn_ordinal = entry->particle_uid - entry->emitter_index * 0x9E3779B9;
 		const tfx_quaternion_t shape_rotation = relative ? tfx_quaternion_t(1.f, 0.f, 0.f, 0.f) : emitter.rotation;
 		block->shape_rotation = { shape_rotation.x, shape_rotation.y, shape_rotation.z, shape_rotation.w };
-		//tfx__orient_emission_direction as one rotation. tfx__rotate_vector_quaternion applies a product's left side first and turns against the axis angle
-		tfx_quaternion_t emission_rotation = tfx__quaternion_from_axis_angle(1.f, 0.f, 0.f, -emission.pitch) * tfx__quaternion_from_axis_angle(0.f, 1.f, 0.f, emission.yaw);
-		if (!relative) {
-			emission_rotation = emission_rotation * emitter.rotation;
+		const bool fill_area = (shared_flags & tfxSharedEmitterPropertyFlags_fill_area) != 0;
+		const bool surface_tilt = (emission.pitch != 0.f || emission.yaw != 0.f)
+			&& tfx__surface_uses_local_frame(entry->emission_type, entry->properties->emission_direction, fill_area);
+		if (surface_tilt) {
+			flags |= tfxGPUSpawnBlockFlags_surface_tilt;
+			block->emission_rotation = { cosf(emission.pitch), sinf(emission.pitch), cosf(emission.yaw), sinf(emission.yaw) };
+		} else {
+			//tfx__orient_emission_direction as one rotation. tfx__rotate_vector_quaternion applies a product's left side first and turns against the axis angle
+			tfx_quaternion_t emission_rotation = tfx__quaternion_from_axis_angle(1.f, 0.f, 0.f, -emission.pitch) * tfx__quaternion_from_axis_angle(0.f, 1.f, 0.f, emission.yaw);
+			if (!relative) {
+				emission_rotation = emission_rotation * emitter.rotation;
+			}
+			block->emission_rotation = { emission_rotation.x, emission_rotation.y, emission_rotation.z, emission_rotation.w };
 		}
-		block->emission_rotation = { emission_rotation.x, emission_rotation.y, emission_rotation.z, emission_rotation.w };
 		tfx_graph_list_t &graph_list = emitter.library->graphs[emitter.state_properties.graph_list_index];
 		const float arc_size = tfx__sample_multi_node_graph(&graph_list.graphs[tfxEmitter_property_arc_size_index], entry->emitter_age, emitter.oscillator_time);
 		const float arc_offset = tfx__sample_multi_node_graph(&graph_list.graphs[tfxEmitter_property_arc_offset_index], entry->emitter_age, emitter.oscillator_time);
@@ -19236,6 +19271,11 @@ tfxINTERNAL tfx_vec3_t tfx__generate_shape_direction(const tfx_gpu_spawn_block_t
 	const bool outwards = ((block->spawn_ordinal + spawn_index) & 1) != 0;
 	const tfx_vec3_t area_normal = (block->flags & tfxGPUSpawnBlockFlags_fill_area) ? tfx_vec3_t(0.f, 1.f, 0.f) : face_normal;
 	const tfx_vec3_t to_handle = tfx__shape_emission_direction(shape, emission_direction, spawn_offset, shape_position, shape_size, outwards, area_normal);
+	if (block->flags & tfxGPUSpawnBlockFlags_surface_tilt) {
+		const tfx_vec3_t tilted = tfx__tilt_surface_normal(to_handle, block->emission_rotation.x, block->emission_rotation.y, block->emission_rotation.z, block->emission_rotation.w);
+		tfx_quaternion_t shape_rotation(block->shape_rotation.w, block->shape_rotation.x, block->shape_rotation.y, block->shape_rotation.z);
+		return tfx__rotate_vector_quaternion(&shape_rotation, tilted);
+	}
 	tfx_quaternion_t emission_rotation(block->emission_rotation.w, block->emission_rotation.x, block->emission_rotation.y, block->emission_rotation.z);
 	return tfx__rotate_vector_quaternion(&emission_rotation, to_handle);
 }
@@ -21377,7 +21417,7 @@ tfxINTERNAL void tfx__spawn_particle_micro_update(tfx_stage_t &pm, tfx_spawn_wor
 
 	//Precompute batch-invariant pitch/yaw trig, cone cosine, and constant base direction once outside the loop
 	const float cone = particle_emission_step ? emission_step.jitter_cone : emission_range * .5f;
-	const tfx_emission_orientation_t orientation = tfx__make_emission_orientation(emitter, emission_type, emission_pitch, emission_yaw, cone);
+	const tfx_emission_orientation_t orientation = tfx__make_emission_orientation(emitter, emission_type, emission_direction, emission_pitch, emission_yaw, cone);
 
 	const bool constant_base_direction = !stepped_emission && (is_point_emission || (!spawner_wrote_normal && !line_edge_traversal && !direction_from_position));
 	tfx_vec3_t base_oriented_direction = { 0.f, 1.f, 0.f };

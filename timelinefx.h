@@ -1114,6 +1114,7 @@ typedef enum {
 	tfxGPUSpawnBlockFlags_grid_backwards = 1 << 19,						//The march runs down from grid_start instead of up
 	tfxGPUSpawnBlockFlags_stepped_emission = 1 << 20,					//The emission direction steps through divisions, read from the step row
 	tfxGPUSpawnBlockFlags_stepped_roll = 1 << 21,						//The roll steps through divisions, read from the step row
+	tfxGPUSpawnBlockFlags_surface_tilt = 1 << 22,						//emission_rotation holds cos/sin pitch and yaw for a surface normal's local frame
 } tfx_gpu_spawn_block_flag_bits;
 
 typedef tfxU32 tfxGPUSpawnBlockFlags;          //tfx_gpu_spawn_block_flag_bits
@@ -1162,7 +1163,7 @@ typedef struct tfx_gpu_spawn_block_s {		//256 bytes
 	tfx_float32x3_t emitter_size;
 	tfxU32 shape;							//tfx_emission_type
 	tfx_float32x4_t shape_rotation;			//x, y, z, w: the emitter's rotation, which turns non relative shape offsets
-	tfx_float32x4_t emission_rotation;		//x, y, z, w: turns a shape's local emission direction by the pitch and yaw, then the emitter for non relative particles
+	tfx_float32x4_t emission_rotation;		//x, y, z, w: turns a shape's local emission direction by the pitch and yaw, then the emitter for non relative particles; with surface_tilt holds cos_pitch, sin_pitch, cos_yaw, sin_yaw
 	tfx_float32x3_t local_handle;			//The emitter's handle before its rotation
 	tfxU32 emission_direction_mode;			//tfx_emission_direction
 	//Grid points and stepped angles, only read with tfxGPUSpawnBlockFlags_grid or a stepped flag

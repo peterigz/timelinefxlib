@@ -2455,6 +2455,7 @@ static const uint tfx_spawn_grid_random = 1 << 18;
 static const uint tfx_spawn_grid_backwards = 1 << 19;
 static const uint tfx_spawn_stepped_emission = 1 << 20;
 static const uint tfx_spawn_stepped_roll = 1 << 21;
+static const uint tfx_spawn_surface_tilt = 1 << 22;
 
 //tfx_angle_step_distribution and tfx_angle_step_flag_bits
 static const uint tfx_step_ping_pong = 2;
@@ -3036,6 +3037,15 @@ float3 tfx_ellipse_surface_normal(float3 position, float3 half_size) {
 	return gradient / length;
 }
 
+//tfx__tilt_surface_normal
+float3 tfx_tilt_surface_normal(float3 normal, float cos_pitch, float sin_pitch, float cos_yaw, float sin_yaw) {
+	const float3 forward = tfx_normalize_exact(normal);
+	const float3 reference_up = abs(forward.y) > 0.999 ? float3(0.0, 0.0, 1.0) : float3(0.0, 1.0, 0.0);
+	const float3 right = tfx_normalize_exact(cross(reference_up, forward));
+	const float3 up = cross(forward, right);
+	return forward * (cos_pitch * cos_yaw) + up * sin_pitch - right * (cos_pitch * sin_yaw);
+}
+
 //tfx__generate_shape_direction
 float3 tfx_generate_shape_direction(tfx_gpu_spawn_block_a block_a, tfx_gpu_spawn_block_c block_c, tfx_gpu_spawn_block_d block_d, float3 spawn_offset, float3 shape_position, float3 shape_size, uint spawn_index, float3 face_normal) {
 	const uint mode = block_d.emission_direction_mode;
@@ -3056,6 +3066,10 @@ float3 tfx_generate_shape_direction(tfx_gpu_spawn_block_a block_a, tfx_gpu_spawn
 		} else if (block_d.shape == tfx_emission_area && (block_a.flags & tfx_spawn_fill_area) == 0) {
 			to_handle = face_normal;
 		}
+	}
+	if ((block_a.flags & tfx_spawn_surface_tilt) != 0) {
+		const float3 tilted = tfx_tilt_surface_normal(to_handle, block_d.emission_rotation.x, block_d.emission_rotation.y, block_d.emission_rotation.z, block_d.emission_rotation.w);
+		return tfx_rotate_vector(tilted, block_d.shape_rotation);
 	}
 	return tfx_rotate_vector(to_handle, block_d.emission_rotation);
 }

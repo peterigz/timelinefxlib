@@ -7446,6 +7446,7 @@ typedef struct tfx_emission_orientation_s {
 	tfx_vec3_t fan_axis;
 	bool remap_camera;
 	bool rotate_to_world;
+	bool surface_local_frame;
 } tfx_emission_orientation_t;
 
 tfxINTERNAL tfx_vec3_t tfx__get_emission_direction_3d(tfx_random_t *random, tfx_particle_emitter_state_t &emitter, tfx_emission_type emission_type, tfx_emission_direction emission_direction, const tfx_emission_orientation_t *orientation, tfx_vec3_t spawn_offset, tfx_vec3_t shape_scale, const tfx_emission_step_t *emission_step);
