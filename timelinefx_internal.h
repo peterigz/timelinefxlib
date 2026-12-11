@@ -542,7 +542,6 @@ tfxAPI void *tfx_Allocate(tfx_allocator *allocator, tfx_size size);
 tfxAPI void *tfx_Reallocate(tfx_allocator *allocator, void *ptr, tfx_size size);
 tfxAPI void *tfx_AllocateAligned(tfx_allocator *allocator, tfx_size size, tfx_size alignment);
 tfxAPI int tfx_Free(tfx_allocator *allocator, void *allocation);
-tfxAPI void* tfx_PromoteLinearBlock(tfx_allocator *allocator, void* linear_alloc_mem, tfx_size used_size);
 tfxAPI tfx_bool tfx_RemovePool(tfx_allocator *allocator, tfx_pool *pool);
 tfxAPI void tfx_SetMinimumAllocationSize(tfx_allocator *allocator, tfx_size size);
 tfxAPI tfx_pool_stats_t tfx_CreateMemorySnapshot(const tfx_pool *pool);
@@ -558,22 +557,6 @@ tfxAPI void tfx_AddRemotePool(tfx_allocator *allocator, void *block_memory, tfx_
 tfxAPI void* tfx_BlockUserExtensionPtr(const tfx_header *block);
 tfxAPI void* tfx_AllocationFromExtensionPtr(const void *block);
 
-//Linear allocator
-typedef struct tfx_linear_allocator_t {
-	void *data;
-	tfx_size buffer_size;
-	tfx_size current_offset;
-	void *user_data;
-	struct tfx_linear_allocator_t *next;
-} tfx_linear_allocator_t;
-tfxAPI int tfx_InitialiseLinearAllocator(tfx_linear_allocator_t *allocator, void *memory, tfx_size size);
-tfxAPI void tfx_ResetLinearAllocator(tfx_linear_allocator_t *allocator);
-tfxAPI void *tfx_LinearAllocation(tfx_linear_allocator_t *allocator, tfx_size size_requested);
-tfxAPI tfx_size tfx_GetMarker(tfx_linear_allocator_t *allocator);
-tfxAPI void tfx_ResetToMarker(tfx_linear_allocator_t *allocator, tfx_size marker);
-tfxAPI void tfx_SetLinearAllocatorUserData(tfx_linear_allocator_t *allocator, void *user_data);
-tfxAPI void tfx_AddNextLinearAllocator(tfx_linear_allocator_t *allocator, tfx_linear_allocator_t *next);
-tfxAPI tfx_size tfx_GetLinearAllocatorCapacity(tfx_linear_allocator_t *allocator);
 tfxAPI int tfx_SafeCopy(void *dst, void *src, tfx_size size);
 tfxAPI int tfx_SafeCopyBlock(void *dst_block_start, void *dst, const void *src, tfx_size size);
 tfxAPI int tfx_SafeMemset(void *allocation, void *dst, int value, tfx_size size);
@@ -1288,67 +1271,6 @@ int tfx_Free(tfx_allocator *allocator, void* allocation) {
 	return 1;
 }
 
-tfxAPI void* tfx_PromoteLinearBlock(tfx_allocator *allocator, void* linear_alloc_mem, tfx_size used_size) {
-	if (!allocator || !linear_alloc_mem || used_size == 0) {
-		return 0;
-	}
-
-	if (used_size < tfx__MINIMUM_BLOCK_SIZE) {
-		return 0;
-	}
-
-	tfx__lock_thread_access(allocator);
-
-	tfx_header *block = tfx__block_from_allocation(linear_alloc_mem);
-	#ifdef TFX_SAFEGUARDS
-	TFX_ASSERT(allocator == block->allocator);	//allocator MUST match the block allocator
-	#endif
-
-	// Ensure the block is valid and currently in use.
-	if (tfx__is_free_block(block)) {
-		TFX_PRINT_ERROR("Allocator: cannot promote a block that is already free.");
-		tfx__unlock_thread_access(allocator);
-		return 0;
-	}
-
-	tfx_size original_block_size = tfx__block_size(block);
-	tfx_size aligned_keep_size = tfx__adjust_size(used_size, tfx__MINIMUM_BLOCK_SIZE, tfx__MEMORY_ALIGNMENT);
-
-	if (original_block_size <= aligned_keep_size + tfx__Max(tfx__MINIMUM_BLOCK_SIZE, allocator->minimum_allocation_size)) {
-		// Not enough space to split, so we just "promote" the whole block by doing nothing.
-		tfx__unlock_thread_access(allocator);
-		return linear_alloc_mem;
-	}
-
-	tfx_header *next_block = tfx__next_physical_block(block);
-	tfx_size new_free_block_size = (char *)next_block - ((char *)linear_alloc_mem + aligned_keep_size);
-	tfx_header *trimmed_free_block = (tfx_header *)((char *)linear_alloc_mem + aligned_keep_size);
-
-	new_free_block_size -= tfx__BLOCK_POINTER_OFFSET;
-	tfx__set_block_size(trimmed_free_block, new_free_block_size);
-	tfx__block_set_free(trimmed_free_block);
-	tfx__set_block_size(block, aligned_keep_size);
-
-	tfx__set_prev_physical_block(next_block, trimmed_free_block);
-	tfx__set_prev_physical_block(trimmed_free_block, block);
-	tfx__block_set_prev_used(trimmed_free_block);
-
-	tfx_header *next_block_from_trimmed_block = tfx__next_physical_block(trimmed_free_block);
-	tfx_header *next_block_from_promoted_block = tfx__next_physical_block(block);
-
-	//Sanity checks to double check the blocks all connect up
-	TFX_ASSERT(next_block_from_trimmed_block == next_block);
-	TFX_ASSERT(next_block_from_promoted_block == trimmed_free_block);
-	TFX_ASSERT(block == trimmed_free_block->prev_physical_block);
-	TFX_ASSERT(trimmed_free_block == next_block->prev_physical_block);
-
-	tfx__push_block(allocator, trimmed_free_block);
-
-	tfx__unlock_thread_access(allocator);
-
-	return linear_alloc_mem;
-}
-
 int tfx_SafeCopy(void *dst, void *src, tfx_size size) {
 	tfx_header *block = tfx__block_from_allocation(dst);
 	if (size > block->size) {
@@ -1543,98 +1465,6 @@ void *tfx_AllocateRemote(tfx_allocator *allocator, tfx_size remote_size) {
 int tfx_FreeRemote(tfx_allocator *allocator, void* block_extension) {
 	void *allocation = (char*)block_extension - tfx__BLOCK_EXTENSION_OFFSET;
 	return tfx_Free(allocator, allocation);
-}
-
-int tfx_InitialiseLinearAllocator(tfx_linear_allocator_t *allocator, void *memory, tfx_size size) {
-	if (!memory) {
-		TFX_PRINT_ERROR("Allocator: the memory pointer passed in to the initialiser was NULL, did it allocate properly?");
-		memset(allocator, 0, sizeof(tfx_linear_allocator_t));
-		return 0;
-	}
-	if (size <= tfx__MINIMUM_BLOCK_SIZE) {
-		TFX_PRINT_ERROR("Allocator: a linear allocator must be bigger than %i bytes.", (int)tfx__MINIMUM_BLOCK_SIZE);
-		memset(allocator, 0, sizeof(tfx_linear_allocator_t));
-		return 0;
-	}
-	allocator->data = memory;
-	allocator->buffer_size = size;
-	allocator->current_offset = 0;
-	allocator->user_data = 0;
-	allocator->next = 0;
-	return 1;
-}
-
-void tfx_ResetLinearAllocator(tfx_linear_allocator_t *allocator) {
-	while (allocator) {
-		allocator->current_offset = 0;
-		allocator = allocator->next;
-	}
-}
-
-void *tfx_LinearAllocation(tfx_linear_allocator_t *allocator, tfx_size size_requested) {
-	if (!allocator) return NULL;
-	void *aligned_address = NULL;
-
-	while (allocator) {
-		tfx_size alignment = sizeof(void *);
-
-		char *current_ptr = (char *)allocator->data + allocator->current_offset;
-		aligned_address = (void *)(((uintptr_t)current_ptr + alignment - 1) & ~(alignment - 1));
-
-		tfx_size new_offset = (tfx_size)((char *)aligned_address - (char *)allocator->data) + size_requested;
-
-		if (new_offset > allocator->buffer_size) {
-			if (!allocator->next) {
-				TFX_PRINT_ERROR("Allocator: out of memory in a linear allocator.");
-				return NULL;
-			} else {
-				allocator = allocator->next;
-				continue;
-			}
-		}
-
-		allocator->current_offset = new_offset;
-		break;
-	}
-	return aligned_address;
-}
-
-tfx_size tfx_GetMarker(tfx_linear_allocator_t *allocator) {
-	TFX_ASSERT(allocator);     //Not a valid allocator!
-	return allocator->current_offset;
-}
-
-void tfx_ResetToMarker(tfx_linear_allocator_t *allocator, tfx_size marker) {
-	TFX_ASSERT(allocator);     //Not a valid allocator!
-	//marker point not valid!
-	TFX_ASSERT(marker <= allocator->current_offset && marker <= allocator->buffer_size);     //Not a valid allocator!
-	allocator->current_offset = marker;
-}
-
-void tfx_SetLinearAllocatorUserData(tfx_linear_allocator_t *allocator, void *user_data) {
-	TFX_ASSERT(allocator);     //Not a valid allocator!
-	allocator->user_data = user_data;
-}
-
-void tfx_AddNextLinearAllocator(tfx_linear_allocator_t *allocator, tfx_linear_allocator_t *next) {
-	while (allocator) {
-		TFX_ASSERT(allocator != next);
-		if (!allocator->next) {
-			allocator->next = next;
-			return;
-		}
-		allocator = allocator->next;
-	}
-	TFX_ASSERT(0 && "Unable to add next allocator, allocators may be currupted!");
-}
-
-tfx_size tfx_GetLinearAllocatorCapacity(tfx_linear_allocator_t *allocator) {
-	tfx_size size = 0;
-	while (allocator) {
-		size += allocator->buffer_size;
-		allocator = allocator->next;
-	}
-	return size;
 }
 
 #endif //TFX_IMPLEMENTATION
@@ -1848,7 +1678,6 @@ tfxINTERNAL inline int tfx__hasher_add(tfx_hasher_t *hasher, const void *input, 
 	}
 
 	const unsigned char *stop = data + length;
-	const unsigned char *stopBlock = stop - tfx__HASH_MAX_BUFFER_SIZE;
 
 	if (buffer_size > 0)
 	{
@@ -1859,7 +1688,7 @@ tfxINTERNAL inline int tfx__hasher_add(tfx_hasher_t *hasher, const void *input, 
 	}
 
 	tfxU64 s0 = hasher->state[0], s1 = hasher->state[1], s2 = hasher->state[2], s3 = hasher->state[3];
-	while (data <= stopBlock)
+	while ((size_t)(stop - data) >= tfx__HASH_MAX_BUFFER_SIZE)
 	{
 		tfx__hasher_process(data, &s0, &s1, &s2, &s3);
 		data += 32;
@@ -2910,7 +2739,6 @@ typedef enum {
 	tfxEmitterControlProfile_edge_kill                          = 1 << 7,
 	tfxEmitterControlProfile_edge_loop                          = 1 << 8,
 	tfxEmitterControlProfile_stretch                            = 1 << 9,
-	tfxEmitterControlProfile_other_ribbon_emitter_path          = 1 << 10,
 	tfxEmitterControlProfile_spin3d                             = 1 << 11,
 	tfxEmitterControlProfile_spin                               = 1 << 12,
 	tfxEmitterControlProfile_trajectory                         = 1 << 13,
@@ -2937,8 +2765,6 @@ typedef enum {
 	tfx_ctx_policy_flag_noise_resolution_has_oscillator     	= 1 << 7,
 	tfx_ctx_policy_flag_motion_randomness_is_bezier_graph   	= 1 << 8,
 	tfx_ctx_policy_flag_motion_randomness_has_oscillator    	= 1 << 9,
-	tfx_ctx_policy_flag_is_ordered				              	= 1 << 12,
-	tfx_ctx_policy_flag_transform_relative						= 1 << 13,
 	tfx_ctx_policy_flag_anisotropic_noise                    	= 1 << 16,
 	tfx_ctx_policy_flag_forces                               	= 1 << 17,
 	tfx_ctx_policy_flag_spawn_impulse_on_loop                	= 1 << 18,
@@ -3102,11 +2928,8 @@ typedef enum {
 	tfxEmitterStateFlags_remove                                 = 1 << 4,       //Tells the effect/emitter to remove itself from the effect manager immediately
 	tfxEmitterStateFlags_no_tween_this_update                   = 1 << 7,       //Internal flag generally, but you could use it if you want to teleport the effect to another location
 	tfxEmitterStateFlags_is_single                              = 1 << 8,
-	tfxEmitterStateFlags_not_line                               = 1 << 9,
 	tfxEmitterStateFlags_can_spin                               = 1 << 12,
 	tfxEmitterStateFlags_is_edge_traversal                      = 1 << 13,
-	tfxEmitterStateFlags_loop                                   = 1 << 15,
-	tfxEmitterStateFlags_kill                                   = 1 << 16,
 	tfxEmitterStateFlags_single_shot_done                       = 1 << 17,
 	tfxEmitterStateFlags_no_tween                               = 1 << 20,
 	tfxEmitterStateFlags_align_with_velocity                    = 1 << 21,
@@ -3267,10 +3090,10 @@ struct tfx_str_t {
 	inline void         pop() { TFX_ASSERT(current_size > 0); current_size--; }
 	inline void         push_back(const char v) { TFX_ASSERT(current_size < capacity); data[current_size] = char(v); current_size++; }
 
-	inline bool operator==(const char *string) { return !strcmp(string, data); }
-	inline bool operator==(const tfx_str_t string) { return !strcmp(data, string.c_str()); }
-	inline bool operator!=(const char *string) { return strcmp(string, data); }
-	inline bool operator!=(const tfx_str_t string) { return strcmp(data, string.c_str()); }
+	inline bool operator==(const char *string) const { return !strcmp(string, data); }
+	inline bool operator==(const tfx_str_t string) const { return !strcmp(data, string.c_str()); }
+	inline bool operator!=(const char *string) const { return strcmp(string, data); }
+	inline bool operator!=(const tfx_str_t string) const { return strcmp(data, string.c_str()); }
 	inline const char *c_str() const { return data; }
 	int Find(const char *needle) {
 		tfx_str_t compare = needle;
@@ -3781,6 +3604,11 @@ inline void tfx__init_soa_buffer(tfx_soa_buffer_t *buffer) {
 //Get the index based on the buffer being a ring buffer
 inline tfxU32 tfx__get_circular_index(tfx_soa_buffer_t *buffer, tfxU32 index) {
 	return (buffer->start_index + index) % buffer->capacity;
+}
+
+tfxINTERNAL inline tfxU32 tfx__next_circular_index(tfxU32 index, tfxU32 capacity) {
+	index++;
+	return index == capacity ? 0 : index;
 }
 
 
@@ -4468,7 +4296,6 @@ typedef struct tfx_storage_s {
 	bool global_layout_changed;							//A library was created or freed since the last sync
 	bool global_layout_complete;						//Every library was placed by the last sync
 	float gpu_sizing_update_rate;						//tfx_SetGPUSizingUpdateRate
-	tfx_ribbon_buffer_requirements ribbon_buffer_requirements;
 #ifdef _WIN32
 	void *threads[tfxMAX_THREADS];
 #else
@@ -4488,6 +4315,7 @@ typedef struct tfx_context_s {
 	tfxU32 stage_index_counter;
 	tfxU32 library_path_cache_counter;
 	tfxU32 volatile tracy_worker_count;
+	volatile tfx_thread_access icospheres_ready;
 	tfx_vector_t<tfx_vec3_t> icosphere_points[6];
 } tfx_context_t;
 
@@ -4717,10 +4545,6 @@ tfxINTERNAL inline int tfx__create_worker_thread(tfx_storage_t * storage, int th
 	) == 0;
 #endif
 }
-
-// Thread cleanup helper function. Implemented in timelinefx.cpp: the Win32 path
-// uses WaitForSingleObject/CloseHandle which need <Windows.h>.
-void tfx__cleanup_thread(tfx_storage_t *storage, int thread_index);
 
 // Create a single thread that runs a function once (not a pool worker).
 // Use tfx__join_thread to wait for it to complete and clean up the handle.
@@ -6667,9 +6491,12 @@ typedef struct tfx_control_work_entry_s {
 	float global_intensity;
 	float global_noise;
 	float effect_hue;					//Turns, 0 for an emitter excluded from global hue
-	//Resolved once per emitter per frame by tfx_setup_forces_policy. Lives here rather than in the policy
-	//context so the context stays small enough to keep living in registers across the chain, which is the
-	//cost the force list was always most likely to pay. Only the entries that can contribute are written.
+}tfx_control_work_entry_t;
+
+//Resolved once per emitter batch by tfx_setup_forces_policy. Held on the stack inside tfx__control_particles
+//and pointed to from ctx.forces so tfx_control_work_entry_t stays compact in the work queue and ctx stays
+//small enough to live in registers across the policy chain.
+typedef struct tfx_resolved_forces_s {
 	tfx_force_resolved_t resolved_forces[tfxMAX_FORCES];
 	//Where each type's run sits inside resolved_forces. Grouping them at setup is what keeps the type switch out
 	//of the particle loop: each group is walked by its own monomorphic loop, and a type nobody authored is an
@@ -6687,7 +6514,7 @@ typedef struct tfx_control_work_entry_s {
 	float location_delay;
 	float location_loop_length;
 	float location_inverse_loop_length;
-}tfx_control_work_entry_t;
+} tfx_resolved_forces_t;
 
 typedef struct tfx_stage_work_entry_s {
 	tfx_stage pm;
@@ -6719,11 +6546,6 @@ typedef struct tfx_sort_work_entry_s {
 	tfx_vector_t<tfx_depth_index_t> *depth_indexes;
 } tfx_sort_work_entry_t;
 
-
-typedef struct tfx_animation_instance_ribbon_data_s {
-	tfxU32 ribbon_count;                //The number of ribbons to be drawn per emitter
-	tfxU32 offset_into_ribbon_data;     //The starting ofset in the buffer that contains all the ribbon data
-} tfx_animation_instance_ribbon_data_t;
 
 //An anim instance is used to let the gpu know where to draw an animation with sprite data. 64 bytes
 typedef struct tfx_animation_instance_s {
@@ -6819,8 +6641,6 @@ typedef struct tfx_animation_manager_s {
 	//These can be looked up byt the sprite in the compute shader and the values applied to the sprite
 	//before going to the vertex shader
 	tfx_vector_t<tfx_gpu_particle_properties_t> emitter_properties;
-	//Each animation has sprite data settings that contains properties about each animation
-	tfx_vector_t<tfx_sprite_data_settings_t> sprite_data_settings;
 	//Every animation that gets added to the animation manager gets info added here that describes
 	//where to find the relevent sprite data in the buffer and contains other frame meta about the 
 	//animation
@@ -6853,7 +6673,6 @@ typedef struct tfx_animation_manager_s {
 	tfx_vector_t<tfx_ribbon_instance_data_t> ribbon_data;
 	tfx_vector_t<tfx_ribbon_segment_t> ribbon_segment_data;
 	tfx_vector_t<tfx_animation_ribbon_properties_t> ribbon_properties;
-	tfx_vector_t<tfx_animation_instance_ribbon_data_t> ribbon_property_metrics;
 	tfx_vector_t<tfx_gpu_graph_data_t> ribbon_graph_data;		//Each ribbon emitter's graph lookups, copied when its sprite data is added so playback needs no library
 	tfx_vector_t<tfx_animation_ribbon_bucket_t> animation_ribbon_buckets;
 } tfx_animation_manager_t;
@@ -6983,7 +6802,6 @@ typedef struct tfx_stage_s {
 	//Bank slots whose memory was freed, reused before a new slot is added
 	tfx_vector_t<tfxU32> empty_particle_banks;
 	tfx_vector_t<tfxU32> empty_particle_location_banks;
-	tfx_storage_map_t<tfx_vector_t<tfxU32>> free_ribbon_segment_lists;
 	tfx_storage_map_t<tfx_ribbon_bucket_t> ribbon_segment_buckets;
 	//GPU particle simulation, only used when info.gpu_particle_capacity is set
 	tfx_vector_t<tfx_gpu_particle_group_t> gpu_groups;		//One per run_on_gpu emitter instance, indexed by state_properties.gpu_group_index
@@ -7020,8 +6838,6 @@ typedef struct tfx_stage_s {
 	tfx_vector_t<tfx_control_ribbon_work_entry_t> ribbon_control_work;
 	tfx_vector_t<tfx_particle_age_work_entry_t> age_work;
 	tfx_vector_t<tfx_warmup_entry_t> warmup_effects[2];
-	tfx_vector_t<tfxParticleID> particle_indexes;
-	tfx_vector_t<tfxU32> free_particle_indexes;
 	tfx_vector_t<tfx_effect_index_t> effects_in_use[2];
 	tfx_vector_t<tfxU32> control_emitter_queue;
 	tfx_vector_t<tfx_effect_index_t> free_effects;
@@ -7035,7 +6851,6 @@ typedef struct tfx_stage_s {
 	tfx_vector_t<tfx_gpu_ribbon_emitter_t> gpu_ribbon_emitters;
 	tfx_vector_t<tfx_ribbon_emitter_state_t> ribbon_emitters;
 	tfx_vector_t<tfx_spawn_work_entry_t *> deffered_spawn_work;
-	tfx_vector_t<tfx_ribbon_work_entry_t *> deffered_ribbon_spawn_work;
 	tfx_vector_t<tfx_user_spawn_locations_t *> user_spawn_location_lists;
 	//Filled while emitters update one at a time and only read by the deferred spawn work after, so it can grow freely
 	tfx_vector_t<tfx_user_spawn_run_t> user_spawn_runs;
@@ -7146,6 +6961,7 @@ typedef struct tfx_stage_s {
 	tfx_vec3_t global_wind_medium;
 	tfxU32 resolved_global_force_count;
 	bool has_global_wind;
+	bool global_forces_dirty;
 	bool requested_global_forces_enabled;
 	bool active_global_forces_enabled;
 	tfxU32 requested_global_force_count;
@@ -7492,19 +7308,25 @@ tfxINTERNAL inline tfxKey tfx__trail_bucket_key(tfxU32 segment_count, tfxU32 tes
 	TFX_ASSERT(trail_points_log2 >= 3u && trail_points_log2 <= 8u && layer < tfxLAYERS);
 	return ((tfxKey)sort_key << 32) | ((tfxKey)layer << 24) | ((tfxKey)tessellation << 21) | ((tfxKey)trail_points_log2 << 16) | segment_count;
 }
+tfxINTERNAL inline tfxU32 tfx__round_trail_max_points(tfxU32 max_points) {
+	if (max_points == 0u) {
+		return 0u;
+	}
+	if (max_points <= tfxTRAIL_MIN_POINTS) {
+		return tfxTRAIL_MIN_POINTS;
+	}
+	if (max_points >= tfxTRAIL_MAX_POINTS) {
+		return tfxTRAIL_MAX_POINTS;
+	}
+	tfxU32 points = tfxTRAIL_MIN_POINTS;
+	while (points < max_points) {
+		points <<= 1u;
+	}
+	return points;
+}
 tfxINTERNAL inline tfxU32 tfx__sanitize_trail_points(tfxU32 max_points, float trail_time, float frame_length) {
 	if (max_points != 0u) {
-		if (max_points <= tfxTRAIL_MIN_POINTS) {
-			return tfxTRAIL_MIN_POINTS;
-		}
-		if (max_points >= tfxTRAIL_MAX_POINTS) {
-			return tfxTRAIL_MAX_POINTS;
-		}
-		tfxU32 points = tfxTRAIL_MIN_POINTS;
-		while (points < max_points) {
-			points <<= 1u;
-		}
-		return points;
+		return tfx__round_trail_max_points(max_points);
 	}
 	const float step = frame_length > 0.f ? frame_length : (1000.f / 60.f);
 	const float wanted = (trail_time / step) + 2.f;
@@ -7536,7 +7358,6 @@ tfxINTERNAL void tfx__free_ribbon(tfx_stage pm, tfxKey bucket_id, tfxU32 ribbon_
 tfxINTERNAL tfxU32 tfx__grab_particle_location_lists(tfx_stage pm, tfxKey emitter_hash, tfxU32 reserve_amount);
 tfxINTERNAL void tfx__init_ribbon_segment_buffer(tfx_stage pm, tfxKey bucket_id, tfx_ribbon_bucket_info_t *bucket_info, tfxU32 sort_key, tfxU32 layer, tfxU32 tessellation);
 tfxINTERNAL tfxKey tfx__ribbon_path_cache_key(tfx_library library, tfxU32 path_attributes, tfxU32 samples_per_segment);
-tfxINTERNAL bool tfx__validate_package(tfx_package package);
 
 
 tfxAPI_EDITOR void tfx__initialise_dictionary(tfx_data_types_dictionary_t *dictionary);
@@ -7594,7 +7415,7 @@ tfxAPI_EDITOR const char *tfx__stream_context_tag(tfxU32 context);
 //True when the whole line is a block tag or, from files before version 12, the context's number
 tfxAPI_EDITOR bool tfx__read_stream_context_line(const char *line, tfxU32 length, tfxU32 *context);
 tfxAPI_EDITOR tfx_str256_t tfx__get_property_as_string(tfx_effect_descriptor effect, tfx_str256_t property_name);
-tfxAPI_EDITOR void tfx__assign_property_from_string(tfx_effect_descriptor effect, tfx_str256_t property_name, const char *value);
+tfxAPI_EDITOR void tfx__assign_property_from_string(tfx_effect_descriptor effect, const char *property_name, const char *value, tfxU32 file_version = 0);
 tfxAPI_EDITOR void tfx__assign_property_line(tfx_effect_descriptor effect, tfx_vector_t<tfx_str256_t> *pair, tfxU32 file_version);
 tfxINTERNAL void tfx__assign_descriptor_property(tfx_effect_descriptor effect, const char *field_name, const tfx_property_value_t *value, tfxU32 file_version);
 tfxAPI_EDITOR void tfx__assign_graph_node_data(tfx_effect_descriptor effect, tfx_vector_t<tfx_str256_t> *values);
@@ -7612,14 +7433,24 @@ tfxINTERNAL tfxErrorFlags tfx__read_package_library_version(const char *path, tf
 
 
 tfxINTERNAL void tfx__update_library_control_profiles(tfx_library library);
-tfxINTERNAL tfxU64 tfx__pack16bit_quaternion(tfx_quaternion_t v);
-tfxAPI_EDITOR tfxU64 tfx__pack16bit_quaternion_for_gpu(tfx_quaternion_t q);
-tfxAPI_EDITOR tfx_quaternion_t tfx__unpack16bit_quaternion_from_gpu(tfxU64 q);
+tfxAPI_EDITOR tfxU64 tfx__pack16bit_quaternion(tfx_quaternion_t v);
 tfxINTERNAL tfxWideInt tfx__wide_pack8bitunorm_xyz(tfxWideFloat const &v_x, tfxWideFloat const &v_y, tfxWideFloat const &v_z);
 tfxINTERNAL void tfx__wide_unpack16bit(tfxWideInt xy, tfxWideInt zw, tfxWideFloat &x, tfxWideFloat &y, tfxWideFloat &z, tfxWideFloat &w);
-tfxINTERNAL tfx_quaternion_t tfx__unpack16bit_quaternion(tfxU64 in);
-tfxINTERNAL tfx_vec3_t tfx__get_emission_direction_3d(tfx_stage pm, tfx_library library, tfx_random_t *random, tfx_particle_emitter_state_t &emitter, float emission_pitch, float emission_yaw, float emission_range, tfx_vec3_t spawn_offset, tfx_vec3_t shape_scale, const tfx_emission_step_t *emission_step);
-tfxINTERNAL tfx_vec3_t tfx__orient_emission_direction(const tfx_particle_emitter_state_t &emitter, tfx_emission_type emission_type, tfx_vec3_t to_handle, float emission_pitch, float emission_yaw, const tfx_emission_step_t *emission_step);
+tfxAPI_EDITOR tfx_quaternion_t tfx__unpack16bit_quaternion(tfxU64 in);
+typedef struct tfx_emission_orientation_s {
+	float sin_pitch;
+	float cos_pitch;
+	float sin_yaw;
+	float cos_yaw;
+	float cone;
+	float min_z;
+	tfx_vec3_t fan_axis;
+	bool remap_camera;
+	bool rotate_to_world;
+} tfx_emission_orientation_t;
+
+tfxINTERNAL tfx_vec3_t tfx__get_emission_direction_3d(tfx_random_t *random, tfx_particle_emitter_state_t &emitter, tfx_emission_type emission_type, tfx_emission_direction emission_direction, const tfx_emission_orientation_t *orientation, tfx_vec3_t spawn_offset, tfx_vec3_t shape_scale, const tfx_emission_step_t *emission_step);
+tfxINTERNAL tfx_vec3_t tfx__orient_emission_direction(const tfx_particle_emitter_state_t &emitter, tfx_vec3_t to_handle, const tfx_emission_orientation_t *orientation, const tfx_emission_step_t *emission_step);
 tfxINTERNAL tfx_quaternion_t tfx__get_path_rotation_3d(tfx_random_t *random, float range, float pitch, float yaw, bool y_axis_only);
 tfxINTERNAL tfxU32 tfx__permute_index(tfxU32 index, tfxU32 length, tfxU32 seed);
 tfxINTERNAL void tfx__begin_angle_steps(tfx_angle_step_iterator_t *iterator, const tfx_angle_steps_t *steps, float range, float centre, tfxU32 ordinal, tfxU32 seed);
@@ -7708,7 +7539,7 @@ tfxINTERNAL float tfx__get_linear_graph_value_by_percent_of_life(tfx_graph_t *gr
 tfxAPI_EDITOR tfx_attribute_node_t *tfx__get_graph_first_node(tfx_graph_t *graph);
 tfxAPI_EDITOR float tfx__get_graph_first_value(tfx_graph_t *graph);
 tfxAPI_EDITOR float tfx__get_graph_last_value(tfx_graph_t *graph);
-tfxAPI_EDITOR void tfx__reset_graph(tfx_graph_t *graph, float first_node_value, tfx_graph_preset preset, bool add_node = true, float max_frames = 0);
+tfxAPI_EDITOR void tfx__reset_graph(tfx_graph_t *graph, float first_node_value, tfx_graph_preset preset, bool add_node = true);
 tfxAPI_EDITOR void tfx__reset_lod_graph(tfx_graph_t *graph, tfx_graph_type type);
 tfxAPI_EDITOR void tfx__clear_graph_to_one(tfx_graph_t *graph, float value);
 tfxAPI_EDITOR void tfx__free_graph(tfx_graph_t *graph);
@@ -7901,7 +7732,6 @@ tfxINTERNAL void tfx__free_library_ribbon_properties(tfx_library library, tfxU32
 tfxAPI_EDITOR void tfx__free_library_trail_properties(tfx_library library, tfxU32 index);
 tfxINTERNAL void tfx__free_library_shared_properties(tfx_library library, tfxU32 index);
 tfxINTERNAL tfxU32 tfx__clone_library_graph_list(tfx_library library, tfxU32 source_index, tfx_library destination_library);
-tfxINTERNAL tfxU32 tfx__clone_library_transform_graph_list(tfx_library library, tfxU32 source_index, tfx_library destination_library);
 tfxINTERNAL bool tfx__name_exists(tfx_vector_t<tfx_effect_descriptor> *list, const char *name);
 tfxINTERNAL tfx_str64_t tfx__find_new_effect_name(tfx_vector_t<tfx_effect_descriptor> *list, const tfx_str64_t *effect_name);
 tfxINTERNAL tfx_str256_t tfx__find_new_path_name(tfx_library library, const char *path);
@@ -7941,7 +7771,6 @@ tfxAPI_EDITOR void tfx__end_emitter_block(tfx_effect_descriptor emitter, tfx_eff
 tfxAPI_EDITOR void tfx__end_ribbon_block(tfx_effect_descriptor ribbon, tfx_effect_descriptor effect);
 tfxAPI_EDITOR void tfx__end_effect_block(tfx_effect_descriptor effect);
 tfxAPI_EDITOR void tfx__end_trail_block(tfx_effect_descriptor trail);
-tfxINTERNAL tfxU32 tfx__round_trail_max_points(tfxU32 max_points);
 tfxAPI_EDITOR bool tfx__sync_trail_style_from_descriptor(tfxTrailStyleID style_id, tfx_effect_descriptor trail_descriptor);
 tfxINTERNAL void tfx__retire_stage_trails_for_style(tfx_stage stage, tfxTrailStyleID style_id);
 tfxINTERNAL void tfx__refresh_library_trail_styles(tfx_library library);
@@ -7971,14 +7800,6 @@ tfxINTERNAL void tfx__remap_paired_emitters(tfx_effect_descriptor emitter_cloned
 tfxAPI_EDITOR void tfx__clone_effect(tfx_effect_descriptor effect_to_clone, tfx_effect_descriptor clone, tfx_library destination_library, tfxEffectCloningFlags flags = 0);
 tfxINTERNAL void tfx__swap_depth_index(tfx_depth_index_t *left, tfx_depth_index_t *right);
 tfxINTERNAL bool tfx__is_ordered_effect_state(tfx_effect_state_t *effect);
-tfxINTERNAL void tfx__assign_sprite_data_metrics_property_u32(tfx_sprite_data_metrics_t *metrics, tfx_str256_t *field, tfxU32 value, tfxU32 file_version);
-tfxINTERNAL void tfx__assign_sprite_data_metrics_property_float(tfx_sprite_data_metrics_t *metrics, tfx_str256_t *field, float value, tfxU32 file_version);
-tfxINTERNAL void tfx__assign_sprite_data_metrics_property_str(tfx_sprite_data_metrics_t *metrics, tfx_str256_t *field, const char *value, tfxU32 file_version);
-tfxINTERNAL void tfx__assign_frame_meta_property_u32(tfx_frame_meta_t *metrics, tfx_str256_t *field, tfxU32 value, tfxU32 file_version);
-tfxINTERNAL void tfx__assign_frame_meta_property_vec3(tfx_frame_meta_t *metrics, tfx_str256_t *field, tfx_vec3_t value, tfxU32 file_version);
-tfxINTERNAL void tfx__assign_animation_emitter_property_u32(tfx_gpu_particle_properties_t *properties, tfx_str256_t *field, tfxU32 value, tfxU32 file_version);
-tfxINTERNAL void tfx__assign_animation_emitter_property_float(tfx_gpu_particle_properties_t *properties, tfx_str256_t *field, float value, tfxU32 file_version);
-tfxINTERNAL void tfx__assign_animation_emitter_property_vec2(tfx_gpu_particle_properties_t *properties, tfx_str256_t *field, tfx_vec2_t value, tfxU32 file_version);
 tfxINTERNAL void tfx__assign_node_data(tfx_attribute_node_t *node, tfx_vector_t<tfx_str256_t> *values);
 tfxINTERNAL tfx_vec3_t tfx__str_to_vec3(tfx_vector_t<tfx_str256_t> *str);
 tfxINTERNAL tfx_vec2_t tfx__str_to_vec2(tfx_vector_t<tfx_str256_t> *str);
@@ -8001,9 +7822,14 @@ tfxINTERNAL inline float tfx__quake_sqrt(float number) {
 	conv.f = conv.f * (threehalfs - (x2 * conv.f * conv.f));
 	return conv.f;
 }
+tfxINTERNAL inline tfxU32 tfx__icosphere_point_count(tfxU32 subdivision) {
+	static const tfxU32 counts[6] = { 42, 162, 642, 2562, 10242, 40962 };
+	return counts[tfxMin(subdivision, 5u)];
+}
 tfxINTERNAL void tfx__make_icospheres();
+tfxINTERNAL void tfx__ensure_icospheres();
 tfxINTERNAL int tfx__vertex_for_edge(tfx_storage_map_t<int> *point_cache, tfx_vector_t<tfx_vec3_t> *vertices, int first, int second);
-tfxINTERNAL void tfx__sub_divide_icosphere(tfx_storage_map_t<int> *point_cache, tfx_vector_t<tfx_vec3_t> *vertices, tfx_vector_t<tfx_face_t> *triangles, tfx_vector_t<tfx_face_t> *result);
+tfxINTERNAL void tfx__sub_divide_icosphere(tfx_storage_map_t<int> *point_cache, tfx_vector_t<tfx_vec3_t> *vertices, tfx_vector_t<tfx_face_t> *triangles, tfx_vector_t<tfx_face_t> *result, bool build_faces);
 tfxINTERNAL int tfx__sort_icosphere_points(void const *left, void const *right);
 tfxINTERNAL int tfx__sort_depth(void const *left, void const *right);
 tfxINTERNAL void tfx__insertion_sort_depth(tfx_work_queue_t *queue, void *work_entry);
@@ -8013,7 +7839,6 @@ tfxINTERNAL float tfx__dot_product_vec3(const tfx_vec3_t *a, const tfx_vec3_t *b
 tfxINTERNAL inline tfx_vec3_t tfx__normalize_vec3_fast(tfx_vec3_t const *v) { return *v * tfx__quake_sqrt(tfx__dot_product_vec3(v, v)); }
 tfxINTERNAL tfxU32 tfx__pack10bit_unsigned(tfx_vec3_t const *v);
 tfxINTERNAL tfx_vec3_t tfx__unpack10bit_unsigned(tfxU32 in);
-tfxINTERNAL float tfx__gamma_correct(float color, float gamma = tfxGAMMA);
 tfxINTERNAL tfx_vec3_t tfx__interpolate_vec3(float tween, tfx_vec3_t from, tfx_vec3_t to);
 tfxINTERNAL float tfx__interpolate_float(float tween, float from, float to);
 
@@ -8583,7 +8408,7 @@ struct tfx_position_policy_context {
 	//Both endpoints are integrated exactly at setup and the per particle draw lerps between them.
 	tfxWideFloat drag_alpha_variation;
 	tfxWideFloat acceleration_scale_variation;
-	tfxWideFloat drag_alpha_age_scale;
+	tfxWideFloat age_fraction;
 	tfxWideFloat spawn_impulse;
 	tfxWideFloat spawn_impulse_variation;
 	tfxWideFloat life;
@@ -8599,17 +8424,8 @@ struct tfx_position_policy_context {
 	tfxWideFloat emitter_offset_x, emitter_offset_y, emitter_offset_z;
 	tfxWideFloat path_position;
 	tfxWideFloat path_offset;
-	tfxWideFloat path_scale_variation;
 	tfxWideFloat motion_randomness_base;
-	//Frame length relative to a 60fps frame, used to make the motion randomness speed walk
-	//accumulate per unit of time rather than per frame. 1.0 at 60fps.
-	tfxWideInt capture_after_transform;
-	tfx_vector_align_type vector_align_type;
-	tfx_emission_type emission_type;
-	tfx_control_work_entry_t *work_entry;
-	tfx_instance_t *sprites;
-	tfxU32 running_sprite_index;
-	tfxU32 start_diff;
+	tfx_resolved_forces_t *forces;
 	tfxWideInt capture_after_transform_flag;
 	tfx_particle_emitter_state_t *emitter;
 	tfx_emitter_path_t *path;
@@ -8625,7 +8441,7 @@ struct tfx_position_policy_context {
 	tfx_wide_easing_function motion_randomness_easing;
 	tfxWideFloat force_medium_x, force_medium_y, force_medium_z;
 	tfxContextPolicyFlags flags;
-	tfx_location_fluctuation_t location_fluctuations[tfxMAX_FORCES];	//Indexed like work_entry->resolved_forces
+	tfx_location_fluctuation_t location_fluctuations[tfxMAX_FORCES];	//Indexed like ctx.forces->resolved_forces
 	tfx_user_spawn_locations_t *global_relative_locations;				//Non-null when a relative bank transforms global forces through user spawn locations
 	tfx_vec3_t global_relative_handle;
 };
@@ -8656,10 +8472,6 @@ struct tfx_setup_line_policy {
 	static void apply(tfx_control_work_entry_t *work_entry, tfx_position_policy_context &ctx);
 };
 
-struct tfx_setup_transform_policy {
-	static void apply(tfx_control_work_entry_t *work_entry, tfx_position_policy_context &ctx);
-};
-
 //Control loop policies
 //These policy structs are run inside the particle loop. They should all be inlined at compile time to build the different function
 //variations based on the control profile of the emitter.
@@ -8679,7 +8491,7 @@ struct tfx_apply_life_based_on_path {
 struct tfx_apply_lookup_velocity {
 	static inline void apply(tfxU32 index, tfx_stage pm, tfx_particle_soa_t &bank, tfx_position_policy_context &ctx) {
 		const tfxWideFloat base_velocity = tfxWideLoad(&bank.base_velocity[index]);
-		tfxWideFloat velocity_time = ctx.velocity_easing(ctx.life);
+		tfxWideFloat velocity_time = ctx.velocity_easing ? ctx.velocity_easing(ctx.life) : ctx.life;
 		ctx.lookup_velocity = (ctx.flags & tfx_ctx_policy_flag_velocity_is_bezier_graph) ?
 			tfx__wide_bezier_sampler(velocity_time, ctx.velocity_graph->wide_graph.from, ctx.velocity_graph->wide_graph.curve1, ctx.velocity_graph->wide_graph.curve2, ctx.velocity_graph->wide_graph.to) :
 			tfx__wide_linear_sampler(ctx.velocity_graph->wide_graph.from, ctx.velocity_graph->wide_graph.to, velocity_time);
@@ -8693,7 +8505,7 @@ struct tfx_apply_lookup_velocity {
 struct tfx_apply_lookup_weight {
 	static inline void apply(tfxU32 index, tfx_stage pm, tfx_particle_soa_t &bank, tfx_position_policy_context &ctx) {
 		const tfxWideFloat base_weight = tfxWideLoad(&bank.base_weight[index]);
-		tfxWideFloat weight_time = ctx.weight_easing(ctx.life);
+		tfxWideFloat weight_time = ctx.weight_easing ? ctx.weight_easing(ctx.life) : ctx.life;
 		ctx.lookup_weight = (ctx.flags & tfx_ctx_policy_flag_weight_is_bezier_graph) ? 
 			tfx__wide_bezier_sampler(weight_time, ctx.weight_graph->wide_graph.from, ctx.weight_graph->wide_graph.curve1, ctx.weight_graph->wide_graph.curve2, ctx.weight_graph->wide_graph.to) :
 			tfx__wide_linear_sampler(ctx.weight_graph->wide_graph.from, ctx.weight_graph->wide_graph.to, weight_time);
@@ -9004,10 +8816,10 @@ tfxINTERNAL inline void tfx__wide_rotate_vec3(tfxWideFloat q_x, tfxWideFloat q_y
 }
 
 //What the emitter's age would be at this location: it waits out the spawn delay from the location's own age and loops the same way
-tfxINTERNAL tfxFORCE_INLINE tfxWideFloat tfx__wide_location_time(const tfxWideFloat age, const tfx_control_work_entry_t *work_entry) {
-	const tfxWideFloat running_time = tfxWideMax(tfxWideSub(age, tfxWideSetSingle(work_entry->location_delay)), tfxWideSetZero);
-	const tfxWideFloat loops = tfxWideFloor(tfxWideMul(running_time, tfxWideSetSingle(work_entry->location_inverse_loop_length)));
-	return tfxWideSub(running_time, tfxWideMul(loops, tfxWideSetSingle(work_entry->location_loop_length)));
+tfxINTERNAL tfxFORCE_INLINE tfxWideFloat tfx__wide_location_time(const tfxWideFloat age, const tfx_resolved_forces_t *forces) {
+	const tfxWideFloat running_time = tfxWideMax(tfxWideSub(age, tfxWideSetSingle(forces->location_delay)), tfxWideSetZero);
+	const tfxWideFloat loops = tfxWideFloor(tfxWideMul(running_time, tfxWideSetSingle(forces->location_inverse_loop_length)));
+	return tfxWideSub(running_time, tfxWideMul(loops, tfxWideSetSingle(forces->location_loop_length)));
 }
 
 struct tfx_gathered_locations_t {
@@ -9115,13 +8927,13 @@ tfxINTERNAL tfxFORCE_INLINE bool tfx__wide_gather_spawn_locations(const tfx_user
 
 //Forced inline because a call makes the hot loop save and restore every callee saved vector register on each block
 tfxINTERNAL tfxFORCE_INLINE void tfx__wide_location_frame(tfxU32 index, const tfx_particle_soa_t &bank, const tfx_position_policy_context &ctx, tfx_location_frame_t &frame) {
-	const tfx_control_work_entry_t *work_entry = ctx.work_entry;
-	const tfx_user_spawn_locations_t *location_list = work_entry->force_locations;
-	const tfx_vec3_t anchor = work_entry->force_location_anchor;
+	const tfx_resolved_forces_t *forces = ctx.forces;
+	const tfx_user_spawn_locations_t *location_list = forces->force_locations;
+	const tfx_vec3_t anchor = forces->force_location_anchor;
 	const tfxWideFloat world_x = ctx.position_x.m;
 	const tfxWideFloat world_y = ctx.position_y.m;
 	const tfxWideFloat world_z = ctx.position_z.m;
-	const bool in_place = work_entry->force_locations_in_place;
+	const bool in_place = forces->force_locations_in_place;
 	const bool timed = (ctx.flags & tfx_ctx_policy_flag_location_clock) != 0;
 	frame.rotated = !in_place && (location_list->flags & tfxUserSpawnLocationListFlags_has_rotation) != 0;
 	frame.rotation_x = tfxWideSetZero;
@@ -9144,7 +8956,7 @@ tfxINTERNAL tfxFORCE_INLINE void tfx__wide_location_frame(tfxU32 index, const tf
 		return;
 	}
 	if (timed) {
-		frame.location_time = tfx__wide_location_time(gathered.age, work_entry);
+		frame.location_time = tfx__wide_location_time(gathered.age, forces);
 	}
 	if (in_place) {
 		frame.position_x = world_x;
@@ -9210,7 +9022,7 @@ tfxINTERNAL inline tfxWideFloat tfx__wide_noise_delay(const tfx_force_resolved_t
 
 //Forced inline so the hot noise loop stays register-allocated without vector spills
 tfxINTERNAL tfxFORCE_INLINE void tfx__wide_sample_noise_coordinates(tfx_particle_soa_t &bank, tfxU32 index, tfx_position_policy_context &ctx, tfxWideFloat &out_x, tfxWideFloat &out_y, tfxWideFloat &out_z) {
-	tfxWideFloat velocity_turbulance_time = ctx.velocity_turbulance_easing(ctx.life);
+	tfxWideFloat velocity_turbulance_time = ctx.velocity_turbulance_easing ? ctx.velocity_turbulance_easing(ctx.life) : ctx.life;
 	ctx.lookup_velocity_turbulance = (ctx.flags & tfx_ctx_policy_flag_velocity_turbulance_is_bezier_graph) ?
 		tfx__wide_bezier_sampler(velocity_turbulance_time, ctx.velocity_turbulance_graph->wide_graph.from, ctx.velocity_turbulance_graph->wide_graph.curve1, ctx.velocity_turbulance_graph->wide_graph.curve2, ctx.velocity_turbulance_graph->wide_graph.to) :
 		tfx__wide_linear_sampler(ctx.velocity_turbulance_graph->wide_graph.from, ctx.velocity_turbulance_graph->wide_graph.to, velocity_turbulance_time);
@@ -9218,7 +9030,7 @@ tfxINTERNAL tfxFORCE_INLINE void tfx__wide_sample_noise_coordinates(tfx_particle
 		ctx.lookup_velocity_turbulance = tfxOSCILLATOR_WIDE_APPLY(ctx.lookup_velocity_turbulance, velocity_turbulance_time, ctx.velocity_turbulance_graph->wide_oscillator);
 	}
 
-	tfxWideFloat noise_resolution_time = ctx.noise_resolution_easing(ctx.life);
+	tfxWideFloat noise_resolution_time = ctx.noise_resolution_easing ? ctx.noise_resolution_easing(ctx.life) : ctx.life;
 	ctx.lookup_noise_resolution = (ctx.flags & tfx_ctx_policy_flag_noise_resolution_is_bezier_graph) ?
 		tfx__wide_bezier_sampler(noise_resolution_time, ctx.noise_resolution_graph->wide_graph.from, ctx.noise_resolution_graph->wide_graph.curve1, ctx.noise_resolution_graph->wide_graph.curve2, ctx.noise_resolution_graph->wide_graph.to) :
 		tfx__wide_linear_sampler(ctx.noise_resolution_graph->wide_graph.from, ctx.noise_resolution_graph->wide_graph.to, noise_resolution_time);
@@ -9355,7 +9167,7 @@ template <bool at_locations>
 tfxINTERNAL inline void tfx__wide_apply_white_noise_force(const tfx_force_resolved_t *force, tfx_particle_soa_t &bank, tfxU32 index, tfx_position_policy_context &ctx, const tfx_location_frame_t *frame) {
 	tfxWideInt uid = tfxWideLoadi((tfxWideIntLoader *)&bank.uid[index]);
 
-	tfxWideFloat motion_randomness_time = ctx.motion_randomness_easing(ctx.life);
+	tfxWideFloat motion_randomness_time = ctx.motion_randomness_easing ? ctx.motion_randomness_easing(ctx.life) : ctx.life;
 	tfxWideFloat lookup_motion_randomness = (ctx.flags & tfx_ctx_policy_flag_motion_randomness_is_bezier_graph) ?
 		tfx__wide_bezier_sampler(motion_randomness_time, ctx.motion_randomness_graph->wide_graph.from, ctx.motion_randomness_graph->wide_graph.curve1, ctx.motion_randomness_graph->wide_graph.curve2, ctx.motion_randomness_graph->wide_graph.to) :
 		tfx__wide_linear_sampler(ctx.motion_randomness_graph->wide_graph.from, ctx.motion_randomness_graph->wide_graph.to, motion_randomness_time);
@@ -9406,7 +9218,7 @@ tfxINTERNAL tfxFORCE_INLINE void tfx__wide_apply_location_forces(const tfx_locat
 	if (frame.alive_bits == 0) {
 		return;
 	}
-	const tfx_control_work_entry_t *work_entry = ctx.work_entry;
+	const tfx_resolved_forces_t *forces = ctx.forces;
 	const tfxWideFloat world_x = ctx.position_x.m;
 	const tfxWideFloat world_y = ctx.position_y.m;
 	const tfxWideFloat world_z = ctx.position_z.m;
@@ -9424,17 +9236,17 @@ tfxINTERNAL tfxFORCE_INLINE void tfx__wide_apply_location_forces(const tfx_locat
 		ctx.medium_velocity_y = tfxWideSetZero;
 		ctx.medium_velocity_z = tfxWideSetZero;
 	}
-	const tfxU32 vortex_end = work_entry->force_group_start[tfxForceVortex] + work_entry->force_group_count[tfxForceVortex];
-	for (tfxU32 force_index = work_entry->force_location_start[tfxForceVortex]; force_index != vortex_end; ++force_index) {
-		tfx__wide_apply_vortex_force<false, true>(&work_entry->resolved_forces[force_index], 0.f, ctx.position_x.m, ctx.position_y.m, ctx.position_z.m, ctx.medium_velocity_x, ctx.medium_velocity_y, ctx.medium_velocity_z, &frame, &ctx.location_fluctuations[force_index]);
+	const tfxU32 vortex_end = forces->force_group_start[tfxForceVortex] + forces->force_group_count[tfxForceVortex];
+	for (tfxU32 force_index = forces->force_location_start[tfxForceVortex]; force_index != vortex_end; ++force_index) {
+		tfx__wide_apply_vortex_force<false, true>(&forces->resolved_forces[force_index], 0.f, ctx.position_x.m, ctx.position_y.m, ctx.position_z.m, ctx.medium_velocity_x, ctx.medium_velocity_y, ctx.medium_velocity_z, &frame, &ctx.location_fluctuations[force_index]);
 	}
-	const tfxU32 attract_end = work_entry->force_group_start[tfxForceAttract] + work_entry->force_group_count[tfxForceAttract];
-	for (tfxU32 force_index = work_entry->force_location_start[tfxForceAttract]; force_index != attract_end; ++force_index) {
-		tfx__wide_apply_attract_force<false, true>(&work_entry->resolved_forces[force_index], 0.f, ctx.position_x.m, ctx.position_y.m, ctx.position_z.m, ctx.medium_velocity_x, ctx.medium_velocity_y, ctx.medium_velocity_z, &frame);
+	const tfxU32 attract_end = forces->force_group_start[tfxForceAttract] + forces->force_group_count[tfxForceAttract];
+	for (tfxU32 force_index = forces->force_location_start[tfxForceAttract]; force_index != attract_end; ++force_index) {
+		tfx__wide_apply_attract_force<false, true>(&forces->resolved_forces[force_index], 0.f, ctx.position_x.m, ctx.position_y.m, ctx.position_z.m, ctx.medium_velocity_x, ctx.medium_velocity_y, ctx.medium_velocity_z, &frame);
 	}
-	const tfxU32 shockwave_end = work_entry->force_group_start[tfxForceShockwave] + work_entry->force_group_count[tfxForceShockwave];
-	for (tfxU32 force_index = work_entry->force_location_start[tfxForceShockwave]; force_index != shockwave_end; ++force_index) {
-		tfx__wide_apply_location_shockwave_force(&work_entry->resolved_forces[force_index], frame.location_time, ctx);
+	const tfxU32 shockwave_end = forces->force_group_start[tfxForceShockwave] + forces->force_group_count[tfxForceShockwave];
+	for (tfxU32 force_index = forces->force_location_start[tfxForceShockwave]; force_index != shockwave_end; ++force_index) {
+		tfx__wide_apply_location_shockwave_force(&forces->resolved_forces[force_index], frame.location_time, ctx);
 	}
 	if (separate) {
 		if (frame.rotated) {
@@ -9462,22 +9274,22 @@ struct tfx_apply_forces_policy {
 		ctx.medium_velocity_y = ctx.force_medium_y;
 		ctx.medium_velocity_z = ctx.force_medium_z;
 
-		const tfx_control_work_entry_t *work_entry = ctx.work_entry;
+		const tfx_resolved_forces_t *forces = ctx.forces;
 		if (ctx.flags & tfx_ctx_policy_flag_has_position_forces) {
-			const tfxU32 vortex_start = work_entry->force_group_start[tfxForceVortex];
-			const tfxU32 vortex_end = work_entry->force_location_start[tfxForceVortex];
+			const tfxU32 vortex_start = forces->force_group_start[tfxForceVortex];
+			const tfxU32 vortex_end = forces->force_location_start[tfxForceVortex];
 			for (tfxU32 force_index = vortex_start; force_index != vortex_end; ++force_index) {
-				tfx__wide_apply_vortex_force<false, false>(&work_entry->resolved_forces[force_index], 0.f, ctx.position_x.m, ctx.position_y.m, ctx.position_z.m, ctx.medium_velocity_x, ctx.medium_velocity_y, ctx.medium_velocity_z, nullptr, nullptr);
+				tfx__wide_apply_vortex_force<false, false>(&forces->resolved_forces[force_index], 0.f, ctx.position_x.m, ctx.position_y.m, ctx.position_z.m, ctx.medium_velocity_x, ctx.medium_velocity_y, ctx.medium_velocity_z, nullptr, nullptr);
 			}
-			const tfxU32 attract_start = work_entry->force_group_start[tfxForceAttract];
-			const tfxU32 attract_end = work_entry->force_location_start[tfxForceAttract];
+			const tfxU32 attract_start = forces->force_group_start[tfxForceAttract];
+			const tfxU32 attract_end = forces->force_location_start[tfxForceAttract];
 			for (tfxU32 force_index = attract_start; force_index != attract_end; ++force_index) {
-				tfx__wide_apply_attract_force<false, false>(&work_entry->resolved_forces[force_index], 0.f, ctx.position_x.m, ctx.position_y.m, ctx.position_z.m, ctx.medium_velocity_x, ctx.medium_velocity_y, ctx.medium_velocity_z, nullptr);
+				tfx__wide_apply_attract_force<false, false>(&forces->resolved_forces[force_index], 0.f, ctx.position_x.m, ctx.position_y.m, ctx.position_z.m, ctx.medium_velocity_x, ctx.medium_velocity_y, ctx.medium_velocity_z, nullptr);
 			}
-			const tfxU32 shockwave_start = work_entry->force_group_start[tfxForceShockwave];
-			const tfxU32 shockwave_end = work_entry->force_location_start[tfxForceShockwave];
+			const tfxU32 shockwave_start = forces->force_group_start[tfxForceShockwave];
+			const tfxU32 shockwave_end = forces->force_location_start[tfxForceShockwave];
 			for (tfxU32 force_index = shockwave_start; force_index != shockwave_end; ++force_index) {
-				const tfx_force_resolved_t *force = &work_entry->resolved_forces[force_index];
+				const tfx_force_resolved_t *force = &forces->resolved_forces[force_index];
 				tfx__wide_apply_shockwave_force<false>(force, 0.f, 0.f, force->shockwave.front, ctx.position_x.m, ctx.position_y.m, ctx.position_z.m, ctx.medium_velocity_x, ctx.medium_velocity_y, ctx.medium_velocity_z);
 			}
 		}
@@ -9488,9 +9300,9 @@ struct tfx_apply_forces_policy {
 			tfx__wide_location_frame(index, bank, ctx, location_frame);
 			frame = &location_frame;
 			//Only winds some locations haven't reached get here, the rest are in the summed flow
-			const tfxU32 wind_end = work_entry->force_group_start[tfxForceWind] + work_entry->force_group_count[tfxForceWind];
-			for (tfxU32 force_index = work_entry->force_group_start[tfxForceWind]; force_index != wind_end; ++force_index) {
-				const tfx_force_resolved_t *force = &work_entry->resolved_forces[force_index];
+			const tfxU32 wind_end = forces->force_group_start[tfxForceWind] + forces->force_group_count[tfxForceWind];
+			for (tfxU32 force_index = forces->force_group_start[tfxForceWind]; force_index != wind_end; ++force_index) {
+				const tfx_force_resolved_t *force = &forces->resolved_forces[force_index];
 				const tfxWideFloat on = tfx__wide_location_delay_reached(force, location_frame);
 				ctx.medium_velocity_x = tfxWideAdd(ctx.medium_velocity_x, tfxWideAnd(on, force->axis_x));
 				ctx.medium_velocity_y = tfxWideAdd(ctx.medium_velocity_y, tfxWideAnd(on, force->axis_y));
@@ -9502,20 +9314,20 @@ struct tfx_apply_forces_policy {
 		}
 
 		//Note:There can only be one noise type in the forces so no need for for loop here
-		if (work_entry->force_group_count[tfxForceNoise]) {
-			const tfxU32 noise_index = work_entry->force_group_start[tfxForceNoise];
-			switch (work_entry->resolved_forces[noise_index].noise.algorithm) {
+		if (forces->force_group_count[tfxForceNoise]) {
+			const tfxU32 noise_index = forces->force_group_start[tfxForceNoise];
+			switch (forces->resolved_forces[noise_index].noise.algorithm) {
 				case tfxSimplexNoise:
-					tfx__wide_apply_noise_simplex_force<at_locations>(&work_entry->resolved_forces[noise_index], bank, index, ctx, frame);
+					tfx__wide_apply_noise_simplex_force<at_locations>(&forces->resolved_forces[noise_index], bank, index, ctx, frame);
 					break;
 				case tfxCurlNoise:
-					tfx__wide_apply_noise_curl_force<at_locations>(&work_entry->resolved_forces[noise_index], bank, index, ctx, frame);
+					tfx__wide_apply_noise_curl_force<at_locations>(&forces->resolved_forces[noise_index], bank, index, ctx, frame);
 					break;
 				case tfxValueNoise:
-					tfx__wide_apply_noise_value_force<at_locations>(&work_entry->resolved_forces[noise_index], bank, index, ctx, frame);
+					tfx__wide_apply_noise_value_force<at_locations>(&forces->resolved_forces[noise_index], bank, index, ctx, frame);
 					break;
 				case tfxWhiteNoise:
-					tfx__wide_apply_white_noise_force<at_locations>(&work_entry->resolved_forces[noise_index], bank, index, ctx, frame);
+					tfx__wide_apply_white_noise_force<at_locations>(&forces->resolved_forces[noise_index], bank, index, ctx, frame);
 					break;
 				default:
 					break;
@@ -9674,11 +9486,10 @@ struct tfx_apply_velocity {
 
 		//Weight
 		acceleration_y = tfxWideSub(acceleration_y, ctx.weight);
-		ctx.weight = tfxWideSetZero;
 
-		tfxWideFloat age_fraction = tfxWideMin(tfxWideDiv(age, pm->frame_length_wide), tfxWIDEONE.m);
+		ctx.age_fraction = tfxWideMin(tfxWideDiv(age, pm->frame_length_wide), tfxWIDEONE.m);
 
-		tfxWideFloat frame_fraction = tfxWideMulAdd(ctx.drag_alpha_age_scale, tfxWideSub(age_fraction, tfxWIDEONE.m), tfxWIDEONE.m);
+		tfxWideFloat frame_fraction = tfxWideAdd(tfxWideSub(ctx.age_fraction, tfxWIDEONE.m), tfxWIDEONE.m);
 		tfxWideFloat particle_drag_alpha = ctx.drag_alpha;
 		tfxWideFloat particle_acceleration_scale = ctx.acceleration_scale;
 		if (ctx.flags & tfx_ctx_policy_flag_drag_variation) {
@@ -9712,7 +9523,6 @@ struct tfx_apply_load_path {
 	static inline void apply(tfxU32 index, tfx_stage pm, tfx_particle_soa_t &bank, tfx_position_policy_context &ctx) {
 		ctx.path_position = tfxWideLoad(&bank.path_position[index]);
 		ctx.path_offset = tfxWideLoad(&bank.path_offset[index]);
-		ctx.path_scale_variation = tfxWideLoad(&bank.path_scale_variation[index]);
 	}
 };
 
@@ -9800,9 +9610,10 @@ struct tfx_apply_path_position {
 
 struct tfx_apply_path_scale_variation {
 	static inline void apply(tfxU32 index, tfx_stage pm, tfx_particle_soa_t &bank, tfx_position_policy_context &ctx) {
-		ctx.position_x.m = tfxWideMul(ctx.position_x.m, ctx.path_scale_variation);
-		ctx.position_y.m = tfxWideMul(ctx.position_y.m, ctx.path_scale_variation);
-		ctx.position_z.m = tfxWideMul(ctx.position_z.m, ctx.path_scale_variation);
+		const tfxWideFloat path_scale_variation = tfxWideLoad(&bank.path_scale_variation[index]);
+		ctx.position_x.m = tfxWideMul(ctx.position_x.m, path_scale_variation);
+		ctx.position_y.m = tfxWideMul(ctx.position_y.m, path_scale_variation);
+		ctx.position_z.m = tfxWideMul(ctx.position_z.m, path_scale_variation);
 	}
 };
 
@@ -9818,9 +9629,7 @@ struct tfx_apply_store_path_position_edge_traversal {
 
 struct tfx_apply_position {
 	static inline void apply(tfxU32 index, tfx_stage pm, tfx_particle_soa_t &bank, tfx_position_policy_context &ctx) {
-		tfxWideFloat age = tfxWideLoad(&bank.age[index]);
-		tfxWideFloat age_fraction = tfxWideMin(tfxWideDiv(age, pm->frame_length_wide), tfxWIDEONE.m);
-		ctx.velocity_y = tfxWideSub(ctx.velocity_y, ctx.weight);
+		const tfxWideFloat age_fraction = ctx.age_fraction;
 		ctx.velocity_x = tfxWideMul(tfxWideMul(tfxWideMul(ctx.velocity_x, pm->update_time_wide), ctx.velocity_adjuster), age_fraction);
 		ctx.velocity_y = tfxWideMul(tfxWideMul(tfxWideMul(ctx.velocity_y, pm->update_time_wide), ctx.velocity_adjuster), age_fraction);
 		ctx.velocity_z = tfxWideMul(tfxWideMul(tfxWideMul(ctx.velocity_z, pm->update_time_wide), ctx.velocity_adjuster), age_fraction);
@@ -9879,8 +9688,8 @@ tfxINTERNAL void tfx__update_ribbon_emitter(tfxU32 ribbon_index, tfx_work_queue_
 tfxINTERNAL tfxU32 tfx__new_sprites_needed(tfx_stage pm, tfx_spawn_work_entry_t *entry, tfxU32 index, tfx_effect_state_t *parent, tfx_shared_properties_t *shared_properties);
 tfxINTERNAL bool tfx__has_single_decay(const tfx_shared_properties_t *shared_properties);
 tfxINTERNAL tfxU32 tfx__new_ribbons_needed(tfx_stage pm, tfx_ribbon_work_entry_t *entry, tfxU32 index, tfx_effect_state_t *parent, tfx_shared_properties_t *shared_properties);
-tfxINTERNAL void tfx__update_emitter_state(tfx_stage pm, tfx_particle_emitter_state_t &emitter, tfxU32 parent_index, const tfx_parent_spawn_controls_t *parent_spawn_controls, tfx_spawn_work_entry_t *entry);
-tfxINTERNAL void tfx__update_ribbon_emitter_state(tfx_stage pm, tfx_ribbon_emitter_state_t &ribbon, tfxU32 parent_index, const tfx_parent_spawn_controls_t *parent_spawn_controls, tfx_ribbon_work_entry_t *entry);
+tfxINTERNAL void tfx__update_emitter_state(tfx_stage pm, tfx_particle_emitter_state_t &emitter, tfxU32 parent_index, tfx_spawn_work_entry_t *entry);
+tfxINTERNAL void tfx__update_ribbon_emitter_state(tfx_stage pm, tfx_ribbon_emitter_state_t &ribbon, tfxU32 parent_index, tfx_ribbon_work_entry_t *entry);
 tfxINTERNAL void tfx__update_effect_state(tfx_stage pm, tfxU32 index);
 tfxINTERNAL tfx_stage tfx__next_global_stage();
 
@@ -9904,50 +9713,15 @@ tfxINTERNAL bool tfx__gpu_generates_spawns(tfx_stage pm, const tfx_spawn_work_en
 tfxINTERNAL void tfx__build_gpu_spawn_block(tfx_stage pm, const tfx_spawn_work_entry_t *entry, const tfx_particle_emitter_state_t &emitter, tfx_gpu_spawn_block_t *block);
 tfxINTERNAL bool tfx__build_gpu_spawn_run(const tfx_spawn_work_entry_t *entry, const tfx_user_spawn_run_t &spawn_run, tfxU32 first_spawn, tfx_gpu_spawn_run_t *run, tfx_gpu_spawn_multipliers_t *multipliers);
 tfxAPI_EDITOR void tfx__generate_gpu_spawn(const tfx_gpu_spawn_block_t *block, const tfx_gpu_spawn_run_t *run, const tfx_gpu_spawn_multipliers_t *multipliers, tfxU32 spawn_index, tfx_gpu_particle_spawn_t *spawn, float *image_frame);
-tfxINTERNAL void tfx__spawn_particle_generated(tfx_work_queue_t *queue, void *data);
-tfxINTERNAL void tfx__call_spawn_callback(tfx_spawn_work_entry_t *entry, const tfx_particle_emitter_state_t &emitter);
-tfxINTERNAL void tfx__spawn_particle_noise(tfx_work_queue_t *queue, void *data);
-tfxINTERNAL void tfx__spawn_particle_motion_randomness(tfx_work_queue_t *queue, void *data);
-tfxINTERNAL void tfx__spawn_particle_weight(tfx_work_queue_t *queue, void *data);
-tfxINTERNAL void tfx__spawn_particle_velocity(tfx_work_queue_t *queue, void *data);
-tfxINTERNAL void tfx__spawn_particle_image_frame(tfx_work_queue_t *queue, void *data);
-tfxINTERNAL void tfx__spawn_particle_age(tfx_work_queue_t *queue, void *data);
-
 tfxINTERNAL void tfx__do_spawn_work(tfx_work_queue_t *queue, void *data);
-
-tfxINTERNAL void tfx__spawn_particle_init_spawn_points(tfx_work_queue_t *queue, void *data);
-tfxINTERNAL void tfx__spawn_particle_point(tfx_work_queue_t *queue, void *data);
-tfxINTERNAL void tfx__spawn_particle_user_locations(tfx_work_queue_t *queue, void *data);
-tfxINTERNAL void tfx__spawn_particle_user_location_ages(tfx_work_queue_t *queue, void *data);
-tfxINTERNAL void tfx__spawn_particle_user_location_tweaks(tfx_work_queue_t *queue, void *data);
-tfxINTERNAL void tfx__spawn_particle_user_location_shape_scale(tfx_work_queue_t *queue, void *data);
 tfxINTERNAL void tfx__run_spawn_pipeline(tfx_stage pm, tfx_spawn_work_entry_t *work_entry, tfx_particle_emitter_state_t &emitter);
 tfxINTERNAL void tfx__sample_effect_spawn_controls(tfx_graph_list_t *graph_list, tfxEffectPropertyFlags effect_flags, float age, double oscillator_time, tfx_parent_spawn_controls_t *spawn_controls);
-tfxINTERNAL void tfx__spawn_particle_other_emitter(tfx_work_queue_t *queue, void *data);
-tfxINTERNAL void tfx__spawn_particle_other_ribbon_emitter(tfx_work_queue_t *queue, void *data);
-tfxINTERNAL void tfx__spawn_particle_other_emitter_single(tfx_work_queue_t *queue, void *data);
-tfxINTERNAL void tfx__spawn_particle_line(tfx_work_queue_t *queue, void *data);
-tfxINTERNAL void tfx__spawn_particle_line_start(tfx_work_queue_t *queue, void *data);
-tfxINTERNAL void tfx__spawn_particle_area(tfx_work_queue_t *queue, void *data);
-tfxINTERNAL void tfx__spawn_particle_bitmap(tfx_work_queue_t *queue, void *data);
-tfxINTERNAL void tfx__spawn_particle_ellipsoid(tfx_work_queue_t *queue, void *data);
-tfxINTERNAL void tfx__spawn_particle_disc(tfx_work_queue_t *queue, void *data);
-tfxINTERNAL void tfx__spawn_particle_cylinder(tfx_work_queue_t *queue, void *data);
-tfxINTERNAL void tfx__spawn_particle_icosphere_random(tfx_work_queue_t *queue, void *data);
-tfxINTERNAL void tfx__spawn_particle_icosphere(tfx_work_queue_t *queue, void *data);
-tfxINTERNAL void tfx__spawn_particle_path(tfx_work_queue_t *queue, void *data);
-tfxINTERNAL void tfx__spawn_particle_path_start(tfx_work_queue_t *queue, void *data);
-tfxINTERNAL void tfx__spawn_particle_micro_update(tfx_work_queue_t *queue, void *data);
-tfxINTERNAL void tfx__spawn_particle_spin(tfx_work_queue_t *queue, void *data);
-tfxINTERNAL void tfx__spawn_particle_size(tfx_work_queue_t *queue, void *data);
-
-tfxINTERNAL void tfx__spawn_static_ribbons(tfxU32 ribbon_emitter_index, tfx_work_queue_t *queue, void *data);
+tfxINTERNAL void tfx__spawn_static_ribbons(tfx_stage_t &pm, tfx_ribbon_work_entry_t *entry, tfx_ribbon_emitter_state_t &ribbon_emitter);
 
 typedef float(*tfx_easing_function)(float);
 
 tfxINTERNAL tfxWideFloat tfx__wide_ease_constant(tfxWideFloat t);
 tfxINTERNAL tfxWideFloat tfx__wide_ease_smoothstep(tfxWideFloat t);
-tfxINTERNAL tfxWideFloat tfx__wide_ease_linear(tfxWideFloat t);
 tfxINTERNAL tfxWideFloat tfx__wide_ease_out_in(tfxWideFloat t);
 tfxINTERNAL tfxWideFloat tfx__wide_ease_in_cubic(tfxWideFloat t);
 tfxINTERNAL tfxWideFloat tfx__wide_ease_out_cubic(tfxWideFloat t);
@@ -10001,12 +9775,8 @@ tfxINTERNAL void tfx__control_particle_age(tfx_work_queue_t *queue, void *data);
 //The fused transform/spin/size/color/hide/image_frame pass: one loop over the bank, one whole write per instance.
 tfxINTERNAL void tfx__control_particle_instances(tfx_work_queue_t *queue, void *data);
 tfxINTERNAL void tfx__control_particle_image_frame_warmup(tfx_work_queue_t *queue, void *data);
-tfxINTERNAL void tfx__control_particle_uid(tfx_work_queue_t *queue, void *data);
-tfxINTERNAL void tfx__control_particle_uid_warmup(tfx_work_queue_t *queue, void *data);
 tfxINTERNAL void tfx__control_particle_capture_spawn_locations(tfx_work_queue_t *queue, void *data);
 
-tfxINTERNAL void tfx__control_particle_line_behaviour_kill(tfx_work_queue_t *queue, void *data);
-tfxINTERNAL void tfx__control_particle_line_behaviour_loop(tfx_work_queue_t *queue, void *data);
 
 tfxINTERNAL void tfx__control_particle_transform_warmup(tfx_work_queue_t *queue, void *data);
 
@@ -10016,7 +9786,7 @@ tfxINTERNAL void tfx__control_ribbon_path_age(tfx_work_queue_t *queue, void *dat
 tfxINTERNAL void tfx__control_ribbon_attributes(tfx_work_queue_t *queue, void *data);
 tfxINTERNAL void tfx__control_ribbon_hide(tfx_work_queue_t *queue, void *data);
 
-tfxINTERNAL void tfx__update_ribbon_buffer_requirements(tfx_stage pm);
+tfxINTERNAL bool tfx__update_ribbon_buffer_requirements(tfx_stage pm);
 tfxINTERNAL void tfx__reset_ribbon_buffer_requirements(tfx_stage pm);
 
 tfxINTERNAL bool tfx__control_profile_has_noise(tfxEmitterControlProfileFlags flags);
@@ -10061,11 +9831,7 @@ tfxINTERNAL inline bool tfx__is_graph_particle_size(tfx_graph_type type) {
 		type == tfxOvertime_width || type == tfxOvertime_height;
 }
 
-tfxINTERNAL void tfx__initialise_effect_graphs(tfx_graph_list_t *graph_list, tfxU32 bucket_size = 8);
-tfxINTERNAL void tfx__initialise_emitter_graphs(tfx_graph_list_t *graph_list, tfxU32 bucket_size = 8);
-tfxINTERNAL void tfx__initialise_ribbon_graphs(tfx_graph_list_t *graph_list, tfxU32 bucket_size = 8);
 tfxAPI_EDITOR void tfx__initialise_trail_graphs(tfx_graph_list_t *graph_list, tfxU32 bucket_size = 8);
-tfxINTERNAL void tfx__initialise_force_graphs(tfx_graph_list_t *graph_list, tfxU32 bucket_size = 2);
 tfxINTERNAL tfxErrorFlags tfx__load_effect_library_package(tfx_package package, tfx_library lib, tfx_shape_loader shape_loader, tfx_uv_lookup uv_lookup, void *user_data = nullptr, bool shapes_from_recorded_hashes = false);
 tfxINTERNAL void tfx__build_gpu_shape_data(tfx_vector_t<tfx_image_data_t> *particle_shapes, tfx_gpu_shapes shape_data, tfx_uv_lookup uv_lookup);
 //Works out a shape's format from its bytes, for library files written before file version 6 recorded one
@@ -10104,7 +9870,6 @@ tfxAPI_EDITOR void tfx__apply_user_spawn_locations(tfx_stage pm, float frame_len
 tfxINTERNAL void tfx__clear_user_spawn_locations(struct tfx_user_spawn_locations_s *user_locations);
 tfxINTERNAL void tfx__order_effect_sprites(tfx_effect_layer_t *effect_layer, tfx_stage pm);
 
-tfxINTERNAL void tfx__init_common_stage(tfx_stage pm, tfxU32 max_particles, unsigned int effects_limit, bool double_buffered_sprites, bool dynamic_sprite_allocation, tfxU32 mt_batch_size);
 tfxINTERNAL bool tfx__valid_effect_id(tfx_stage pm, tfxEffectID id);
 tfxINTERNAL bool tfx__effect_id_in_range(tfx_stage pm, tfxEffectID id);
 tfxINTERNAL void tfx__free_effect_slot(tfx_stage pm, tfx_effect_index_t effect_index);
