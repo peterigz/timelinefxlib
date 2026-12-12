@@ -119,9 +119,11 @@ All functions in the library will be marked this way for clarity and naturally t
 #if defined(__GNUC__) || defined(__clang__)
 #define tfxINTERNAL static __attribute__((unused))
 #define tfxFORCE_INLINE inline __attribute__((always_inline))
+#define tfxNOINLINE __attribute__((noinline))
 #else
 #define tfxINTERNAL static
 #define tfxFORCE_INLINE __forceinline
+#define tfxNOINLINE __declspec(noinline)
 #endif
 
 //----------------------------------------------------------

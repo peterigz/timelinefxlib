@@ -829,44 +829,8 @@ tfxINTERNAL tfx_vec3_t tfx__tilt_surface_normal(tfx_vec3_t normal, float cos_pit
 	return forward * (cos_pitch * cos_yaw) + up * sin_pitch - right * (cos_pitch * sin_yaw);
 }
 
-void tfx__wide_catmull_rom_spline_3d(tfxWideArrayi *pi, tfxWideFloat t, float *x, float *y, float *z, tfxWideFloat *vx, tfxWideFloat *vy, tfxWideFloat *vz) {
-	//This calculates the position on a catmull rom spline for 4 (sse) or 8 (avx) particles at a time.
-	//pi contains the first index in the path node list, t is the % of the segment on the path to calcuate for. 
-	tfxWideFloat t2 = tfxWideMul(t, t);
-	tfxWideFloat t3 = tfxWideMul(t2, t);
-
-	//Calculate the weigths
-	tfxWideFloat b0 = tfxWideSub(tfxWideAdd(tfxWideMul(t3, tfxWideSetSingle(-1.f)), tfxWideMul(tfxWideSetSingle(2.f), t2)), t);
-	tfxWideFloat b1 = tfxWideAdd(tfxWideSub(tfxWideMul(tfxWideSetSingle(3.f), t3), tfxWideMul(tfxWideSetSingle(5.f), t2)), tfxWideSetSingle(2.f));
-	tfxWideFloat b2 = tfxWideAdd(tfxWideAdd(tfxWideMul(tfxWideSetSingle(-3.f), t3), tfxWideMul(tfxWideSetSingle(4.f), t2)), t);
-	tfxWideFloat b3 = tfxWideSub(t3, t2);
-
-	//Load in the node data for 4 nodes to to calculate the path
-	tfxWideFloat px0 = tfxWideLookupSet(x, (*pi));
-	tfxWideFloat py0 = tfxWideLookupSet(y, (*pi));
-	tfxWideFloat pz0 = tfxWideLookupSet(z, (*pi));
-	tfxWideFloat px1 = tfxWideLookupSetOffset(x, (*pi), 1);
-	tfxWideFloat py1 = tfxWideLookupSetOffset(y, (*pi), 1);
-	tfxWideFloat pz1 = tfxWideLookupSetOffset(z, (*pi), 1);
-	tfxWideFloat px2 = tfxWideLookupSetOffset(x, (*pi), 2);
-	tfxWideFloat py2 = tfxWideLookupSetOffset(y, (*pi), 2);
-	tfxWideFloat pz2 = tfxWideLookupSetOffset(z, (*pi), 2);
-	tfxWideFloat px3 = tfxWideLookupSetOffset(x, (*pi), 3);
-	tfxWideFloat py3 = tfxWideLookupSetOffset(y, (*pi), 3);
-	tfxWideFloat pz3 = tfxWideLookupSetOffset(z, (*pi), 3);
-
-	*vx = tfxWideMul(tfxWideAdd(tfxWideAdd(tfxWideAdd(tfxWideMul(px0, b0), tfxWideMul(px1, b1)), tfxWideMul(px2, b2)), tfxWideMul(px3, b3)), tfxWideSetSingle(.5f));
-	*vy = tfxWideMul(tfxWideAdd(tfxWideAdd(tfxWideAdd(tfxWideMul(py0, b0), tfxWideMul(py1, b1)), tfxWideMul(py2, b2)), tfxWideMul(py3, b3)), tfxWideSetSingle(.5f));
-	*vz = tfxWideMul(tfxWideAdd(tfxWideAdd(tfxWideAdd(tfxWideMul(pz0, b0), tfxWideMul(pz1, b1)), tfxWideMul(pz2, b2)), tfxWideMul(pz3, b3)), tfxWideSetSingle(.5f));
-}
-
 float tfx__vec3_length_fast(tfx_vec3_t const *v) {
 	return sqrtf(tfx__dot_product_vec3(v, v));
-}
-
-
-void tfx__wide_transform_quaternion_vec3(const tfx_quaternion_t *q, tfxWideFloat *x, tfxWideFloat *y, tfxWideFloat *z) {
-	tfx__wide_rotate_vec3(tfxWideSetSingle(q->x), tfxWideSetSingle(q->y), tfxWideSetSingle(q->z), tfxWideSetSingle(q->w), x, y, z);
 }
 
 
@@ -935,21 +899,6 @@ tfxU64 tfx__pack16bit_quaternion(tfx_quaternion_t q) {
 
 	return ux | (uy << 16) | (uz << 32) | (uw << 48);
 }
-
-tfxWideInt tfx__wide_pack8bitunorm_xyz(tfxWideFloat const &v_x, tfxWideFloat const &v_y, tfxWideFloat const &v_z) {
-	tfxWideFloat w255 = tfxWideSetSingle(255.f);
-	tfxWideInt bits8 = tfxWideSetSinglei(0xFF);
-	tfxWideInt converted_x = tfxWideConverti(tfxWideMul(v_x, w255));
-	converted_x = tfxWideAndi(converted_x, bits8);
-	tfxWideInt converted_y = tfxWideConverti(tfxWideMul(v_y, w255));
-	converted_y = tfxWideAndi(converted_y, bits8);
-	converted_y = tfxWideShiftLeft(converted_y, 8);
-	tfxWideInt converted_z = tfxWideConverti(tfxWideMul(v_z, w255));
-	converted_z = tfxWideAndi(converted_z, bits8);
-	converted_z = tfxWideShiftLeft(converted_z, 16);
-	return tfxWideOri(tfxWideOri(converted_x, converted_y), converted_z);
-}
-
 
 tfx_quaternion_t tfx__unpack16bit_quaternion(tfxU64 packed) {
 	int16_t x = static_cast<int16_t>(packed & 0xFFFF);
@@ -14010,7 +13959,8 @@ tfxINTERNAL inline void tfx__gather_user_spawn_locations(tfx_user_spawn_location
 
 //A relative particle at a user spawn location: handle, the emitter's rotation, the location's on top, overall scale, then the location.
 //rotation_xy and rotation_zw only get the location's rotation when one of the list's locations has one
-tfxINTERNAL inline void tfx__wide_user_spawn_location_transform(tfx_user_spawn_locations_t *user_location_list, const tfxU32 *particle_locations, tfxU32 index, bool captured, const tfx_quaternion_t *emitter_rotation,
+//Forced inline so relative location loops avoid out-of-line vector spills
+tfxINTERNAL tfxFORCE_INLINE void tfx__wide_user_spawn_location_transform(tfx_user_spawn_locations_t *user_location_list, const tfxU32 *particle_locations, tfxU32 index, bool captured, const tfx_quaternion_t *emitter_rotation,
 	tfxWideFloat handle_x, tfxWideFloat handle_y, tfxWideFloat handle_z, tfxWideFloat overall_scale, tfxWideFloat *x, tfxWideFloat *y, tfxWideFloat *z, tfxWideInt *alive, tfxWideInt *rotation_xy, tfxWideInt *rotation_zw) {
 	tfxWideFloat location_x;
 	tfxWideFloat location_y;
@@ -14068,8 +14018,13 @@ tfxINTERNAL inline void tfx__control_particle_spawn_location_positions(tfx_work_
 	const tfxWideFloat e_handle_z = tfxWideSetSingle(handle.z);
 	const tfxWideFloat e_scale = tfxWideSetSingle(work_entry->overall_scale);
 
+	if (work_entry->start_index == work_entry->wide_end_index) {
+		return;
+	}
+	tfx_soa_buffer_t *particle_buffer = &stage.particle_array_buffers[emitter.particles_index];
+	const tfxU32 capacity = particle_buffer->capacity;
+	tfxU32 index = tfx__get_circular_index(particle_buffer, work_entry->start_index) & ~(tfxDataWidth - 1u);
 	for (tfxU32 i = work_entry->start_index; i != work_entry->wide_end_index; i += tfxDataWidth) {
-		tfxU32 index = tfx__get_circular_index(&stage.particle_array_buffers[emitter.particles_index], i) / tfxDataWidth * tfxDataWidth;
 		tfxWideFloat life = capture_previous ? tfxWideSetSingle(0.f) : tfxWideLoad(&bank.life[index]);
 		tfxWideFloat position_x = tfxWideLoad(&bank.position_x[index]);
 		tfxWideFloat position_y = tfxWideLoad(&bank.position_y[index]);
@@ -14105,6 +14060,10 @@ tfxINTERNAL inline void tfx__control_particle_spawn_location_positions(tfx_work_
 			tfxWideStore(&locations.position_z[index], position_z);
 			tfxWideStore(&locations.age[index], tfxWideMin(life, tfxWIDEONE.m));
 			TFX_ASSERT(index + tfxDataWidth <= stage.particle_location_buffers[emitter.spawn_locations_index].capacity);
+		}
+		index += tfxDataWidth;
+		if (index >= capacity) {
+			index = 0;
 		}
 	}
 }
@@ -14357,7 +14316,7 @@ tfxINTERNAL void tfx__drag_frame_coefficients(float drag_rate, float delta_time_
 
 void tfx_setup_vecolity_lookup_policy::apply(tfx_control_work_entry_t *work_entry, tfx_position_policy_context &ctx) {
 	ctx.velocity_graph = &work_entry->graphs->graphs[tfxEmitter_overtime_velocity_index];
-	ctx.velocity_easing = tfx__get_wide_easing_function(ctx.velocity_graph->easing_type);
+	ctx.velocity_easing_type = ctx.velocity_graph->easing_type;
 	ctx.flags |= tfx__graph_has_bezier_curves(ctx.velocity_graph) ? tfx_ctx_policy_flag_velocity_is_bezier_graph : 0;
 	ctx.flags |= tfx__graph_can_oscillate(ctx.velocity_graph) ? tfx_ctx_policy_flag_velocity_has_oscillator : 0;
 	//Acceleration model: the velocity graph and the medium are accelerations, and drag is the opposing
@@ -14397,7 +14356,7 @@ void tfx_setup_vecolity_lookup_policy::apply(tfx_control_work_entry_t *work_entr
 
 void tfx_setup_weight_lookup_policy::apply(tfx_control_work_entry_t *work_entry, tfx_position_policy_context &ctx) {
 	ctx.weight_graph = &work_entry->graphs->graphs[tfxEmitter_overtime_weight_index];
-	ctx.weight_easing = tfx__get_wide_easing_function(ctx.weight_graph->easing_type);
+	ctx.weight_easing_type = ctx.weight_graph->easing_type;
 	ctx.flags |= tfx__graph_has_bezier_curves(ctx.weight_graph) ? tfx_ctx_policy_flag_weight_is_bezier_graph : 0;
 	ctx.flags |= tfx__graph_can_oscillate(ctx.weight_graph) ? tfx_ctx_policy_flag_weight_has_oscillator : 0;
 }
@@ -14553,9 +14512,9 @@ void tfx_setup_forces_policy::apply(tfx_control_work_entry_t *work_entry, tfx_po
 							}
 							if (force->noise.algorithm != tfxWhiteNoise) {
 								ctx.velocity_turbulance_graph = &work_entry->graphs->graphs[tfxEmitter_overtime_velocity_turbulance_index];
-								ctx.velocity_turbulance_easing = tfx__get_wide_easing_function(ctx.velocity_turbulance_graph->easing_type);
+								ctx.velocity_turbulance_easing_type = ctx.velocity_turbulance_graph->easing_type;
 								ctx.noise_resolution_graph = &work_entry->graphs->graphs[tfxEmitter_overtime_noise_resolution_index];
-								ctx.noise_resolution_easing = tfx__get_wide_easing_function(ctx.noise_resolution_graph->easing_type);
+								ctx.noise_resolution_easing_type = ctx.noise_resolution_graph->easing_type;
 								ctx.flags |= tfx__graph_has_bezier_curves(ctx.velocity_turbulance_graph) ? tfx_ctx_policy_flag_velocity_turbulance_is_bezier_graph : 0;
 								ctx.flags |= tfx__graph_can_oscillate(ctx.velocity_turbulance_graph) ? tfx_ctx_policy_flag_velocity_turbulance_has_oscillator : 0;
 								ctx.flags |= tfx__graph_has_bezier_curves(ctx.noise_resolution_graph) ? tfx_ctx_policy_flag_noise_resolution_is_bezier_graph : 0;
@@ -14563,7 +14522,7 @@ void tfx_setup_forces_policy::apply(tfx_control_work_entry_t *work_entry, tfx_po
 							} else {
 								ctx.motion_randomness_base = tfxWideSetSingle(tfx__sample_motion_randomness_base(ctx.emitter));
 								ctx.motion_randomness_graph = &work_entry->graphs->graphs[tfxEmitter_overtime_motion_randomness_index];
-								ctx.motion_randomness_easing = tfx__get_wide_easing_function(ctx.motion_randomness_graph->easing_type);
+								ctx.motion_randomness_easing_type = ctx.motion_randomness_graph->easing_type;
 								ctx.flags |= tfx__graph_has_bezier_curves(ctx.motion_randomness_graph) ? tfx_ctx_policy_flag_motion_randomness_is_bezier_graph : 0;
 								ctx.flags |= tfx__graph_can_oscillate(ctx.motion_randomness_graph) ? tfx_ctx_policy_flag_motion_randomness_has_oscillator : 0;
 							}
@@ -14679,10 +14638,18 @@ void tfx__update_particles_position(tfx_control_work_entry_t *work_entry, tfx_po
 	tfx_particle_soa_t &bank = work_entry->pm->particle_arrays[ctx.emitter->particles_index];
 	ctx.overall_scale_wide = tfxWideSetSingle(work_entry->overall_scale);
 
+	if (work_entry->start_index == work_entry->wide_end_index) {
+		return;
+	}
+	tfx_soa_buffer_t *particle_buffer = &work_entry->pm->particle_array_buffers[ctx.emitter->particles_index];
+	const tfxU32 capacity = particle_buffer->capacity;
+	tfxU32 index = tfx__get_circular_index(particle_buffer, work_entry->start_index) & ~(tfxDataWidth - 1u);
 	for (tfxU32 i = work_entry->start_index; i != work_entry->wide_end_index; i += tfxDataWidth) {
-		tfxU32 index = tfx__get_circular_index(&work_entry->pm->particle_array_buffers[ctx.emitter->particles_index], i) / tfxDataWidth * tfxDataWidth;
-
 		(Policies::apply(index, &pm, bank, ctx), ...);
+		index += tfxDataWidth;
+		if (index >= capacity) {
+			index = 0;
+		}
 	}
 }
 
@@ -14694,8 +14661,13 @@ tfxINTERNAL void tfx__control_particle_line_behaviour(tfx_control_work_entry_t *
 	tfx_particle_soa_t &bank = pm.particle_arrays[emitter.particles_index];
 	const tfxWideFloat emitter_size_y = tfxWideSetSingle(emitter.emitter_size.y);
 
+	if (work_entry->start_index == work_entry->wide_end_index) {
+		return;
+	}
+	tfx_soa_buffer_t *particle_buffer = &pm.particle_array_buffers[emitter.particles_index];
+	const tfxU32 capacity = particle_buffer->capacity;
+	tfxU32 index = tfx__get_circular_index(particle_buffer, work_entry->start_index) & ~(tfxDataWidth - 1u);
 	for (tfxU32 i = work_entry->start_index; i != work_entry->wide_end_index; i += tfxDataWidth) {
-		tfxU32 index = tfx__get_circular_index(&pm.particle_array_buffers[emitter.particles_index], i) / tfxDataWidth * tfxDataWidth;
 		tfxWideFloat local_position_y = tfxWideLoad(&bank.position_y[index]);
 		tfxWideInt flags = tfxWideLoadi((tfxWideIntLoader *)&bank.flags_single_loop_count[index]);
 
@@ -14715,6 +14687,10 @@ tfxINTERNAL void tfx__control_particle_line_behaviour(tfx_control_work_entry_t *
 			flags = tfxWideOri(flags, remove_flags);
 		}
 		tfxWideStorei((tfxWideIntLoader *)&bank.flags_single_loop_count[index], flags);
+		index += tfxDataWidth;
+		if (index >= capacity) {
+			index = 0;
+		}
 	}
 }
 
@@ -14734,23 +14710,30 @@ tfxINTERNAL void tfx__control_particle_line_behaviour(tfx_control_work_entry_t *
 //of the block loop and each graph samples in a single call.
 typedef struct tfx_wide_graph_sampler_s {
 	tfx_graph_t *graph;
-	tfx_wide_easing_function easing;
+	tfx_graph_easing_type easing_type;
+	bool is_constant;
 	bool is_bezier;
 	bool has_oscillator;
 } tfx_wide_graph_sampler_t;
 
-tfxINTERNAL inline tfx_wide_graph_sampler_t tfx__make_wide_graph_sampler(tfx_graph_list_t *graphs, tfxU32 graph_index) {
+//Forced inline so per-emitter setup stays flat inside tfx__setup_instance_pass
+tfxINTERNAL tfxFORCE_INLINE tfx_wide_graph_sampler_t tfx__make_wide_graph_sampler(tfx_graph_list_t *graphs, tfxU32 graph_index) {
 	tfx_wide_graph_sampler_t sampler;
 	sampler.graph = &graphs->graphs[graph_index];
-	sampler.easing = tfx__get_wide_easing_function(sampler.graph->easing_type);
+	sampler.easing_type = sampler.graph->easing_type;
+	sampler.is_constant = sampler.easing_type == tfxGraphEasingType_constant;
 	sampler.is_bezier = tfx__graph_has_bezier_curves(sampler.graph);
 	sampler.has_oscillator = tfx__graph_can_oscillate(sampler.graph);
 	return sampler;
 }
 
-tfxINTERNAL inline tfxWideFloat tfx__sample_wide_graph(const tfx_wide_graph_sampler_t *sampler, tfxWideFloat life) {
+//Forced inline so the fused instance loop avoids out-of-line calls and vector register spills
+tfxINTERNAL tfxFORCE_INLINE tfxWideFloat tfx__sample_wide_graph(const tfx_wide_graph_sampler_t *sampler, tfxWideFloat life) {
 	tfx_graph_t *graph = sampler->graph;
-	tfxWideFloat time = sampler->easing ? sampler->easing(life) : life;
+	if (sampler->is_constant) {
+		return graph->wide_graph.from;
+	}
+	tfxWideFloat time = tfx__wide_ease(sampler->easing_type, life);
 	tfxWideFloat lookup = sampler->is_bezier ?
 		tfx__wide_bezier_sampler(time, graph->wide_graph.from, graph->wide_graph.curve1, graph->wide_graph.curve2, graph->wide_graph.to) :
 		tfx__wide_linear_sampler(graph->wide_graph.from, graph->wide_graph.to, time);
@@ -14761,8 +14744,9 @@ tfxINTERNAL inline tfxWideFloat tfx__sample_wide_graph(const tfx_wide_graph_samp
 }
 
 //Every tfx_instance_t field the fused pass produces for one tfxDataWidth block, computed wide and then
-//scattered one lane at a time. indexes/captured_index are not here: they need per-particle bookkeeping in
-//the bank that differs between the ordered and unordered paths, so the write helpers build them in place.
+//transposed directly for full unordered blocks or scattered lane by lane for ordered and partial blocks.
+//indexes/captured_index are not here: they need per-particle bookkeeping in the bank that differs between
+//the ordered and unordered paths, so the write helpers build them in place.
 typedef struct tfx_instance_block_s {
 	tfxWideArray position_x;
 	tfxWideArray position_y;
@@ -14777,10 +14761,15 @@ typedef struct tfx_instance_block_s {
 	tfxWideArrayi image_indexes;
 	tfxWideArrayi capture_flags;
 	tfxWideArrayi particle_flags;
-	tfxWideArrayi location_alive;		//Only set for relative particles following user spawn locations
-	tfxWideArrayi location_rotation_xy;	//Only set for relative particles at user spawn locations when any of them has a rotation
-	tfxWideArrayi location_rotation_zw;
 } tfx_instance_block_t;
+
+//Transient user-spawn-location state passed between transform, spin, size and image frame; kept out of
+//tfx_instance_block_t so copying block on the scalar write branch never reads uninitialised members.
+typedef struct tfx_instance_location_block_s {
+	tfxWideInt alive;			//Only set for relative particles following user spawn locations
+	tfxWideInt rotation_xy;		//Only set for relative particles at user spawn locations when any of them has a rotation
+	tfxWideInt rotation_zw;
+} tfx_instance_location_block_t;
 
 //Everything the fused pass hoists out of the block loop: the emitter constants broadcast to wide, the
 //graph samplers, and the flags that were per-emitter branches in the old passes.
@@ -14825,6 +14814,7 @@ typedef struct tfx_instance_pass_s {
 	tfxWideFloat half;
 	tfxWideFloat snorm_scale;
 	tfxWideInt mask_ffff;
+	tfxWideInt zero_roll_quaternion_zw;
 	tfx_wide_graph_sampler_t spin_roll_sampler;
 	tfx_wide_graph_sampler_t spin_pitch_sampler;
 	tfx_wide_graph_sampler_t spin_yaw_sampler;
@@ -14946,6 +14936,7 @@ tfxINTERNAL void tfx__setup_instance_pass(tfx_control_work_entry_t *work_entry, 
 	pass->half = tfxWideSetSingle(.5f);
 	pass->snorm_scale = tfxWideSetSingle(32767.f);
 	pass->mask_ffff = tfxWideSetSinglei(0xFFFF);
+	pass->zero_roll_quaternion_zw = pm.zero_roll_quaternion_zw;
 	pass->spin_pitch_and_yaw = (emitter.state_flags & tfxEmitterStateFlags_can_spin_pitch_and_yaw) != 0;
 	pass->has_spin_roll = (control_profile & tfxEmitterControlProfile_spin) != 0;
 	pass->has_spin_3d = (control_profile & tfxEmitterControlProfile_spin3d) != 0;
@@ -15023,8 +15014,8 @@ TFX_ENABLE_COMPILER_WARNING()
 }
 
 //World position, stretch and the packed alignment vector. Also maintains the spawn_locations ring for
-//emitters that other emitters source their spawn points from.
-tfxINTERNAL inline void tfx__block_particle_transform(const tfx_instance_pass_t *pass, tfxU32 index, tfxWideFloat life, tfx_instance_block_t *block) {
+//emitters that other emitters source their spawn points from. Forced inline so the fused block loop stays flat under AVX.
+tfxINTERNAL tfxFORCE_INLINE void tfx__block_particle_transform(const tfx_instance_pass_t *pass, tfxU32 index, tfxWideFloat life, tfx_instance_block_t *block, tfx_instance_location_block_t *location_block) {
 	tfx_particle_soa_t &bank = *pass->bank;
 	tfx_particle_emitter_state_t &emitter = *pass->emitter;
 
@@ -15039,7 +15030,7 @@ tfxINTERNAL inline void tfx__block_particle_transform(const tfx_instance_pass_t 
 		//The age pass that removes particles of a removed location runs after this, and a slot freed this update can
 		//already hold a new location, so hide them now or they're drawn and interpolated to the new location for a frame
 		tfx__wide_user_spawn_location_transform(pass->user_spawn_locations, bank.spawn_location, index, false, &emitter.rotation, pass->handle_x, pass->handle_y, pass->handle_z, pass->overall_scale,
-			&block->position_x.m, &block->position_y.m, &block->position_z.m, &block->location_alive.m, &block->location_rotation_xy.m, &block->location_rotation_zw.m);
+			&block->position_x.m, &block->position_y.m, &block->position_z.m, &location_block->alive, &location_block->rotation_xy, &location_block->rotation_zw);
 	} else if (pass->transform_relative) {
 		block->position_x.m = tfxWideAdd(block->position_x.m, pass->handle_x);
 		block->position_y.m = tfxWideAdd(block->position_y.m, pass->handle_y);
@@ -15066,7 +15057,7 @@ tfxINTERNAL inline void tfx__block_particle_transform(const tfx_instance_pass_t 
 			tfx__wide_transform_quaternion_vec3(&emitter.rotation, &alignment_vector_x, &alignment_vector_y, &alignment_vector_z);
 		}
 		if (pass->user_spawn_rotation) {
-			tfx__wide_transform_packed_quaternion_vec3(&block->location_rotation_xy.m, &block->location_rotation_zw.m, &alignment_vector_x, &alignment_vector_y, &alignment_vector_z);
+			tfx__wide_transform_packed_quaternion_vec3(&location_block->rotation_xy, &location_block->rotation_zw, &alignment_vector_x, &alignment_vector_y, &alignment_vector_z);
 		}
 		block->packed_alignment.m = tfx__wide_pack8bit_xyz(alignment_vector_x, alignment_vector_y, alignment_vector_z);
 	} else if (pass->vector_align_type == tfxVectorAlignType_emitter) {
@@ -15074,7 +15065,7 @@ tfxINTERNAL inline void tfx__block_particle_transform(const tfx_instance_pass_t 
 			tfxWideFloat alignment_vector_x = pass->emitter_alignment_x;
 			tfxWideFloat alignment_vector_y = pass->emitter_alignment_y;
 			tfxWideFloat alignment_vector_z = pass->emitter_alignment_z;
-			tfx__wide_transform_packed_quaternion_vec3(&block->location_rotation_xy.m, &block->location_rotation_zw.m, &alignment_vector_x, &alignment_vector_y, &alignment_vector_z);
+			tfx__wide_transform_packed_quaternion_vec3(&location_block->rotation_xy, &location_block->rotation_zw, &alignment_vector_x, &alignment_vector_y, &alignment_vector_z);
 			block->packed_alignment.m = tfx__wide_pack8bit_xyz(alignment_vector_x, alignment_vector_y, alignment_vector_z);
 		} else {
 			block->packed_alignment.m = pass->emitter_packed_alignment;
@@ -15105,11 +15096,11 @@ tfxINTERNAL inline void tfx__wide_conjugate_multiply_quaternion(tfxWideFloat a_w
 
 //The roll plus the location's twist about the roll axis, 2 * atan2(x, w) as tfx__spawn_particle_user_location_tweaks bakes it for non
 //relative particles. Both turn about the same axis, so the twist goes in as its normalised (w, x) pair without an atan2
-tfxINTERNAL inline void tfx__wide_location_roll_to_packed_quaternion(const tfx_instance_pass_t *pass, tfxWideFloat roll, tfx_instance_block_t *block) {
+tfxINTERNAL inline void tfx__wide_location_roll_to_packed_quaternion(const tfx_instance_pass_t *pass, tfxWideFloat roll, tfx_instance_block_t *block, const tfx_instance_location_block_t *location_block) {
 	tfxWideFloat sin_roll, cos_roll;
 	tfxWideSinCos(tfxWideMul(roll, pass->half), &sin_roll, &cos_roll);
 	tfxWideFloat location_qx, location_qy, location_qz, location_qw;
-	tfx__wide_unpack16bit(block->location_rotation_xy.m, block->location_rotation_zw.m, location_qx, location_qy, location_qz, location_qw);
+	tfx__wide_unpack16bit(location_block->rotation_xy, location_block->rotation_zw, location_qx, location_qy, location_qz, location_qw);
 	const tfxWideFloat length_squared = tfxWideAdd(tfxWideMul(location_qx, location_qx), tfxWideMul(location_qw, location_qw));
 	const tfxWideFloat has_twist = tfxWideGreater(length_squared, tfxWideSetZero);
 	//The vertex shader normalises the quaternion, so the margin only keeps the approximate rsqrt from overflowing the snorm pack
@@ -15126,17 +15117,22 @@ tfxINTERNAL inline void tfx__wide_location_roll_to_packed_quaternion(const tfx_i
 	block->packed_quaternion_zw.m = tfxWideOri(packed_z, packed_w);
 }
 
-tfxINTERNAL inline void tfx__wide_roll_to_packed_quaternion(const tfx_instance_pass_t *pass, tfxWideFloat roll, tfx_instance_block_t *block) {
+//Forced inline so spin packing avoids spilling wide registers around the zero-roll check
+tfxINTERNAL tfxFORCE_INLINE void tfx__wide_roll_to_packed_quaternion(const tfx_instance_pass_t *pass, tfxWideFloat roll, tfx_instance_block_t *block) {
+	block->packed_quaternion_xy.m = tfxWideSetZeroi;
+	if (tfxWideMoveMask(tfxWideEquals(roll, tfxWideSetZero)) == ((1 << tfxDataWidth) - 1)) {
+		block->packed_quaternion_zw.m = pass->zero_roll_quaternion_zw;
+		return;
+	}
 	tfxWideFloat sin_roll, cos_roll;
 	tfxWideSinCos(tfxWideMul(roll, pass->half), &sin_roll, &cos_roll);
-	block->packed_quaternion_xy.m = tfxWideSetZeroi;
 	const tfxWideInt packed_z = tfxWideAndi(tfxWideConverti(tfxWideMul(sin_roll, pass->snorm_scale)), pass->mask_ffff);
 	const tfxWideInt packed_w = tfxWideShiftLeft(tfxWideAndi(tfxWideConverti(tfxWideMul(cos_roll, pass->snorm_scale)), pass->mask_ffff), 16);
 	block->packed_quaternion_zw.m = tfxWideOri(packed_z, packed_w);
 }
 
-//The particle orientation, packed as a 16 bit snorm quaternion.
-tfxINTERNAL inline void tfx__block_particle_spin(const tfx_instance_pass_t *pass, tfxU32 index, tfxWideFloat life, tfx_instance_block_t *block) {
+//The particle orientation, packed as a 16 bit snorm quaternion. Forced inline so block stays in registers across the fused loop.
+tfxINTERNAL tfxFORCE_INLINE void tfx__block_particle_spin(const tfx_instance_pass_t *pass, tfxU32 index, tfxWideFloat life, tfx_instance_block_t *block, const tfx_instance_location_block_t *location_block) {
 	tfx_particle_soa_t &bank = *pass->bank;
 
 	if (!pass->spin_pitch_and_yaw) {
@@ -15151,7 +15147,7 @@ tfxINTERNAL inline void tfx__block_particle_spin(const tfx_instance_pass_t *pass
 		}
 		rotation_roll = tfxWideAdd(rotation_roll, roll_offset);
 		if (pass->relative_angle && pass->user_spawn_rotation) {
-			tfx__wide_location_roll_to_packed_quaternion(pass, rotation_roll, block);
+			tfx__wide_location_roll_to_packed_quaternion(pass, rotation_roll, block, location_block);
 			return;
 		}
 		tfx__wide_roll_to_packed_quaternion(pass, rotation_roll, block);
@@ -15203,7 +15199,7 @@ tfxINTERNAL inline void tfx__block_particle_spin(const tfx_instance_pass_t *pass
 		if (pass->user_spawn_rotation) {
 			//The location sits in front of the emitter: conj(location * emitter) = conj(emitter) * conj(location)
 			tfxWideFloat location_qx, location_qy, location_qz, location_qw;
-			tfx__wide_unpack16bit(block->location_rotation_xy.m, block->location_rotation_zw.m, location_qx, location_qy, location_qz, location_qw);
+			tfx__wide_unpack16bit(location_block->rotation_xy, location_block->rotation_zw, location_qx, location_qy, location_qz, location_qw);
 			tfx__wide_conjugate_multiply_quaternion(location_qw, location_qx, location_qy, location_qz, &qw, &qx, &qy, &qz);
 		}
 		tfx__wide_conjugate_multiply_quaternion(pass->emitter_qw, pass->emitter_qx, pass->emitter_qy, pass->emitter_qz, &qw, &qx, &qy, &qz);
@@ -15219,8 +15215,8 @@ tfxINTERNAL inline void tfx__block_particle_spin(const tfx_instance_pass_t *pass
 }
 
 //Sprite size, packed to a pair of 16 bit scaled ints. Folds in the old hide pass, which was a separate
-//loop that simply overwrote whatever the size pass had just written with zero.
-tfxINTERNAL inline void tfx__block_particle_size(const tfx_instance_pass_t *pass, tfxU32 index, tfxWideFloat life, tfx_instance_block_t *block) {
+//loop that simply overwrote whatever the size pass had just written with zero. Forced inline for register-resident block fields.
+tfxINTERNAL tfxFORCE_INLINE void tfx__block_particle_size(const tfx_instance_pass_t *pass, tfxU32 index, tfxWideFloat life, tfx_instance_block_t *block, const tfx_instance_location_block_t *location_block) {
 	tfx_particle_soa_t &bank = *pass->bank;
 
 	if (pass->do_not_render) {
@@ -15257,7 +15253,7 @@ tfxINTERNAL inline void tfx__block_particle_size(const tfx_instance_pass_t *pass
 	//Zero scale for particles flagged as removed so they are invisible while still occupying the ring buffer
 	tfxWideInt alive = tfxWideEqualsi(tfxWideAndi(block->particle_flags.m, pass->remove_flag), tfxWideSetZeroi);
 	if (pass->user_spawn_locations) {
-		alive = tfxWideAndi(alive, block->location_alive.m);
+		alive = tfxWideAndi(alive, location_block->alive);
 	}
 	scale_x = tfxWideAnd(scale_x, tfxWideCast(alive));
 	scale_y = tfxWideAnd(scale_y, tfxWideCast(alive));
@@ -15267,8 +15263,8 @@ tfxINTERNAL inline void tfx__block_particle_size(const tfx_instance_pass_t *pass
 
 //Intensity, gradient map position, curved alpha and sharpness. Only the gradient mapper and the packed
 //life value sample on path position, the intensity and alpha graphs always sample on the particle's own
-//lifetime.
-tfxINTERNAL inline void tfx__block_particle_color(const tfx_instance_pass_t *pass, tfxU32 index, tfxWideFloat life, tfx_instance_block_t *block) {
+//lifetime. Forced inline so the fused block loop keeps block fields in vector registers.
+tfxINTERNAL tfxFORCE_INLINE void tfx__block_particle_color(const tfx_instance_pass_t *pass, tfxU32 index, tfxWideFloat life, tfx_instance_block_t *block) {
 	tfx_particle_soa_t &bank = *pass->bank;
 
 	const tfxWideFloat intensity_factor = tfxWideLoad(&bank.intensity_factor[index]);
@@ -15297,8 +15293,8 @@ tfxINTERNAL inline void tfx__block_particle_color(const tfx_instance_pass_t *pas
 	block->packed_curved_alpha_life.m = tfx__wide_pack8bitunorm_xyz(lookup_curved_alpha, lookup_alpha_sharpness, color_life);
 }
 
-//The hue into the alignment's spare byte, which the transform block left at 0. Only the emitters with a hue graph or an effect hue run it
-tfxINTERNAL inline void tfx__block_particle_hue(const tfx_instance_pass_t *pass, tfxWideFloat life, tfx_instance_block_t *block) {
+//The hue into the alignment's spare byte, which the transform block left at 0. Only the emitters with a hue graph or an effect hue run it; forced inline so the alignment stays in registers.
+tfxINTERNAL tfxFORCE_INLINE void tfx__block_particle_hue(const tfx_instance_pass_t *pass, tfxWideFloat life, tfx_instance_block_t *block) {
 	if (pass->has_hue_graph) {
 		const tfxWideFloat hue = tfxWideAdd(tfxWideMul(tfx__sample_wide_graph(&pass->hue_sampler, life), tfxWideSetSingle(1.f / 360.f)), pass->effect_hue);
 		block->packed_alignment.m = tfxWideOri(block->packed_alignment.m, tfx__wide_pack_hue8(hue));
@@ -15308,14 +15304,14 @@ tfxINTERNAL inline void tfx__block_particle_hue(const tfx_instance_pass_t *pass,
 }
 
 //Advances the animation frame in the bank and builds the packed image index. Also snapshots the capture
-//flags, which the write helpers turn into the sprite's capture bit and captured_index.
-tfxINTERNAL inline void tfx__block_particle_image_frame(const tfx_instance_pass_t *pass, tfxU32 index, tfx_instance_block_t *block) {
+//flags, which the write helpers turn into the sprite's capture bit and captured_index. Forced inline to keep image_indexes in registers.
+tfxINTERNAL tfxFORCE_INLINE void tfx__block_particle_image_frame(const tfx_instance_pass_t *pass, tfxU32 index, tfx_instance_block_t *block, const tfx_instance_location_block_t *location_block) {
 	//We only want to capture if single loop count is not 0.
 	block->capture_flags.m = tfxWideXOri(tfxWideAndi(block->particle_flags.m, pass->capture_after_transform_flag), pass->capture_after_transform_flag);
 	if (pass->user_spawn_locations) {
 		//A particle whose location has gone is hidden and removed this update, but it was still positioned at whatever now owns
 		//the slot. Capture it against itself so it doesn't stretch across the gap between the two locations for that one frame
-		block->capture_flags.m = tfxWideAndi(block->capture_flags.m, block->location_alive.m);
+		block->capture_flags.m = tfxWideAndi(block->capture_flags.m, location_block->alive);
 	}
 
 	if (pass->static_single_frame) {
@@ -15401,6 +15397,48 @@ tfxINTERNAL inline void tfx__write_instance_block(const tfx_instance_pass_t *pas
 	}
 }
 
+//Full-block unordered write: computes indexes and captured_index wide and transposes directly into 48-byte tfx_instance_t records
+//Forced inline so block fields stay in vector registers without spilling tfx_instance_block_t to the stack
+tfxINTERNAL tfxFORCE_INLINE void tfx__write_instance_block_unordered_wide(const tfx_instance_pass_t *pass, const tfx_instance_block_t &block, tfxU32 index, tfxU32 &running_sprite_index) {
+	static_assert(sizeof(tfx_instance_t) == 48, "tfx_instance_t changed size, update tfx__write_instance_block_unordered_wide");
+	static_assert(offsetof(tfx_instance_t, position) == 0, "tfx_instance_t layout changed, update tfx__write_instance_block_unordered_wide");
+	static_assert(offsetof(tfx_instance_t, quaternion) == 16, "tfx_instance_t layout changed, update tfx__write_instance_block_unordered_wide");
+	static_assert(offsetof(tfx_instance_t, size) == 24, "tfx_instance_t layout changed, update tfx__write_instance_block_unordered_wide");
+	static_assert(offsetof(tfx_instance_t, alignment) == 28, "tfx_instance_t layout changed, update tfx__write_instance_block_unordered_wide");
+	static_assert(offsetof(tfx_instance_t, intensity_gradient_map) == 32, "tfx_instance_t layout changed, update tfx__write_instance_block_unordered_wide");
+	static_assert(offsetof(tfx_instance_t, curved_alpha_life) == 36, "tfx_instance_t layout changed, update tfx__write_instance_block_unordered_wide");
+	static_assert(offsetof(tfx_instance_t, indexes) == 40, "tfx_instance_t layout changed, update tfx__write_instance_block_unordered_wide");
+	static_assert(offsetof(tfx_instance_t, captured_index) == 44, "tfx_instance_t layout changed, update tfx__write_instance_block_unordered_wide");
+	tfx_particle_soa_t &bank = *pass->bank;
+	TFX_ASSERT(running_sprite_index + tfxDataWidth <= pass->work_entry->sprite_instances->current_size);
+	tfx_instance_t *destination = &pass->sprites[running_sprite_index];
+
+	const tfxWideInt sprite_slots = tfxWideAddi(tfxWideSetSinglei((int)running_sprite_index), tfxBASEINDEX.m);
+	const tfxWideInt previous_sprites_index = tfxWideLoadi((tfxWideIntLoader *)&bank.sprite_index[index]);
+	tfxWideStorei((tfxWideIntLoader *)&bank.sprite_index[index], sprite_slots);
+
+	const tfxWideInt capture = tfxWideShiftLeft(block.capture_flags.m, 7);	//Capture flag is at bit 8, so shift moves it to bit 15
+	const tfxWideInt indexes = tfxWideOri(block.image_indexes.m, capture);
+	const tfxWideInt capture_current = tfxWideEqualsi(capture, tfxWideSetZeroi);
+	const tfxWideInt current_capture = tfxWideAddi(tfxWideSetSinglei((int)pass->current_sprite_buffer_bit), sprite_slots);
+	const tfxWideInt previous_capture = tfxWideAddi(tfxWideSetSinglei((int)pass->previous_sprite_buffer_bit), tfxWideAndi(previous_sprites_index, tfxWideSetSinglei(0x0FFFFFFF)));
+	const tfxWideInt captured_index = tfxWideOri(
+		tfxWideCasti(tfxWideBlendv(tfxWideCast(previous_capture), tfxWideCast(current_capture), tfxWideCast(capture_current))),
+		tfxWideSetSinglei((int)pass->wrap_single_sprite));
+
+	const tfxWideInt has_capture_flag = tfxWideAndi(block.particle_flags.m, pass->capture_after_transform_flag);
+	if (tfxWideMoveMask(tfxWideCast(tfxWideEqualsi(has_capture_flag, tfxWideSetZeroi))) != ((1 << tfxDataWidth) - 1)) {
+		tfxWideStorei((tfxWideIntLoader *)&bank.flags_single_loop_count[index],
+			tfxWideAndi(block.particle_flags.m, tfxWideSetSinglei(~(int)tfxParticleFlags_capture_after_transform)));
+	}
+
+	tfx__wide_store_transposed_4(block.position_x.m, block.position_y.m, block.position_z.m, block.stretch.m, destination, sizeof(tfx_instance_t), 0);
+	tfx__wide_store_transposed_4(tfxWideCast(block.packed_quaternion_xy.m), tfxWideCast(block.packed_quaternion_zw.m), tfxWideCast(block.packed_size.m), tfxWideCast(block.packed_alignment.m), destination, sizeof(tfx_instance_t), 16);
+	tfx__wide_store_transposed_4(tfxWideCast(block.packed_intensity_gradient.m), tfxWideCast(block.packed_curved_alpha_life.m), tfxWideCast(indexes), tfxWideCast(captured_index), destination, sizeof(tfx_instance_t), 32);
+
+	running_sprite_index += tfxDataWidth;
+}
+
 //Two intra-block orderings below are load-bearing and preserved from the old pass order: size reads
 //flags_single_loop_count before the write helpers clear tfxParticleFlags_capture_after_transform, and the
 //image frame block reads image_frame before storing the advanced frame back. Everything else each block
@@ -15408,6 +15446,9 @@ tfxINTERNAL inline void tfx__write_instance_block(const tfx_instance_pass_t *pas
 //Instantiated with and without hue, so the emitters without any keep the loop they had before hue existed
 template<bool has_hue>
 tfxINTERNAL void tfx__particle_instance_blocks(tfx_control_work_entry_t *work_entry, bool has_hue_graph) {
+	if (work_entry->start_index == work_entry->wide_end_index) {
+		return;
+	}
 	tfx_instance_pass_t pass;
 	tfx__setup_instance_pass(work_entry, &pass, has_hue_graph);
 
@@ -15417,30 +15458,42 @@ tfxINTERNAL void tfx__particle_instance_blocks(tfx_control_work_entry_t *work_en
 	tfxU32 running_sprite_index = work_entry->sprites_index;
 	tfxU32 start_diff = work_entry->start_diff;
 
+	const tfxU32 capacity = particle_buffer->capacity;
+	tfxU32 index = tfx__get_circular_index(particle_buffer, work_entry->start_index) & ~(tfxDataWidth - 1u);
 	for (tfxU32 i = work_entry->start_index; i != work_entry->wide_end_index; i += tfxDataWidth) {
-		const tfxU32 index = tfx__get_circular_index(particle_buffer, i) / tfxDataWidth * tfxDataWidth;
 		const tfxWideFloat life = tfxWideLoad(&bank.life[index]);
 		tfx_instance_block_t block;
+		tfx_instance_location_block_t location_block = { tfxWideSetZeroi, tfxWideSetZeroi, tfxWideSetZeroi };
 		block.particle_flags.m = tfxWideLoadi((tfxWideIntLoader *)&bank.flags_single_loop_count[index]);
 
-		tfx__block_particle_transform(&pass, index, life, &block);
-		tfx__block_particle_spin(&pass, index, life, &block);
-		tfx__block_particle_size(&pass, index, life, &block);
+		tfx__block_particle_transform(&pass, index, life, &block, &location_block);
+		tfx__block_particle_spin(&pass, index, life, &block, &location_block);
+		tfx__block_particle_size(&pass, index, life, &block, &location_block);
 		tfx__block_particle_color(&pass, index, life, &block);
 		if (has_hue) {
 			tfx__block_particle_hue(&pass, life, &block);
 		}
-		tfx__block_particle_image_frame(&pass, index, &block);
+		tfx__block_particle_image_frame(&pass, index, &block, &location_block);
 
 		const tfxU32 limit_index = running_sprite_index + tfxDataWidth > work_entry->sprite_buffer_end_index ? work_entry->sprite_buffer_end_index - running_sprite_index : tfxDataWidth;
 		const tfxU32 end_j = tfxMin(limit_index + start_diff, tfxDataWidth);
-		if (pass.is_ordered) {    //Predictable
-			tfx__write_instance_block<true>(&pass, &block, index, start_diff, end_j, running_sprite_index);
+		if (!pass.is_ordered && start_diff == 0 && end_j == tfxDataWidth) {
+			tfx__write_instance_block_unordered_wide(&pass, block, index, running_sprite_index);
 		} else {
-			tfx__write_instance_block<false>(&pass, &block, index, start_diff, end_j, running_sprite_index);
+			//Copy into a branch-local block so taking its address for the scalar write paths cannot spill block on the fast path
+			tfx_instance_block_t scalar_block = block;
+			if (pass.is_ordered) {
+				tfx__write_instance_block<true>(&pass, &scalar_block, index, start_diff, end_j, running_sprite_index);
+			} else {
+				tfx__write_instance_block<false>(&pass, &scalar_block, index, start_diff, end_j, running_sprite_index);
+			}
 		}
 
 		start_diff = 0;
+		index += tfxDataWidth;
+		if (index >= capacity) {
+			index = 0;
+		}
 	}
 }
 
@@ -15686,12 +15739,21 @@ void tfx__control_particle_image_frame_warmup(tfx_work_queue_t *queue, void *dat
 	image_frame_rate = tfxWideMul(image_frame_rate, pm->update_time_wide);
 
 	//Keep capture_after_transform set: warmup writes no sprites, so sprite_index is invalid until the first real write
+	if (work_entry->start_index == work_entry->wide_end_index) {
+		return;
+	}
+	tfx_soa_buffer_t *particle_buffer = &pm->particle_array_buffers[emitter.particles_index];
+	const tfxU32 capacity = particle_buffer->capacity;
+	tfxU32 index = tfx__get_circular_index(particle_buffer, work_entry->start_index) & ~(tfxDataWidth - 1u);
 	for (tfxU32 i = work_entry->start_index; i != work_entry->wide_end_index; i += tfxDataWidth) {
-		tfxU32 index = tfx__get_circular_index(&pm->particle_array_buffers[emitter.particles_index], i) / tfxDataWidth * tfxDataWidth;
 		tfxWideFloat image_frame = tfxWideLoad(&bank.image_frame[index]);
 		tfx__readbarrier;
 		image_frame = tfxWideAdd(image_frame, image_frame_rate);
 		tfxWideStore(&bank.image_frame[index], image_frame);
+		index += tfxDataWidth;
+		if (index >= capacity) {
+			index = 0;
+		}
 	}
 }
 
@@ -15709,8 +15771,13 @@ tfxINTERNAL void tfx__control_particle_uid(tfx_control_work_entry_t *work_entry)
 	tfx_vector_t<tfx_unique_sprite_id_t> &sprite_uids = pm.unique_sprite_ids[pm.current_sprite_buffer][work_entry->layer];
 	bool is_wrapped = (emitter.state_flags & tfxEmitterStateFlags_wrap_single_sprite) != 0;
 
+	if (work_entry->start_index == work_entry->wide_end_index) {
+		return;
+	}
+	tfx_soa_buffer_t *particle_buffer = &pm.particle_array_buffers[emitter.particles_index];
+	const tfxU32 capacity = particle_buffer->capacity;
+	tfxU32 index = tfx__get_circular_index(particle_buffer, work_entry->start_index) & ~(tfxDataWidth - 1u);
 	for (tfxU32 i = work_entry->start_index; i != work_entry->wide_end_index; i += tfxDataWidth) {
-		tfxU32 index = tfx__get_circular_index(&pm.particle_array_buffers[emitter.particles_index], i) / tfxDataWidth * tfxDataWidth;
 		tfxU32 end_j = tfxDataWidth;
 		if (!warmup) {
 			tfxU32 limit_index = running_sprite_index + tfxDataWidth > work_entry->sprite_buffer_end_index ? work_entry->sprite_buffer_end_index - running_sprite_index : tfxDataWidth;
@@ -15734,6 +15801,10 @@ tfxINTERNAL void tfx__control_particle_uid(tfx_control_work_entry_t *work_entry)
 			}
 		}
 		start_diff = 0;
+		index += tfxDataWidth;
+		if (index >= capacity) {
+			index = 0;
+		}
 	}
 }
 
@@ -17793,7 +17864,9 @@ void tfx__update_emitter(tfx_work_queue_t *work_queue, void *data) {
 	//Every existing particle is already in fixed_buffer_reserved, warming ones included, so spawning only into what that leaves can't overrun the buffer
 	const bool fixed_buffer = !(pm->flags & tfxStageFlags_dynamic_sprite_allocation) && !on_gpu;
 	if (fixed_buffer) {
-		max_spawn_count = pm->fixed_buffer_reserved < instance_buffer.capacity ? tfxMin(max_spawn_count, instance_buffer.capacity - pm->fixed_buffer_reserved) : 0;
+		//Cap against info.max_particles so the budget does not vary with SIMD padding on instance_buffer.capacity
+		const tfxU32 fixed_limit = is_recording ? instance_buffer.capacity : tfxMin(instance_buffer.capacity, pm->info.max_particles);
+		max_spawn_count = pm->fixed_buffer_reserved < fixed_limit ? tfxMin(max_spawn_count, fixed_limit - pm->fixed_buffer_reserved) : 0;
 	}
 	//During warmup the instance buffer is never written to (control functions skip sprite writes), so the
 	//growth/clamp + cursor accounting around it is unnecessary. We still need max_spawn_count and the actual
@@ -24623,9 +24696,12 @@ tfxINTERNAL tfxU32 tfx__control_particle_age_blocks(tfx_stage_t &pm, tfx_particl
 	const tfxWideFloat max_life_wide = tfxWideSetSingle(emitter.state_properties.max_life);
 	const int all_dead = (1 << tfxDataWidth) - 1;
 
+	if (work_entry->wide_end_index == 0) {
+		return 0;
+	}
+	const tfxU32 capacity = soa_buffer.capacity;
+	tfxU32 index = tfx__get_circular_index(&soa_buffer, 0) & ~(tfxDataWidth - 1u);
 	for (tfxU32 i = 0; i != work_entry->wide_end_index; i += tfxDataWidth) {
-		tfxU32 index = tfx__get_circular_index(&soa_buffer, i) & ~(tfxDataWidth - 1u);
-
 		const tfxWideFloat inv_max_age = tfxWideLoad(&bank.inv_max_age[index]);
 		tfxWideFloat age = tfxWideAdd(tfxWideLoad(&bank.age[index]), pm.frame_length_wide);
 		tfxWideInt flags_single_loop_count = tfxWideLoadi((tfxWideIntLoader *)&bank.flags_single_loop_count[index]);
@@ -24687,6 +24763,10 @@ tfxINTERNAL tfxU32 tfx__control_particle_age_blocks(tfx_stage_t &pm, tfx_particl
 				bump_count += (tfxU32)tfx__scan_forward((tfx_size)first_alive);
 				still_bumping = false;
 			}
+		}
+		index += tfxDataWidth;
+		if (index >= capacity) {
+			index = 0;
 		}
 	}
 	return bump_count;
@@ -24818,57 +24898,6 @@ void tfx__control_particle_age(tfx_work_queue_t *queue, void *data) {
 	}
 }
 
-tfxWideFloat tfx__wide_ease_constant(tfxWideFloat t) {
-	return tfxWideSetZero;
-}
-
-tfxWideFloat tfx__wide_ease_smoothstep(tfxWideFloat t) {
-	return tfxWideMul(tfxWideMul(t, t), tfxWideSub(tfxWIDETHREE.m, tfxWideMul(tfxWIDETWO.m, t)));
-}
-
-tfxWideFloat tfx__wide_ease_out_in(tfxWideFloat t) {
-	tfxWideFloat mask = tfxWideLessEqual(t, tfxWIDEHALF.m);
-
-	// First half (t < 0.5): t * (2 - 2 * t)
-	tfxWideFloat two_t = tfxWideMul(tfxWIDETWO.m, t);
-	tfxWideFloat two_minus_two_t = tfxWideSub(tfxWIDETWO.m, two_t);
-	tfxWideFloat result_first = tfxWideMul(t, two_minus_two_t);
-
-	// Second half (t >= 0.5): 2 * (t - 0.5)² + 0.5
-	tfxWideFloat t_minus_half = tfxWideSub(t, tfxWIDEHALF.m);
-	tfxWideFloat t_minus_half_squared = tfxWideMul(t_minus_half, t_minus_half);
-	tfxWideFloat doubled = tfxWideMul(tfxWIDETWO.m, t_minus_half_squared);
-	tfxWideFloat result_second = tfxWideAdd(doubled, tfxWIDEHALF.m);
-
-	// Combine results based on mask
-	tfxWideFloat masked_first = tfxWideAnd(mask, result_first);
-	tfxWideFloat masked_second = tfxWideAndNot(mask, result_second);
-	return tfxWideOr(masked_first, masked_second);
-}
-
-tfxWideFloat tfx__wide_ease_in_cubic(tfxWideFloat t) {
-	return tfxWideMul(tfxWideMul(t, t), t);
-}
-
-tfxWideFloat tfx__wide_ease_out_cubic(tfxWideFloat t) {
-	t = tfxWideSub(tfxWIDEONE.m, t);
-	return tfxWideSub(tfxWIDEONE.m, tfxWideMul(tfxWideMul(t, t), t));
-}
-
-tfxWideFloat tfx__wide_ease_in_out_cubic(tfxWideFloat t) {
-	tfxWideFloat mask = tfxWideLessEqual(t, tfxWIDEHALF.m);
-
-	tfxWideFloat t3 = tfxWideAdd(tfxWideMul(tfxWIDEMINUSTWO.m, t), tfxWIDETWO.m);
-	t3 = tfxWideMul(tfxWideMul(t3, t3), t3);
-	tfxWideFloat t_less_than_half = tfxWideMul(tfxWideMul(tfxWideMul(tfxWIDEFOUR.m, t), t), t);
-	tfxWideFloat t_more_than_half = tfxWideSub(tfxWIDEONE.m, tfxWideMul(t3, tfxWIDEHALF.m));
-
-	tfxWideFloat masked_first = tfxWideAnd(mask, t_less_than_half);
-	tfxWideFloat masked_second = tfxWideAndNot(mask, t_more_than_half);
-	return tfxWideOr(masked_first, masked_second);
-}
-
-
 float tfx__ease_linear(float t) {
 	return t;
 }
@@ -24899,20 +24928,6 @@ float tfx__ease_in_out_cubic(float t) {
 
 float tfx__ease_out_in(float t) {
 	return t < 0.5f ? t * (2 - 2 * t) : 2 * (t - 0.5f) * (t - 0.5f) + 0.5f;
-}
-
-
-tfx_wide_easing_function tfx__get_wide_easing_function(tfx_graph_easing_type type) {
-	switch (type) {
-	case tfxGraphEasingType_constant: return tfx__wide_ease_constant;
-	case tfxGraphEasingType_smoothstep: return tfx__wide_ease_smoothstep;
-	case tfxGraphEasingType_in: return tfx__wide_ease_in_cubic;
-	case tfxGraphEasingType_out: return tfx__wide_ease_out_cubic;
-	case tfxGraphEasingType_in_out: return tfx__wide_ease_in_out_cubic;
-	case tfxGraphEasingType_out_in: return tfx__wide_ease_out_in;
-	default: break;
-	}
-	return nullptr;
 }
 
 tfx_easing_function tfx__get_easing_function(tfx_graph_easing_type type) {
@@ -24982,6 +24997,24 @@ tfxINTERNAL void tfx__update_particles_position_with_forces(tfx_control_work_ent
 	}
 }
 
+//Kept out of tfx__control_particles' stack frame so non-force emitters stay under 4 KB and skip __chkstk
+template <typename LifePolicy>
+tfxINTERNAL tfxNOINLINE void tfx__control_particles_position_forces(tfx_control_work_entry_t *work_entry, tfx_position_policy_context &ctx) {
+	tfx_resolved_forces_t resolved_forces;
+	ctx.forces = &resolved_forces;
+	tfx_setup_forces_policy::apply(work_entry, ctx);
+	if (!(ctx.flags & tfx_ctx_policy_flag_forces)) {
+		ctx.medium_velocity_x = tfxWideSetZero;
+		ctx.medium_velocity_y = tfxWideSetZero;
+		ctx.medium_velocity_z = tfxWideSetZero;
+		tfx__update_particles_position_with_forces<LifePolicy, tfx_apply_no_forces>(work_entry, ctx);
+	} else if (ctx.flags & (tfx_ctx_policy_flag_location_forces | tfx_ctx_policy_flag_location_noise | tfx_ctx_policy_flag_location_clock)) {
+		tfx__update_particles_position_with_forces<LifePolicy, tfx_apply_location_forces>(work_entry, ctx);
+	} else {
+		tfx__update_particles_position_with_forces<LifePolicy, tfx_apply_forces>(work_entry, ctx);
+	}
+}
+
 void tfx__control_particles(tfx_work_queue_t *queue, void *data) {
 	tfxPROFILE;
 
@@ -25015,9 +25048,10 @@ void tfx__control_particles(tfx_work_queue_t *queue, void *data) {
 	work_entry->sample_path_life = work_entry->path ? work_entry->shared_properties->emission_type == tfxPath && (emitter.state_properties.property_flags & tfxEmitterPropertyFlags_alt_velocity_lifetime_sampling) > 0 : false;
 
 	if (amount_to_update > 0) {
-		tfx_position_policy_context ctx = {};
-		tfx_resolved_forces_t resolved_forces;
-		ctx.forces = &resolved_forces;
+		tfx_position_policy_context ctx;
+		ctx.flags = 0;
+		ctx.emitter = &emitter;
+		ctx.forces = nullptr;
 		if (pm->flags & tfxStageFlags_recording_sprites && pm->flags & tfxStageFlags_using_uids) {
 			if (pm->flags & tfxStageFlags_warming_up) {
 				tfx__control_particle_uid<true, false>(work_entry);
@@ -25036,6 +25070,7 @@ void tfx__control_particles(tfx_work_queue_t *queue, void *data) {
 			tfx__control_particle_capture_spawn_locations(&pm->work_queue, work_entry);
 		}
 		// ---- 3d Effect Particle Positioning
+		const bool may_have_forces = (emitter.state_properties.control_profile & tfxEmitterControlProfile_forces) != 0 || pm->has_global_wind || pm->resolved_global_force_count != 0;
 		if (emitter.state_properties.control_profile & tfxEmitterControlProfile_path && (emitter.state_properties.control_profile & tfxEmitterControlProfile_edge_traversal || emitter.state_properties.property_flags & tfxEmitterPropertyFlags_use_path_as_trajectory)) {
 			tfx__setup_particles_position<tfx_setup_vecolity_lookup_policy, tfx_setup_path_policy>(work_entry, ctx);
 			if (emitter.state_properties.property_flags & tfxEmitterPropertyFlags_use_path_as_trajectory) {
@@ -25081,19 +25116,25 @@ void tfx__control_particles(tfx_work_queue_t *queue, void *data) {
 			>(work_entry, ctx);
 		} else if (work_entry->sample_path_life) {
 			//Spawned on a path but not traversing it, so the velocity graph is sampled from where the particle started.
-			tfx__setup_particles_position<tfx_setup_vecolity_lookup_policy, tfx_setup_weight_lookup_policy, tfx_setup_forces_policy, tfx_setup_path_life_policy>(work_entry, ctx);
-			if (ctx.flags & (tfx_ctx_policy_flag_location_forces | tfx_ctx_policy_flag_location_noise | tfx_ctx_policy_flag_location_clock)) {
-				tfx__update_particles_position_with_forces<tfx_apply_life_based_on_path, tfx_apply_location_forces>(work_entry, ctx);
+			tfx__setup_particles_position<tfx_setup_vecolity_lookup_policy, tfx_setup_weight_lookup_policy, tfx_setup_path_life_policy>(work_entry, ctx);
+			if (may_have_forces) {
+				tfx__control_particles_position_forces<tfx_apply_life_based_on_path>(work_entry, ctx);
 			} else {
-				tfx__update_particles_position_with_forces<tfx_apply_life_based_on_path, tfx_apply_forces>(work_entry, ctx);
+				ctx.medium_velocity_x = tfxWideSetZero;
+				ctx.medium_velocity_y = tfxWideSetZero;
+				ctx.medium_velocity_z = tfxWideSetZero;
+				tfx__update_particles_position_with_forces<tfx_apply_life_based_on_path, tfx_apply_no_forces>(work_entry, ctx);
 			}
 		} else {
 			//Basic position control.
-			tfx__setup_particles_position<tfx_setup_vecolity_lookup_policy, tfx_setup_weight_lookup_policy, tfx_setup_forces_policy>(work_entry, ctx);
-			if (ctx.flags & (tfx_ctx_policy_flag_location_forces | tfx_ctx_policy_flag_location_noise | tfx_ctx_policy_flag_location_clock)) {
-				tfx__update_particles_position_with_forces<tfx_apply_load_life, tfx_apply_location_forces>(work_entry, ctx);
+			tfx__setup_particles_position<tfx_setup_vecolity_lookup_policy, tfx_setup_weight_lookup_policy>(work_entry, ctx);
+			if (may_have_forces) {
+				tfx__control_particles_position_forces<tfx_apply_load_life>(work_entry, ctx);
 			} else {
-				tfx__update_particles_position_with_forces<tfx_apply_load_life, tfx_apply_forces>(work_entry, ctx);
+				ctx.medium_velocity_x = tfxWideSetZero;
+				ctx.medium_velocity_y = tfxWideSetZero;
+				ctx.medium_velocity_z = tfxWideSetZero;
+				tfx__update_particles_position_with_forces<tfx_apply_load_life, tfx_apply_no_forces>(work_entry, ctx);
 			}
 		}
 		if (emitter.state_properties.control_profile & tfxEmitterControlProfile_any_line) {
@@ -25971,6 +26012,16 @@ tfx_stage tfx_CreateStage(tfx_stage_info_t info) {
 	}
 
 	tfx__init_gpu_pool(pm);
+
+	{
+		tfxWideFloat sin_zero, cos_zero;
+		tfxWideSinCos(tfxWideSetZero, &sin_zero, &cos_zero);
+		const tfxWideFloat snorm_scale = tfxWideSetSingle(32767.f);
+		const tfxWideInt mask_ffff = tfxWideSetSinglei(0xFFFF);
+		const tfxWideInt packed_zero_z = tfxWideAndi(tfxWideConverti(tfxWideMul(sin_zero, snorm_scale)), mask_ffff);
+		const tfxWideInt packed_zero_w = tfxWideShiftLeft(tfxWideAndi(tfxWideConverti(tfxWideMul(cos_zero, snorm_scale)), mask_ffff), 16);
+		pm->zero_roll_quaternion_zw = tfxWideOri(packed_zero_z, packed_zero_w);
+	}
 
 	tfxU32 instance_capacity = tfxMax((info.max_particles / tfxDataWidth + 1) * tfxDataWidth, 8);
 	pm->instance_buffer.init();

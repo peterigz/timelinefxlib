@@ -1835,9 +1835,7 @@ tfxINTERNAL inline __m128 tfx__cvtph_ps_soft(__m128i halves) {
 }
 #endif
 
-//Define tfxUSEAVX if you want to compile and use AVX simd operations for updating particles, otherwise SSE will be
-//used by default
-//Note that avx is currently only slightly faster than SSE, probably because memory bandwidth/caching becomes more of an issue at that point. But also I could be doing it wrong!
+//Define tfxUSEAVX to compile and use 8-wide AVX2 SIMD operations for updating particles, otherwise 4-wide SSE is used by default
 #ifdef tfxUSEAVX
 #define tfxDataWidth 8    
 typedef __m256 tfxWideFloat;
@@ -2069,6 +2067,45 @@ const tfxWideArrayi tfxBASEINDEX = { { 0, 1, 2, 3 } };
 
 //Memory read or written with tfxWideLoad and tfxWideStore must be aligned to this: 32 bytes under tfxUSEAVX, 16 otherwise
 #define tfxWIDE_ALIGNMENT ((tfxU32)alignof(tfxWideFloat))
+
+//Transposes four wide columns into 16-byte rows written at byte_offset in each stride-sized output record; forced inline so the columns stay in registers
+tfxINTERNAL tfxFORCE_INLINE void tfx__wide_store_transposed_4(tfxWideFloat column_x, tfxWideFloat column_y, tfxWideFloat column_z, tfxWideFloat column_w, void *destination, size_t stride, size_t byte_offset) {
+	char *base = (char *)destination + byte_offset;
+#ifdef tfxUSEAVX
+	tfxWideFloat pair_xy_low = _mm256_unpacklo_ps(column_x, column_y);
+	tfxWideFloat pair_xy_high = _mm256_unpackhi_ps(column_x, column_y);
+	tfxWideFloat pair_zw_low = _mm256_unpacklo_ps(column_z, column_w);
+	tfxWideFloat pair_zw_high = _mm256_unpackhi_ps(column_z, column_w);
+	tfxWideFloat rows_04 = _mm256_shuffle_ps(pair_xy_low, pair_zw_low, _MM_SHUFFLE(1, 0, 1, 0));
+	tfxWideFloat rows_15 = _mm256_shuffle_ps(pair_xy_low, pair_zw_low, _MM_SHUFFLE(3, 2, 3, 2));
+	tfxWideFloat rows_26 = _mm256_shuffle_ps(pair_xy_high, pair_zw_high, _MM_SHUFFLE(1, 0, 1, 0));
+	tfxWideFloat rows_37 = _mm256_shuffle_ps(pair_xy_high, pair_zw_high, _MM_SHUFFLE(3, 2, 3, 2));
+	_mm_storeu_ps((float *)(void *)(base + stride * 0), _mm256_castps256_ps128(rows_04));
+	_mm_storeu_ps((float *)(void *)(base + stride * 1), _mm256_castps256_ps128(rows_15));
+	_mm_storeu_ps((float *)(void *)(base + stride * 2), _mm256_castps256_ps128(rows_26));
+	_mm_storeu_ps((float *)(void *)(base + stride * 3), _mm256_castps256_ps128(rows_37));
+	_mm_storeu_ps((float *)(void *)(base + stride * 4), _mm256_extractf128_ps(rows_04, 1));
+	_mm_storeu_ps((float *)(void *)(base + stride * 5), _mm256_extractf128_ps(rows_15, 1));
+	_mm_storeu_ps((float *)(void *)(base + stride * 6), _mm256_extractf128_ps(rows_26, 1));
+	_mm_storeu_ps((float *)(void *)(base + stride * 7), _mm256_extractf128_ps(rows_37, 1));
+#elif defined(tfxX86)
+	tfxWideFloat pair_xy_low = _mm_unpacklo_ps(column_x, column_y);
+	tfxWideFloat pair_xy_high = _mm_unpackhi_ps(column_x, column_y);
+	tfxWideFloat pair_zw_low = _mm_unpacklo_ps(column_z, column_w);
+	tfxWideFloat pair_zw_high = _mm_unpackhi_ps(column_z, column_w);
+	_mm_storeu_ps((float *)(void *)(base + stride * 0), _mm_movelh_ps(pair_xy_low, pair_zw_low));
+	_mm_storeu_ps((float *)(void *)(base + stride * 1), _mm_movehl_ps(pair_zw_low, pair_xy_low));
+	_mm_storeu_ps((float *)(void *)(base + stride * 2), _mm_movelh_ps(pair_xy_high, pair_zw_high));
+	_mm_storeu_ps((float *)(void *)(base + stride * 3), _mm_movehl_ps(pair_zw_high, pair_xy_high));
+#elif defined(tfxARM)
+	float32x4x2_t pair_xy = vtrnq_f32(column_x, column_y);
+	float32x4x2_t pair_zw = vtrnq_f32(column_z, column_w);
+	vst1q_f32((float *)(void *)(base + stride * 0), vcombine_f32(vget_low_f32(pair_xy.val[0]), vget_low_f32(pair_zw.val[0])));
+	vst1q_f32((float *)(void *)(base + stride * 1), vcombine_f32(vget_low_f32(pair_xy.val[1]), vget_low_f32(pair_zw.val[1])));
+	vst1q_f32((float *)(void *)(base + stride * 2), vcombine_f32(vget_high_f32(pair_xy.val[0]), vget_high_f32(pair_zw.val[0])));
+	vst1q_f32((float *)(void *)(base + stride * 3), vcombine_f32(vget_high_f32(pair_xy.val[1]), vget_high_f32(pair_zw.val[1])));
+#endif
+}
 
 const tfxWideArrayi tfxWIDEONEi       = tfxWideSetConst(1);
 const tfxWideArray tfxWIDEMINUSONE    = tfxWideSetConst(-1.f);
@@ -6961,6 +6998,7 @@ typedef struct tfx_stage_s {
 	tfxWideFloat inverse_frame_length_wide;
 	double update_time;
 	tfxWideFloat update_time_wide;
+	tfxWideInt zero_roll_quaternion_zw;	//Precomputed packed zw of roll == 0 so non-spinning blocks skip tfxWideSinCos
 	double unwritten_update_time;		//Seconds of ticks since the last one that wrote instances, which the next write's captured positions span
 	double tick_time;					//Milliseconds of ticks the stage has run, stamps freed particle arrays for tfx_TrimParticleArrays
 	double pending_write_span;			//Milliseconds simulated since the last update that wrote instances, kept on the caller's thread
@@ -7456,7 +7494,6 @@ tfxAPI_EDITOR void tfx__assign_graph_properties(tfx_effect_descriptor effect, tf
 tfxAPI_EDITOR float tfx__length_vec3(tfx_vec3_t const *v);
 tfxAPI_EDITOR void tfx__catmull_rom_spline_3d_soa(const float *p_x, const float *p_y, const float *p_z, int p0, float t, float vec[3]);
 tfxAPI_EDITOR float tfx__vec3_length_fast(tfx_vec3_t const *v);
-tfxINTERNAL void tfx__wide_transform_quaternion_vec3(const tfx_quaternion_t *q, tfxWideFloat *x, tfxWideFloat *y, tfxWideFloat *z);
 tfxINTERNAL tfxU32 tfx__pack16bit_sscaled(float x, float y, float max_value);
 tfxAPI_EDITOR void tfx__transform_3d(tfx_vec3_t *out_local_rotations, float *out_scale, tfx_vec3_t *out_position, tfx_vec3_t *out_local_position, tfx_vec3_t *out_translation, tfx_quaternion_t *out_q, const tfx_quaternion_t *creation_rotation, tfx_effect_state_t *parent);
 tfxAPI_EDITOR void tfx__update_emitter_control_profile(tfx_effect_descriptor emitter);
@@ -7467,7 +7504,6 @@ tfxINTERNAL tfxErrorFlags tfx__read_package_library_version(const char *path, tf
 
 tfxINTERNAL void tfx__update_library_control_profiles(tfx_library library);
 tfxAPI_EDITOR tfxU64 tfx__pack16bit_quaternion(tfx_quaternion_t v);
-tfxINTERNAL tfxWideInt tfx__wide_pack8bitunorm_xyz(tfxWideFloat const &v_x, tfxWideFloat const &v_y, tfxWideFloat const &v_z);
 tfxINTERNAL void tfx__wide_unpack16bit(tfxWideInt xy, tfxWideInt zw, tfxWideFloat &x, tfxWideFloat &y, tfxWideFloat &z, tfxWideFloat &w);
 tfxAPI_EDITOR tfx_quaternion_t tfx__unpack16bit_quaternion(tfxU64 in);
 typedef struct tfx_emission_orientation_s {
@@ -7496,7 +7532,6 @@ tfxINTERNAL tfx_quaternion_t tfx__get_stepped_path_rotation(const tfx_path_setti
 tfxINTERNAL tfx_vec3_t tfx__cylinder_surface_normal(float x, float z, float width, float depth);
 tfxINTERNAL tfx_vec3_t tfx__ellipse_surface_normal(float x, float y, float z, float width, float height, float depth);
 tfxAPI_EDITOR tfx_vec3_t tfx__catmull_rom_spline_gradient_3d_soa(const float *px, const float *py, const float *pz, float t);
-tfxAPI_EDITOR void tfx__wide_catmull_rom_spline_3d(tfxWideArrayi *pi, tfxWideFloat t, float *x, float *y, float *z, tfxWideFloat *vx, tfxWideFloat *vy, tfxWideFloat *vz);
 tfxINTERNAL float tfx__length_vec3_nosqr(tfx_vec3_t const *v);
 
 //--------------------------------
@@ -8001,7 +8036,8 @@ tfxINTERNAL inline void tfx__wide_value_noise_corner(tfxWideInt lattice_x, tfxWi
 	tfx__wide_unpack10bit(tfx__wide_seedgen_base(tfxWideAddi(lattice_x, lattice_y), lattice_z), out_x, out_y, out_z);
 }
 
-tfxINTERNAL inline void tfx__wide_value_noise_3d(tfxWideFloat x, tfxWideFloat y, tfxWideFloat z, tfxWideFloat &out_x, tfxWideFloat &out_y, tfxWideFloat &out_z) {
+//Forced inline so noise loops stay flat without vector register spills across calls
+tfxINTERNAL tfxFORCE_INLINE void tfx__wide_value_noise_3d(tfxWideFloat x, tfxWideFloat y, tfxWideFloat z, tfxWideFloat &out_x, tfxWideFloat &out_y, tfxWideFloat &out_z) {
 	const tfxWideFloat floor_x = tfxWideFloor(x);
 	const tfxWideFloat floor_y = tfxWideFloor(y);
 	const tfxWideFloat floor_z = tfxWideFloor(z);
@@ -8067,7 +8103,8 @@ struct tfx_wide_simplex_cell_t {
 
 //The lattice is premultiplied by the value noise primes and hashed the same way, so there is no permutation
 //table to gather from lane by lane.
-tfxINTERNAL inline void tfx__wide_simplex_cell(tfxWideFloat x, tfxWideFloat y, tfxWideFloat z, tfx_wide_simplex_cell_t &cell) {
+//Forced inline so simplex noise avoids spilling vector registers and passing wide inputs on the stack
+tfxINTERNAL tfxFORCE_INLINE void tfx__wide_simplex_cell(tfxWideFloat x, tfxWideFloat y, tfxWideFloat z, tfx_wide_simplex_cell_t &cell) {
 	const tfxWideFloat skew = tfxWideMul(tfxWideAdd(x, tfxWideAdd(y, z)), tfxWideSetSingle(1.f / 3.f));
 	const tfxWideFloat cell_x = tfxWideFloor(tfxWideAdd(x, skew));
 	const tfxWideFloat cell_y = tfxWideFloor(tfxWideAdd(y, skew));
@@ -8166,7 +8203,8 @@ tfxINTERNAL inline tfxWideFloat tfx__wide_simplex_corner(tfxWideInt hash, tfxWid
 }
 
 //Accumulates d/dp of falloff^4 * dot(edge, offset), which is falloff^4 * edge - 8 * falloff^3 * dot * offset
-tfxINTERNAL inline void tfx__wide_simplex_corner_gradient(tfxWideInt hash, tfxWideFloat x, tfxWideFloat y, tfxWideFloat z, tfxWideFloat &gradient_x, tfxWideFloat &gradient_y, tfxWideFloat &gradient_z) {
+//Forced inline so curl noise evaluates all four corners without per-corner vector spills
+tfxINTERNAL tfxFORCE_INLINE void tfx__wide_simplex_corner_gradient(tfxWideInt hash, tfxWideFloat x, tfxWideFloat y, tfxWideFloat z, tfxWideFloat &gradient_x, tfxWideFloat &gradient_y, tfxWideFloat &gradient_z) {
 	tfxWideFloat edge_x, edge_y, edge_z;
 	tfx__wide_simplex_corner_edge(hash, edge_x, edge_y, edge_z);
 	const tfxWideFloat falloff = tfx__wide_simplex_falloff(x, y, z);
@@ -8179,7 +8217,8 @@ tfxINTERNAL inline void tfx__wide_simplex_corner_gradient(tfxWideInt hash, tfxWi
 	gradient_z = tfxWideAdd(gradient_z, tfxWideMulAdd(falloff_fourth, edge_z, tfxWideMul(offset_scale, z)));
 }
 
-tfxINTERNAL inline tfxWideFloat tfx__wide_simplex_noise_3d(tfxWideFloat x, tfxWideFloat y, tfxWideFloat z) {
+//Forced inline so the three simplex evaluations per block stay register-allocated
+tfxINTERNAL tfxFORCE_INLINE tfxWideFloat tfx__wide_simplex_noise_3d(tfxWideFloat x, tfxWideFloat y, tfxWideFloat z) {
 	tfx_wide_simplex_cell_t cell;
 	tfx__wide_simplex_cell(x, y, z, cell);
 	tfxWideFloat sum = tfx__wide_simplex_corner(cell.hash[0], cell.x[0], cell.y[0], cell.z[0]);
@@ -8190,7 +8229,8 @@ tfxINTERNAL inline tfxWideFloat tfx__wide_simplex_noise_3d(tfxWideFloat x, tfxWi
 }
 
 //Gradient of tfx__wide_simplex_noise_3d without its final scale of 32, which callers fold into their own
-tfxINTERNAL inline void tfx__wide_simplex_noise_3d_gradient(tfxWideFloat x, tfxWideFloat y, tfxWideFloat z, tfxWideFloat &gradient_x, tfxWideFloat &gradient_y, tfxWideFloat &gradient_z) {
+//Forced inline so the three curl gradient evaluations per block stay register-allocated
+tfxINTERNAL tfxFORCE_INLINE void tfx__wide_simplex_noise_3d_gradient(tfxWideFloat x, tfxWideFloat y, tfxWideFloat z, tfxWideFloat &gradient_x, tfxWideFloat &gradient_y, tfxWideFloat &gradient_z) {
 	tfx_wide_simplex_cell_t cell;
 	tfx__wide_simplex_cell(x, y, z, cell);
 	gradient_x = tfxWideSetZero;
@@ -8275,6 +8315,21 @@ tfxINTERNAL inline tfxWideFloat tfx__wide_bezier_sampler(tfxWideFloat t, tfxWide
 
 tfxINTERNAL inline tfxWideFloat tfx__wide_linear_sampler(tfxWideFloat from, tfxWideFloat to, tfxWideFloat t) {
 	return tfxWideAdd(from, tfxWideMul(tfxWideSub(to, from), t));
+}
+
+//Forced inline so instance packing keeps the alignment vector in registers
+tfxINTERNAL tfxFORCE_INLINE tfxWideInt tfx__wide_pack8bitunorm_xyz(tfxWideFloat const &v_x, tfxWideFloat const &v_y, tfxWideFloat const &v_z) {
+	tfxWideFloat w255 = tfxWideSetSingle(255.f);
+	tfxWideInt bits8 = tfxWideSetSinglei(0xFF);
+	tfxWideInt converted_x = tfxWideConverti(tfxWideMul(v_x, w255));
+	converted_x = tfxWideAndi(converted_x, bits8);
+	tfxWideInt converted_y = tfxWideConverti(tfxWideMul(v_y, w255));
+	converted_y = tfxWideAndi(converted_y, bits8);
+	converted_y = tfxWideShiftLeft(converted_y, 8);
+	tfxWideInt converted_z = tfxWideConverti(tfxWideMul(v_z, w255));
+	converted_z = tfxWideAndi(converted_z, bits8);
+	converted_z = tfxWideShiftLeft(converted_z, 16);
+	return tfxWideOri(tfxWideOri(converted_x, converted_y), converted_z);
 }
 
 tfxINTERNAL inline tfxWideInt tfx__wide_pack8bit_xyz(tfxWideFloat const &v_x, tfxWideFloat const &v_y, tfxWideFloat const &v_z) {
@@ -8389,7 +8444,37 @@ tfxINTERNAL inline tfx_vec3_t tfx__get_force_origin(const tfx_force_t *force, tf
 	return origin;
 }
 
-typedef tfxWideFloat(*tfx_wide_easing_function)(tfxWideFloat);
+//Forced inline so hot control loops avoid indirect easing calls and vector register spills
+tfxINTERNAL tfxFORCE_INLINE tfxWideFloat tfx__wide_ease(tfx_graph_easing_type type, tfxWideFloat t) {
+	switch (type) {
+	case tfxGraphEasingType_linear: return t;
+	case tfxGraphEasingType_constant: return tfxWideSetZero;
+	case tfxGraphEasingType_smoothstep:
+		return tfxWideMul(tfxWideMul(t, t), tfxWideSub(tfxWIDETHREE.m, tfxWideMul(tfxWIDETWO.m, t)));
+	case tfxGraphEasingType_in:
+		return tfxWideMul(tfxWideMul(t, t), t);
+	case tfxGraphEasingType_out: {
+		tfxWideFloat inverse_t = tfxWideSub(tfxWIDEONE.m, t);
+		return tfxWideSub(tfxWIDEONE.m, tfxWideMul(tfxWideMul(inverse_t, inverse_t), inverse_t));
+	}
+	case tfxGraphEasingType_in_out: {
+		tfxWideFloat mask = tfxWideLessEqual(t, tfxWIDEHALF.m);
+		tfxWideFloat t3 = tfxWideAdd(tfxWideMul(tfxWIDEMINUSTWO.m, t), tfxWIDETWO.m);
+		t3 = tfxWideMul(tfxWideMul(t3, t3), t3);
+		tfxWideFloat first_half = tfxWideMul(tfxWideMul(tfxWideMul(tfxWIDEFOUR.m, t), t), t);
+		tfxWideFloat second_half = tfxWideSub(tfxWIDEONE.m, tfxWideMul(t3, tfxWIDEHALF.m));
+		return tfxWideOr(tfxWideAnd(mask, first_half), tfxWideAndNot(mask, second_half));
+	}
+	case tfxGraphEasingType_out_in: {
+		tfxWideFloat mask = tfxWideLessEqual(t, tfxWIDEHALF.m);
+		tfxWideFloat first_half = tfxWideMul(t, tfxWideSub(tfxWIDETWO.m, tfxWideMul(tfxWIDETWO.m, t)));
+		tfxWideFloat t_minus_half = tfxWideSub(t, tfxWIDEHALF.m);
+		tfxWideFloat second_half = tfxWideAdd(tfxWideMul(tfxWIDETWO.m, tfxWideMul(t_minus_half, t_minus_half)), tfxWIDEHALF.m);
+		return tfxWideOr(tfxWideAnd(mask, first_half), tfxWideAndNot(mask, second_half));
+	}
+	default: return t;
+	}
+}
 
 //Section: Control_Position_Policies
 /*
@@ -8467,11 +8552,11 @@ struct tfx_position_policy_context {
 	tfx_graph_t *velocity_turbulance_graph;
 	tfx_graph_t *noise_resolution_graph;
 	tfx_graph_t *motion_randomness_graph;
-	tfx_wide_easing_function velocity_easing;
-	tfx_wide_easing_function weight_easing;
-	tfx_wide_easing_function velocity_turbulance_easing;
-	tfx_wide_easing_function noise_resolution_easing;
-	tfx_wide_easing_function motion_randomness_easing;
+	tfx_graph_easing_type velocity_easing_type;
+	tfx_graph_easing_type weight_easing_type;
+	tfx_graph_easing_type velocity_turbulance_easing_type;
+	tfx_graph_easing_type noise_resolution_easing_type;
+	tfx_graph_easing_type motion_randomness_easing_type;
 	tfxWideFloat force_medium_x, force_medium_y, force_medium_z;
 	tfxContextPolicyFlags flags;
 	tfx_location_fluctuation_t location_fluctuations[tfxMAX_FORCES];	//Indexed like ctx.forces->resolved_forces
@@ -8522,28 +8607,38 @@ struct tfx_apply_life_based_on_path {
 };
 
 struct tfx_apply_lookup_velocity {
-	static inline void apply(tfxU32 index, tfx_stage pm, tfx_particle_soa_t &bank, tfx_position_policy_context &ctx) {
+	//Forced inline so position policy loops avoid per-block calls and wide spills
+	static tfxFORCE_INLINE void apply(tfxU32 index, tfx_stage pm, tfx_particle_soa_t &bank, tfx_position_policy_context &ctx) {
 		const tfxWideFloat base_velocity = tfxWideLoad(&bank.base_velocity[index]);
-		tfxWideFloat velocity_time = ctx.velocity_easing ? ctx.velocity_easing(ctx.life) : ctx.life;
-		ctx.lookup_velocity = (ctx.flags & tfx_ctx_policy_flag_velocity_is_bezier_graph) ?
-			tfx__wide_bezier_sampler(velocity_time, ctx.velocity_graph->wide_graph.from, ctx.velocity_graph->wide_graph.curve1, ctx.velocity_graph->wide_graph.curve2, ctx.velocity_graph->wide_graph.to) :
-			tfx__wide_linear_sampler(ctx.velocity_graph->wide_graph.from, ctx.velocity_graph->wide_graph.to, velocity_time);
-		if (ctx.flags & tfx_ctx_policy_flag_velocity_has_oscillator) {
-			ctx.lookup_velocity = tfxOSCILLATOR_WIDE_APPLY(ctx.lookup_velocity, velocity_time, ctx.velocity_graph->wide_oscillator);
+		if (ctx.velocity_easing_type == tfxGraphEasingType_constant) {
+			ctx.lookup_velocity = ctx.velocity_graph->wide_graph.from;
+		} else {
+			tfxWideFloat velocity_time = tfx__wide_ease(ctx.velocity_easing_type, ctx.life);
+			ctx.lookup_velocity = (ctx.flags & tfx_ctx_policy_flag_velocity_is_bezier_graph) ?
+				tfx__wide_bezier_sampler(velocity_time, ctx.velocity_graph->wide_graph.from, ctx.velocity_graph->wide_graph.curve1, ctx.velocity_graph->wide_graph.curve2, ctx.velocity_graph->wide_graph.to) :
+				tfx__wide_linear_sampler(ctx.velocity_graph->wide_graph.from, ctx.velocity_graph->wide_graph.to, velocity_time);
+			if (ctx.flags & tfx_ctx_policy_flag_velocity_has_oscillator) {
+				ctx.lookup_velocity = tfxOSCILLATOR_WIDE_APPLY(ctx.lookup_velocity, velocity_time, ctx.velocity_graph->wide_oscillator);
+			}
 		}
 		ctx.velocity = tfxWideMul(ctx.lookup_velocity, base_velocity);
 	}
 };
 
 struct tfx_apply_lookup_weight {
-	static inline void apply(tfxU32 index, tfx_stage pm, tfx_particle_soa_t &bank, tfx_position_policy_context &ctx) {
+	//Forced inline so position policy loops avoid per-block calls and wide spills
+	static tfxFORCE_INLINE void apply(tfxU32 index, tfx_stage pm, tfx_particle_soa_t &bank, tfx_position_policy_context &ctx) {
 		const tfxWideFloat base_weight = tfxWideLoad(&bank.base_weight[index]);
-		tfxWideFloat weight_time = ctx.weight_easing ? ctx.weight_easing(ctx.life) : ctx.life;
-		ctx.lookup_weight = (ctx.flags & tfx_ctx_policy_flag_weight_is_bezier_graph) ? 
-			tfx__wide_bezier_sampler(weight_time, ctx.weight_graph->wide_graph.from, ctx.weight_graph->wide_graph.curve1, ctx.weight_graph->wide_graph.curve2, ctx.weight_graph->wide_graph.to) :
-			tfx__wide_linear_sampler(ctx.weight_graph->wide_graph.from, ctx.weight_graph->wide_graph.to, weight_time);
-		if (ctx.flags & tfx_ctx_policy_flag_weight_has_oscillator) {
-			ctx.lookup_weight = tfxOSCILLATOR_WIDE_APPLY(ctx.lookup_weight, weight_time, ctx.weight_graph->wide_oscillator);
+		if (ctx.weight_easing_type == tfxGraphEasingType_constant) {
+			ctx.lookup_weight = ctx.weight_graph->wide_graph.from;
+		} else {
+			tfxWideFloat weight_time = tfx__wide_ease(ctx.weight_easing_type, ctx.life);
+			ctx.lookup_weight = (ctx.flags & tfx_ctx_policy_flag_weight_is_bezier_graph) ?
+				tfx__wide_bezier_sampler(weight_time, ctx.weight_graph->wide_graph.from, ctx.weight_graph->wide_graph.curve1, ctx.weight_graph->wide_graph.curve2, ctx.weight_graph->wide_graph.to) :
+				tfx__wide_linear_sampler(ctx.weight_graph->wide_graph.from, ctx.weight_graph->wide_graph.to, weight_time);
+			if (ctx.flags & tfx_ctx_policy_flag_weight_has_oscillator) {
+				ctx.lookup_weight = tfxOSCILLATOR_WIDE_APPLY(ctx.lookup_weight, weight_time, ctx.weight_graph->wide_oscillator);
+			}
 		}
 		ctx.weight = tfxWideMul(ctx.lookup_weight, base_weight);
 	}
@@ -8838,7 +8933,8 @@ tfxINTERNAL inline void tfx__wide_apply_location_shockwave_force(const tfx_force
 	tfx__wide_apply_shockwave_force<false>(force, 0.f, 0.f, tfxWideOr(tfxWideAnd(live, front), tfxWideAndNot(live, tfxWideSetSingle(-FLT_MAX))), ctx.position_x.m, ctx.position_y.m, ctx.position_z.m, ctx.medium_velocity_x, ctx.medium_velocity_y, ctx.medium_velocity_z);
 }
 
-tfxINTERNAL inline void tfx__wide_rotate_vec3(tfxWideFloat q_x, tfxWideFloat q_y, tfxWideFloat q_z, tfxWideFloat q_w, tfxWideFloat *x, tfxWideFloat *y, tfxWideFloat *z) {
+//Forced inline so quaternion rotations inside transform and force loops stay in registers
+tfxINTERNAL tfxFORCE_INLINE void tfx__wide_rotate_vec3(tfxWideFloat q_x, tfxWideFloat q_y, tfxWideFloat q_z, tfxWideFloat q_w, tfxWideFloat *x, tfxWideFloat *y, tfxWideFloat *z) {
 	tfxWideFloat c_x = tfxWideAdd(tfxWideSub(tfxWideMul(*y, q_z), tfxWideMul(*z, q_y)), tfxWideMul(*x, q_w));
 	tfxWideFloat c_y = tfxWideAdd(tfxWideSub(tfxWideMul(*z, q_x), tfxWideMul(*x, q_z)), tfxWideMul(*y, q_w));
 	tfxWideFloat c_z = tfxWideAdd(tfxWideSub(tfxWideMul(*x, q_y), tfxWideMul(*y, q_x)), tfxWideMul(*z, q_w));
@@ -8846,6 +8942,11 @@ tfxINTERNAL inline void tfx__wide_rotate_vec3(tfxWideFloat q_x, tfxWideFloat q_y
 	*x = tfxWideAdd(tfxWideMul(tfxWideSub(tfxWideMul(c_y, q_z), tfxWideMul(c_z, q_y)), tfxWIDETWO.m), *x);
 	*y = tfxWideAdd(tfxWideMul(tfxWideSub(tfxWideMul(c_z, q_x), tfxWideMul(c_x, q_z)), tfxWIDETWO.m), *y);
 	*z = tfxWideAdd(tfxWideMul(tfxWideSub(tfxWideMul(c_x, q_y), tfxWideMul(c_y, q_x)), tfxWIDETWO.m), *z);
+}
+
+//Forced inline so relative transform loops stay flat without vector spills
+tfxINTERNAL tfxFORCE_INLINE void tfx__wide_transform_quaternion_vec3(const tfx_quaternion_t *q, tfxWideFloat *x, tfxWideFloat *y, tfxWideFloat *z) {
+	tfx__wide_rotate_vec3(tfxWideSetSingle(q->x), tfxWideSetSingle(q->y), tfxWideSetSingle(q->z), tfxWideSetSingle(q->w), x, y, z);
 }
 
 //What the emitter's age would be at this location: it waits out the spawn delay from the location's own age and loops the same way
@@ -9022,8 +9123,9 @@ tfxINTERNAL tfxFORCE_INLINE void tfx__wide_location_frame(tfxU32 index, const tf
 }
 
 //At locations the distance is measured in the location frame (a gone location has no field); distance ignores rotation, so the noise is never turned
+//Forced inline so bounded noise stays flat inside each noise force function
 template <bool at_locations>
-tfxINTERNAL inline tfxWideFloat tfx__wide_noise_falloff(const tfx_force_resolved_t *force, const tfx_position_policy_context &ctx, const tfx_location_frame_t *frame) {
+tfxINTERNAL tfxFORCE_INLINE tfxWideFloat tfx__wide_noise_falloff(const tfx_force_resolved_t *force, const tfx_position_policy_context &ctx, const tfx_location_frame_t *frame) {
 	const bool in_location_frame = at_locations && ctx.flags & tfx_ctx_policy_flag_location_noise;
 	const tfxWideFloat offset_x = tfxWideSub(in_location_frame ? frame->position_x : ctx.position_x.m, force->origin_x);
 	const tfxWideFloat offset_y = tfxWideSub(in_location_frame ? frame->position_y : ctx.position_y.m, force->origin_y);
@@ -9055,20 +9157,28 @@ tfxINTERNAL inline tfxWideFloat tfx__wide_noise_delay(const tfx_force_resolved_t
 
 //Forced inline so the hot noise loop stays register-allocated without vector spills
 tfxINTERNAL tfxFORCE_INLINE void tfx__wide_sample_noise_coordinates(tfx_particle_soa_t &bank, tfxU32 index, tfx_position_policy_context &ctx, tfxWideFloat &out_x, tfxWideFloat &out_y, tfxWideFloat &out_z) {
-	tfxWideFloat velocity_turbulance_time = ctx.velocity_turbulance_easing ? ctx.velocity_turbulance_easing(ctx.life) : ctx.life;
-	ctx.lookup_velocity_turbulance = (ctx.flags & tfx_ctx_policy_flag_velocity_turbulance_is_bezier_graph) ?
-		tfx__wide_bezier_sampler(velocity_turbulance_time, ctx.velocity_turbulance_graph->wide_graph.from, ctx.velocity_turbulance_graph->wide_graph.curve1, ctx.velocity_turbulance_graph->wide_graph.curve2, ctx.velocity_turbulance_graph->wide_graph.to) :
-		tfx__wide_linear_sampler(ctx.velocity_turbulance_graph->wide_graph.from, ctx.velocity_turbulance_graph->wide_graph.to, velocity_turbulance_time);
-	if (ctx.flags & tfx_ctx_policy_flag_velocity_turbulance_has_oscillator) {
-		ctx.lookup_velocity_turbulance = tfxOSCILLATOR_WIDE_APPLY(ctx.lookup_velocity_turbulance, velocity_turbulance_time, ctx.velocity_turbulance_graph->wide_oscillator);
+	if (ctx.velocity_turbulance_easing_type == tfxGraphEasingType_constant) {
+		ctx.lookup_velocity_turbulance = ctx.velocity_turbulance_graph->wide_graph.from;
+	} else {
+		tfxWideFloat velocity_turbulance_time = tfx__wide_ease(ctx.velocity_turbulance_easing_type, ctx.life);
+		ctx.lookup_velocity_turbulance = (ctx.flags & tfx_ctx_policy_flag_velocity_turbulance_is_bezier_graph) ?
+			tfx__wide_bezier_sampler(velocity_turbulance_time, ctx.velocity_turbulance_graph->wide_graph.from, ctx.velocity_turbulance_graph->wide_graph.curve1, ctx.velocity_turbulance_graph->wide_graph.curve2, ctx.velocity_turbulance_graph->wide_graph.to) :
+			tfx__wide_linear_sampler(ctx.velocity_turbulance_graph->wide_graph.from, ctx.velocity_turbulance_graph->wide_graph.to, velocity_turbulance_time);
+		if (ctx.flags & tfx_ctx_policy_flag_velocity_turbulance_has_oscillator) {
+			ctx.lookup_velocity_turbulance = tfxOSCILLATOR_WIDE_APPLY(ctx.lookup_velocity_turbulance, velocity_turbulance_time, ctx.velocity_turbulance_graph->wide_oscillator);
+		}
 	}
 
-	tfxWideFloat noise_resolution_time = ctx.noise_resolution_easing ? ctx.noise_resolution_easing(ctx.life) : ctx.life;
-	ctx.lookup_noise_resolution = (ctx.flags & tfx_ctx_policy_flag_noise_resolution_is_bezier_graph) ?
-		tfx__wide_bezier_sampler(noise_resolution_time, ctx.noise_resolution_graph->wide_graph.from, ctx.noise_resolution_graph->wide_graph.curve1, ctx.noise_resolution_graph->wide_graph.curve2, ctx.noise_resolution_graph->wide_graph.to) :
-		tfx__wide_linear_sampler(ctx.noise_resolution_graph->wide_graph.from, ctx.noise_resolution_graph->wide_graph.to, noise_resolution_time);
-	if (ctx.flags & tfx_ctx_policy_flag_noise_resolution_has_oscillator) {
-		ctx.lookup_noise_resolution = tfxOSCILLATOR_WIDE_APPLY(ctx.lookup_noise_resolution, noise_resolution_time, ctx.noise_resolution_graph->wide_oscillator);
+	if (ctx.noise_resolution_easing_type == tfxGraphEasingType_constant) {
+		ctx.lookup_noise_resolution = ctx.noise_resolution_graph->wide_graph.from;
+	} else {
+		tfxWideFloat noise_resolution_time = tfx__wide_ease(ctx.noise_resolution_easing_type, ctx.life);
+		ctx.lookup_noise_resolution = (ctx.flags & tfx_ctx_policy_flag_noise_resolution_is_bezier_graph) ?
+			tfx__wide_bezier_sampler(noise_resolution_time, ctx.noise_resolution_graph->wide_graph.from, ctx.noise_resolution_graph->wide_graph.curve1, ctx.noise_resolution_graph->wide_graph.curve2, ctx.noise_resolution_graph->wide_graph.to) :
+			tfx__wide_linear_sampler(ctx.noise_resolution_graph->wide_graph.from, ctx.noise_resolution_graph->wide_graph.to, noise_resolution_time);
+		if (ctx.flags & tfx_ctx_policy_flag_noise_resolution_has_oscillator) {
+			ctx.lookup_noise_resolution = tfxOSCILLATOR_WIDE_APPLY(ctx.lookup_noise_resolution, noise_resolution_time, ctx.noise_resolution_graph->wide_oscillator);
+		}
 	}
 
 	const tfxWideFloat noise_resolution = tfxWideLoad(&bank.noise_resolution[index]);
@@ -9124,8 +9234,9 @@ tfxINTERNAL tfxFORCE_INLINE void tfx__wide_finish_noise_force(const tfx_force_re
 	ctx.medium_velocity_z = tfxWideAdd(ctx.medium_velocity_z, noise_z);
 }
 
+//Kept out of tfx_apply_forces_policy so all four noise algorithms do not bloat one function's register allocation
 template <bool at_locations>
-tfxINTERNAL inline void tfx__wide_apply_noise_simplex_force(const tfx_force_resolved_t *force, tfx_particle_soa_t &bank, tfxU32 index, tfx_position_policy_context &ctx, const tfx_location_frame_t *frame) {
+tfxINTERNAL tfxNOINLINE void tfx__wide_apply_noise_simplex_force(const tfx_force_resolved_t *force, tfx_particle_soa_t &bank, tfxU32 index, tfx_position_policy_context &ctx, const tfx_location_frame_t *frame) {
 	tfxWideFloat x, y, z;
 	tfx__wide_sample_noise_coordinates(bank, index, ctx, x, y, z);
 
@@ -9143,7 +9254,7 @@ tfxINTERNAL inline void tfx__wide_apply_noise_simplex_force(const tfx_force_reso
 }
 
 template <bool at_locations>
-tfxINTERNAL inline void tfx__wide_apply_noise_curl_force(const tfx_force_resolved_t *force, tfx_particle_soa_t &bank, tfxU32 index, tfx_position_policy_context &ctx, const tfx_location_frame_t *frame) {
+tfxINTERNAL tfxNOINLINE void tfx__wide_apply_noise_curl_force(const tfx_force_resolved_t *force, tfx_particle_soa_t &bank, tfxU32 index, tfx_position_policy_context &ctx, const tfx_location_frame_t *frame) {
 	tfxWideFloat x, y, z;
 	tfx__wide_sample_noise_coordinates(bank, index, ctx, x, y, z);
 
@@ -9183,7 +9294,7 @@ tfxINTERNAL inline void tfx__wide_apply_noise_curl_force(const tfx_force_resolve
 }
 
 template <bool at_locations>
-tfxINTERNAL inline void tfx__wide_apply_noise_value_force(const tfx_force_resolved_t *force, tfx_particle_soa_t &bank, tfxU32 index, tfx_position_policy_context &ctx, const tfx_location_frame_t *frame) {
+tfxINTERNAL tfxNOINLINE void tfx__wide_apply_noise_value_force(const tfx_force_resolved_t *force, tfx_particle_soa_t &bank, tfxU32 index, tfx_position_policy_context &ctx, const tfx_location_frame_t *frame) {
 	tfxWideFloat x, y, z;
 	tfx__wide_sample_noise_coordinates(bank, index, ctx, x, y, z);
 
@@ -9197,15 +9308,20 @@ tfxINTERNAL inline void tfx__wide_apply_noise_value_force(const tfx_force_resolv
 }
 
 template <bool at_locations>
-tfxINTERNAL inline void tfx__wide_apply_white_noise_force(const tfx_force_resolved_t *force, tfx_particle_soa_t &bank, tfxU32 index, tfx_position_policy_context &ctx, const tfx_location_frame_t *frame) {
+tfxINTERNAL tfxNOINLINE void tfx__wide_apply_white_noise_force(const tfx_force_resolved_t *force, tfx_particle_soa_t &bank, tfxU32 index, tfx_position_policy_context &ctx, const tfx_location_frame_t *frame) {
 	tfxWideInt uid = tfxWideLoadi((tfxWideIntLoader *)&bank.uid[index]);
 
-	tfxWideFloat motion_randomness_time = ctx.motion_randomness_easing ? ctx.motion_randomness_easing(ctx.life) : ctx.life;
-	tfxWideFloat lookup_motion_randomness = (ctx.flags & tfx_ctx_policy_flag_motion_randomness_is_bezier_graph) ?
-		tfx__wide_bezier_sampler(motion_randomness_time, ctx.motion_randomness_graph->wide_graph.from, ctx.motion_randomness_graph->wide_graph.curve1, ctx.motion_randomness_graph->wide_graph.curve2, ctx.motion_randomness_graph->wide_graph.to) :
-		tfx__wide_linear_sampler(ctx.motion_randomness_graph->wide_graph.from, ctx.motion_randomness_graph->wide_graph.to, motion_randomness_time);
-	if (ctx.flags & tfx_ctx_policy_flag_motion_randomness_has_oscillator) {
-		lookup_motion_randomness = tfxOSCILLATOR_WIDE_APPLY(lookup_motion_randomness, motion_randomness_time, ctx.motion_randomness_graph->wide_oscillator);
+	tfxWideFloat lookup_motion_randomness;
+	if (ctx.motion_randomness_easing_type == tfxGraphEasingType_constant) {
+		lookup_motion_randomness = ctx.motion_randomness_graph->wide_graph.from;
+	} else {
+		tfxWideFloat motion_randomness_time = tfx__wide_ease(ctx.motion_randomness_easing_type, ctx.life);
+		lookup_motion_randomness = (ctx.flags & tfx_ctx_policy_flag_motion_randomness_is_bezier_graph) ?
+			tfx__wide_bezier_sampler(motion_randomness_time, ctx.motion_randomness_graph->wide_graph.from, ctx.motion_randomness_graph->wide_graph.curve1, ctx.motion_randomness_graph->wide_graph.curve2, ctx.motion_randomness_graph->wide_graph.to) :
+			tfx__wide_linear_sampler(ctx.motion_randomness_graph->wide_graph.from, ctx.motion_randomness_graph->wide_graph.to, motion_randomness_time);
+		if (ctx.flags & tfx_ctx_policy_flag_motion_randomness_has_oscillator) {
+			lookup_motion_randomness = tfxOSCILLATOR_WIDE_APPLY(lookup_motion_randomness, motion_randomness_time, ctx.motion_randomness_graph->wide_oscillator);
+		}
 	}
 	//The effect's global force scalar is already folded into force->strength at setup.
 	const tfxWideFloat influence = tfxWideMul(ctx.motion_randomness_base, lookup_motion_randomness);
@@ -9298,9 +9414,7 @@ tfxINTERNAL tfxFORCE_INLINE void tfx__wide_apply_location_forces(const tfx_locat
 template <bool at_locations>
 struct tfx_apply_forces_policy {
 	static inline void apply(tfxU32 index, tfx_stage pm, tfx_particle_soa_t &bank, tfx_position_policy_context &ctx) {
-		if (!(ctx.flags & tfx_ctx_policy_flag_forces)) {
-			return;
-		}
+		TFX_ASSERT(ctx.flags & tfx_ctx_policy_flag_forces);		//Non-force emitters dispatch tfx_apply_no_forces
 		//Produce only - assign, never accumulate. See the lifetime note on medium_velocity_x. The pre-summed wind
 		//vector seeds the accumulator, then each position dependent group adds to it.
 		ctx.medium_velocity_x = ctx.force_medium_x;
@@ -9370,6 +9484,12 @@ struct tfx_apply_forces_policy {
 };
 typedef tfx_apply_forces_policy<false> tfx_apply_forces;
 typedef tfx_apply_forces_policy<true> tfx_apply_location_forces;
+
+struct tfx_apply_no_forces {
+	static inline void apply(tfxU32 index, tfx_stage stage, tfx_particle_soa_t &bank, tfx_position_policy_context &ctx) {
+		(void)index; (void)stage; (void)bank; (void)ctx;
+	}
+};
 
 //Forced inline so the hot loop stays flat without spilling callee-saved vector registers per block
 tfxINTERNAL tfxFORCE_INLINE void tfx__wide_eval_global_position_forces(tfx_stage stage, tfxWideFloat position_x, tfxWideFloat position_y, tfxWideFloat position_z, tfxWideFloat &medium_x, tfxWideFloat &medium_y, tfxWideFloat &medium_z) {
@@ -9597,8 +9717,55 @@ struct tfx_apply_path_end_loop {
 	}
 };
 
+//Forced inline so path traversal avoids an out-of-line call and vector spills per block
+tfxINTERNAL tfxFORCE_INLINE void tfx__wide_catmull_rom_spline_3d(tfxWideArrayi *pi, tfxWideFloat t, float *x, float *y, float *z, tfxWideFloat *out_x, tfxWideFloat *out_y, tfxWideFloat *out_z) {
+	tfxWideFloat t2 = tfxWideMul(t, t);
+	tfxWideFloat t3 = tfxWideMul(t2, t);
+
+	tfxWideFloat b0 = tfxWideSub(tfxWideAdd(tfxWideMul(t3, tfxWideSetSingle(-1.f)), tfxWideMul(tfxWideSetSingle(2.f), t2)), t);
+	tfxWideFloat b1 = tfxWideAdd(tfxWideSub(tfxWideMul(tfxWideSetSingle(3.f), t3), tfxWideMul(tfxWideSetSingle(5.f), t2)), tfxWideSetSingle(2.f));
+	tfxWideFloat b2 = tfxWideAdd(tfxWideAdd(tfxWideMul(tfxWideSetSingle(-3.f), t3), tfxWideMul(tfxWideSetSingle(4.f), t2)), t);
+	tfxWideFloat b3 = tfxWideSub(t3, t2);
+
+	tfxWideFloat px0, py0, pz0, px1, py1, pz1, px2, py2, pz2, px3, py3, pz3;
+	const int first_node_index = pi->a[0];
+	//Age-ordered blocks almost always fall on one segment, so broadcast the four nodes instead of gathering lane by lane
+	if (tfxWideMoveMask(tfxWideCast(tfxWideEqualsi(pi->m, tfxWideSetSinglei(first_node_index)))) == ((1 << tfxDataWidth) - 1)) {
+		px0 = tfxWideSetSingle(x[first_node_index]);
+		py0 = tfxWideSetSingle(y[first_node_index]);
+		pz0 = tfxWideSetSingle(z[first_node_index]);
+		px1 = tfxWideSetSingle(x[first_node_index + 1]);
+		py1 = tfxWideSetSingle(y[first_node_index + 1]);
+		pz1 = tfxWideSetSingle(z[first_node_index + 1]);
+		px2 = tfxWideSetSingle(x[first_node_index + 2]);
+		py2 = tfxWideSetSingle(y[first_node_index + 2]);
+		pz2 = tfxWideSetSingle(z[first_node_index + 2]);
+		px3 = tfxWideSetSingle(x[first_node_index + 3]);
+		py3 = tfxWideSetSingle(y[first_node_index + 3]);
+		pz3 = tfxWideSetSingle(z[first_node_index + 3]);
+	} else {
+		px0 = tfxWideLookupSet(x, (*pi));
+		py0 = tfxWideLookupSet(y, (*pi));
+		pz0 = tfxWideLookupSet(z, (*pi));
+		px1 = tfxWideLookupSetOffset(x, (*pi), 1);
+		py1 = tfxWideLookupSetOffset(y, (*pi), 1);
+		pz1 = tfxWideLookupSetOffset(z, (*pi), 1);
+		px2 = tfxWideLookupSetOffset(x, (*pi), 2);
+		py2 = tfxWideLookupSetOffset(y, (*pi), 2);
+		pz2 = tfxWideLookupSetOffset(z, (*pi), 2);
+		px3 = tfxWideLookupSetOffset(x, (*pi), 3);
+		py3 = tfxWideLookupSetOffset(y, (*pi), 3);
+		pz3 = tfxWideLookupSetOffset(z, (*pi), 3);
+	}
+
+	*out_x = tfxWideMul(tfxWideAdd(tfxWideAdd(tfxWideAdd(tfxWideMul(px0, b0), tfxWideMul(px1, b1)), tfxWideMul(px2, b2)), tfxWideMul(px3, b3)), tfxWideSetSingle(.5f));
+	*out_y = tfxWideMul(tfxWideAdd(tfxWideAdd(tfxWideAdd(tfxWideMul(py0, b0), tfxWideMul(py1, b1)), tfxWideMul(py2, b2)), tfxWideMul(py3, b3)), tfxWideSetSingle(.5f));
+	*out_z = tfxWideMul(tfxWideAdd(tfxWideAdd(tfxWideAdd(tfxWideMul(pz0, b0), tfxWideMul(pz1, b1)), tfxWideMul(pz2, b2)), tfxWideMul(pz3, b3)), tfxWideSetSingle(.5f));
+}
+
 struct tfx_apply_path_position {
-	static inline void apply(tfxU32 index, tfx_stage pm, tfx_particle_soa_t &bank, tfx_position_policy_context &ctx) {
+	//Forced inline so the path position loop stays flat under AVX without per-block vector spills
+	static tfxFORCE_INLINE void apply(tfxU32 index, tfx_stage pm, tfx_particle_soa_t &bank, tfx_position_policy_context &ctx) {
 		//A particle waiting for the head bump keeps ageing past its path's end, and the spline reads nodes index to index + 3, so keep both on it
 		tfxWideFloat sample_position = tfxWideMin(tfxWideMax(ctx.path_position, tfxWideSetZero), ctx.node_count);
 		tfxWideArrayi node_index;
@@ -9741,13 +9908,6 @@ tfxINTERNAL void tfx__spawn_static_ribbons(tfx_stage_t &pm, tfx_ribbon_work_entr
 
 typedef float(*tfx_easing_function)(float);
 
-tfxINTERNAL tfxWideFloat tfx__wide_ease_constant(tfxWideFloat t);
-tfxINTERNAL tfxWideFloat tfx__wide_ease_smoothstep(tfxWideFloat t);
-tfxINTERNAL tfxWideFloat tfx__wide_ease_out_in(tfxWideFloat t);
-tfxINTERNAL tfxWideFloat tfx__wide_ease_in_cubic(tfxWideFloat t);
-tfxINTERNAL tfxWideFloat tfx__wide_ease_out_cubic(tfxWideFloat t);
-tfxINTERNAL tfxWideFloat tfx__wide_ease_in_out_cubic(tfxWideFloat t);
-
 tfxINTERNAL float tfx__ease_constant(float t);
 tfxINTERNAL float tfx__ease_smoothstep(float t);
 tfxINTERNAL float tfx__ease_linear(float t);
@@ -9756,7 +9916,6 @@ tfxINTERNAL float tfx__ease_in_cubic(float t);
 tfxINTERNAL float tfx__ease_out_cubic(float t);
 tfxINTERNAL float tfx__ease_in_out_cubic(float t);
 
-tfxINTERNAL tfx_wide_easing_function tfx__get_wide_easing_function(tfx_graph_easing_type type);
 tfxINTERNAL tfx_easing_function tfx__get_easing_function(tfx_graph_easing_type type);
 
 tfxINTERNAL inline float tfx__bezier_sampler(float t, float node1, float curve1, float curve2, float node2) {
