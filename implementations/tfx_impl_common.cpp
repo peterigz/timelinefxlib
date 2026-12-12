@@ -389,6 +389,9 @@ static tfx_impl_shape_t *tfx_impl__add_shape(tfx_impl_shapes_t *shapes) {
 }
 
 void tfx_impl_ShapeLoader(const char *filename, tfx_image_data_t *image_data, void *raw_image_data, int image_memory_size, void *user_data) {
+	if (tfx_GetImageMapType(image_data) != tfxShapeMapType_base) {
+		return;
+	}
 	tfx_impl_shapes_t *shapes = (tfx_impl_shapes_t *)user_data;
 	tfx_impl_shape_t *shape = tfx_impl__add_shape(shapes);
 	if (!shape) {
@@ -431,7 +434,7 @@ void tfx_impl_FreeShapes(tfx_impl_shapes_t *shapes) {
 
 void tfx_impl_ShapeRemover(tfx_image_data_t *image_data, void *user_data) {
 	tfx_impl_shapes_t *shapes = (tfx_impl_shapes_t *)user_data;
-	if (!image_data || !shapes) {
+	if (!image_data || !shapes || tfx_GetImageMapType(image_data) != tfxShapeMapType_base) {
 		return;
 	}
 	tfx_impl_shape_t *shape = (tfx_impl_shape_t *)tfx_GetImagePointer(image_data);

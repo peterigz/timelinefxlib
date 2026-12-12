@@ -280,7 +280,32 @@ typedef enum tfx_image_format {
 	tfx_image_format_l_bc4_ktx2 = 7,	//luminance only BC4 .ktx2 with its mip chain. Decodes to (l, l, l, 1), KTXswizzle rrr1
 	tfx_image_format_la_bc5_ktx2 = 8,	//luminance in red and alpha in green, BC5 .ktx2 with its mip chain. Decodes to (l, l, l, a), KTXswizzle rrrg
 	tfx_image_format_rgba_bc7_ktx2 = 9,	//4 channel rgba BC7 .ktx2 with its mip chain
+	tfx_image_format_r_bc4_ktx2 = 10,	//single channel linear data BC4 .ktx2 (roughness, metallic, height, ao), KTXswizzle r001
+	tfx_image_format_rg_bc5_ktx2 = 11,	//two channel linear data BC5 .ktx2 (tangent normal, flow, metallic+roughness), KTXswizzle rg01
 } tfx_image_format;
+
+//Role of a shape image. Append only; values are serialized in [shape_map] blocks.
+typedef enum tfx_shape_map_type {
+	tfxShapeMapType_base                = 0,	//Primary particle shape (color/albedo/alpha/luminance)
+	tfxShapeMapType_emissive            = 1,	//Self-illumination / glow color or mask
+	tfxShapeMapType_normal              = 2,	//Tangent-space normal map (linear)
+	tfxShapeMapType_specular            = 3,	//Specular / reflectivity (e.g. water, wet surfaces; linear)
+	tfxShapeMapType_roughness           = 4,	//Surface roughness (linear)
+	tfxShapeMapType_flow                = 5,	//2D motion / flow / UV distortion vectors (linear)
+	tfxShapeMapType_metallic            = 6,	//Metallic mask (linear)
+	tfxShapeMapType_height              = 7,	//Height / thickness / parallax (linear)
+	tfxShapeMapType_ambient_occlusion   = 8,	//Ambient occlusion (linear)
+	tfxShapeMapType_metallic_roughness  = 9,	//Packed metallic and roughness (linear)
+	tfxShapeMapType_orm                 = 10,	//Packed occlusion (R), roughness (G), metallic (B) (linear)
+	tfxShapeMapType_custom              = 11,	//User-defined map identified by tfx_GetImageMapTag
+	tfxShapeMapType_max,
+} tfx_shape_map_type;
+
+typedef enum {
+	tfxShapeMapFlags_none               = 0,
+} tfx_shape_map_flag_bits;
+
+typedef tfxU32 tfxShapeMapFlags;				//tfx_shape_map_flag_bits
 
 typedef enum {
 	tfxStageSetup_none,
@@ -1421,6 +1446,8 @@ typedef struct tfx_gpu_graph_data_s {
 //------------------------------------------------------------
 //Section: Callback_typedefs
 //------------------------------------------------------------
+//Auxiliary shape maps (normal, emissive, specular, custom, etc.) arrive through the same callbacks with
+//tfx_GetImageMapType(image_data) != tfxShapeMapType_base and tfx_GetImageParentPointer(image_data) pointing at the parent shape's ptr.
 typedef void(*tfx_shape_loader)(const char *filename, tfx_image_data_t *image_data, void *raw_image_data, int image_size, void *user_data);
 typedef void(*tfx_shape_remover)(tfx_image_data_t *image_data, void *user_data);
 typedef void(*tfx_uv_lookup)(void *ptr, tfx_gpu_image_data_t *image_data, int offset);
@@ -1682,6 +1709,8 @@ tfxAPI int tfx_ValidateEffectPackage(const char *filename);
 * @param filename         A pointer to a null-terminated string that contains the path and filename of the effect library package to be loaded.
 * @param shape_loader     A pointer to a function that will be used to load image data into the effect library package.
 *                         The function has the following signature: void shape_loader(const char *filename, tfx_image_data_t *image_data, void *raw_image_data, int image_size, void *user_data).
+*                         Auxiliary maps (normal, emissive, specular, custom) arrive here too with tfx_GetImageMapType(image_data) != tfxShapeMapType_base
+*                         and tfx_GetImageParentPointer(image_data) set to the parent shape's ptr. Return early to ignore maps you don't use.
 * @param uv_lookup        A function that fills in a shape frame's uvs for the GPU, called for every frame of every shape when the GPU shape data is built:
 *                         void uv_lookup(void *ptr, tfx_gpu_image_data_t *image_data, int offset), where ptr is what your shape_loader set with
 *                         tfx_SetImagePointer and offset is the animation frame. Called again by tfx_UpdateLibraryGPUImageData.
@@ -1697,6 +1726,8 @@ tfxAPI tfx_library tfx_LoadEffectLibrary(const char *filename, tfx_shape_loader 
 * @param size             The size of the memory buffer containing the library to be loaded
 * @param shape_loader     A pointer to a function that will be used to load image data into the effect library package.
 *                         The function has the following signature: void shape_loader(const char *filename, tfx_image_data_t *image_data, void *raw_image_data, int image_size, void *user_data).
+*                         Auxiliary maps (normal, emissive, specular, custom) arrive here too with tfx_GetImageMapType(image_data) != tfxShapeMapType_base
+*                         and tfx_GetImageParentPointer(image_data) set to the parent shape's ptr. Return early to ignore maps you don't use.
 * @param user_data        A pointer to user-defined data that will be passed to the shape_loader function. This parameter is optional and can be set to nullptr if not needed.
 * @return tfx_library	  A handle to a library object
 */
@@ -1723,6 +1754,7 @@ typedef enum {
 	tfxRefreshFlags_shape_matches_another = 1 << 12,       //The new image is identical to a different shape; nothing was applied
 	tfxRefreshFlags_shape_layout_mismatch = 1 << 13,       //The image no longer fits the shape's frame layout, or can't be laid out as asked; nothing was applied
 	tfxRefreshFlags_shape_layout_changed = 1 << 14,        //The shape took a new frame size or frame count
+	tfxRefreshFlags_shape_maps_changed = 1 << 15,          //Auxiliary shape maps were added, replaced, or removed without necessarily changing base shapes
 } tfx_refresh_flag_bits;
 
 typedef tfxU32 tfxRefreshFlags;                 //tfx_refresh_flag_bits
@@ -1782,6 +1814,8 @@ typedef struct tfx_refresh_result_s {
 	tfxU32 removed_count;                //Effects newly missing from disk, counted by the first refresh that finds them gone
 	tfxU32 added_shape_count;            //Shapes passed to shape_loader and now in the library
 	tfxU32 removed_shape_count;          //Shapes passed to shape_remover and already gone from the library
+	tfxU32 added_shape_map_count;        //Auxiliary shape maps passed to shape_loader and now in the library
+	tfxU32 removed_shape_map_count;      //Auxiliary shape maps passed to shape_remover and already gone from the library
 } tfx_refresh_result_t;
 
 /*
@@ -1933,9 +1967,9 @@ It's safe to call this function regularily as it only loads the initial bytes of
 loaded from a folder or a .tfx package) to assertain whether the library is a newer version.
 
 * @param library                 A handle to the loaded library to compare against its file
-* @param shape_loader            Called for each shape that is new on disk, the same as when the library is loaded
+* @param shape_loader            Called for each shape (and auxiliary shape map) that is new on disk, the same as when the library is loaded
 * @param uv_lookup               Replaces the library's uv lookup if not null, used to rebuild the gpu shape data
-* @param shape_remover           Called with a copy of each shape that is gone from disk, after it is removed from the library. Can be null
+* @param shape_remover           Called with a copy of each shape (and auxiliary shape map) that is gone from disk, after it is removed from the library. Can be null
 * @param user_data               Passed to shape_loader and shape_remover
 * @param result                  Filled in with the flags and counts described above
 */
@@ -1993,6 +2027,8 @@ tfxAPI tfxRefreshFlags tfx_RefreshShapeFromMemory(tfx_library library, const cha
 * @param lib            A reference to a tfx_animation_manager_t object that will hold the loaded sprite data.
 * @param shape_loader    A pointer to a function that will be used to load image data into the effect library package.
 *                        The function has the following signature: void shape_loader(const char *filename, tfx_image_data_t *image_data, void *raw_image_data, int image_size, void *user_data).
+*                        Auxiliary maps (normal, emissive, specular, custom) arrive here too with tfx_GetImageMapType(image_data) != tfxShapeMapType_base
+*                        and tfx_GetImageParentPointer(image_data) set to the parent shape's ptr. Return early to ignore maps you don't use.
 * @param user_data        A pointer to user-defined data that will be passed to the shape_loader function. This parameter is optional and can be set to nullptr if not needed.
 *
 * @return A tfxErrorFlags value that indicates whether the function succeeded or failed. The possible return values are:
@@ -2048,6 +2084,79 @@ tfxAPI int tfx_GetImageFrameCount(tfx_image_data_t *image);
 tfxAPI int tfx_GetImageWidth(tfx_image_data_t *image);
 tfxAPI int tfx_GetImageHeight(tfx_image_data_t *image);
 tfxAPI tfx_image_format tfx_GetImageFormat(tfx_image_data_t *image);
+
+/*
+Get the role of a shape image passed to shape_loader/shape_remover or returned from a library.
+Returns tfxShapeMapType_base for primary particle shapes, or the auxiliary map type (emissive, normal, specular, custom, etc.).
+* @param image                      A valid pointer to a tfx_image_data_t
+* @return tfx_shape_map_type        The image's map role
+*/
+tfxAPI tfx_shape_map_type tfx_GetImageMapType(tfx_image_data_t *image);
+
+/*
+Get the reserved per-map flags bitmask on an auxiliary shape map (0 for primary shapes).
+* @param image                      A valid pointer to a tfx_image_data_t
+* @return tfxShapeMapFlags          Bitmask of tfx_shape_map_flag_bits
+*/
+tfxAPI tfxShapeMapFlags tfx_GetImageMapFlags(tfx_image_data_t *image);
+
+/*
+Get the user-defined tag for a custom auxiliary map (tfxShapeMapType_custom).
+Returns an empty string "" for primary shapes and standard map types. Pointer stays valid for the lifetime of image.
+* @param image                      A valid pointer to a tfx_image_data_t
+* @return const char*               Null-terminated tag string (at most 30 characters)
+*/
+tfxAPI const char *tfx_GetImageMapTag(tfx_image_data_t *image);
+
+/*
+Get the host user pointer (set via tfx_SetImagePointer) of the primary shape that owns this auxiliary map.
+Returns NULL for primary shapes or if the host left the parent shape's pointer NULL.
+* @param image                      A valid pointer to a tfx_image_data_t
+* @return void*                     The parent shape's host pointer, or NULL
+*/
+tfxAPI void *tfx_GetImageParentPointer(tfx_image_data_t *image);
+
+/*
+Get the 64-bit content hash of a shape or auxiliary map image.
+* @param image                      A valid pointer to a tfx_image_data_t
+* @return tfxU64                    Content hash of the image's raw bytes
+*/
+tfxAPI tfxU64 tfx_GetImageHash(tfx_image_data_t *image);
+
+/*
+Get the 64-bit content hash of the primary shape that owns an auxiliary map (0 for primary shapes).
+* @param image                      A valid pointer to a tfx_image_data_t
+* @return tfxU64                    Owning shape's image hash, or 0
+*/
+tfxAPI tfxU64 tfx_GetImageParentHash(tfx_image_data_t *image);
+
+/*
+Get the number of auxiliary shape maps stored in the library. Primary shapes are counted separately by tfx_GetLibraryImageCount.
+* @param library                    A valid pointer to a tfx_library
+* @return tfxU32                    Count of auxiliary shape maps
+*/
+tfxAPI tfxU32 tfx_GetLibraryShapeMapCount(tfx_library library);
+
+/*
+Get an auxiliary shape map from a library by index (0 .. tfx_GetLibraryShapeMapCount(library) - 1).
+Call only while no stage using the library is updating; the returned pointer stays valid until tfx_RefreshLibrary, tfx_RefreshShape, or tfx_FreeLibrary.
+* @param library                    A valid pointer to a tfx_library
+* @param index                      Index into the library's auxiliary shape maps
+* @return tfx_image_data_t*         Pointer to the auxiliary map's image data
+*/
+tfxAPI tfx_image_data_t *tfx_GetLibraryShapeMap(tfx_library library, tfxU32 index);
+
+/*
+Find a specific auxiliary map attached to a primary shape in the library.
+For standard map types, custom_tag is ignored (pass NULL). For tfxShapeMapType_custom, custom_tag is required and matched case-insensitively.
+Call only while no stage using the library is updating; the returned pointer stays valid until tfx_RefreshLibrary, tfx_RefreshShape, or tfx_FreeLibrary.
+* @param library                    A valid pointer to a tfx_library
+* @param parent_shape               The owning primary shape (from tfx_GetLibraryImage or shape_loader)
+* @param map_type                   The auxiliary map role to look up
+* @param custom_tag                 Tag name when map_type == tfxShapeMapType_custom; ignored otherwise (may be NULL)
+* @return tfx_image_data_t*         Pointer to the matching auxiliary map, or NULL if none is attached
+*/
+tfxAPI tfx_image_data_t *tfx_FindShapeMap(tfx_library library, tfx_image_data_t *parent_shape, tfx_shape_map_type map_type, const char *custom_tag);
 tfxAPI void* tfx_GetBitmapData(tfx_bitmap_t *bitmap);
 tfxAPI size_t tfx_GetBitmapSize(tfx_bitmap_t *bitmap);
 tfxAPI int tfx_GetBitmapWidth(tfx_bitmap_t *bitmap);

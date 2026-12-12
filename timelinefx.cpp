@@ -36,8 +36,13 @@ tfx__pin_image_data_offset(image_index, 288);
 tfx__pin_image_data_offset(animation_frames, 292);
 tfx__pin_image_data_offset(compute_shape_index, 296);
 tfx__pin_image_data_offset(format, 300);
+tfx__pin_image_data_offset(map_type, 304);
+tfx__pin_image_data_offset(map_flags, 308);
+tfx__pin_image_data_offset(parent_image_hash, 312);
+tfx__pin_image_data_offset(parent_ptr, 320);
+tfx__pin_image_data_offset(map_tag, 328);
 #ifndef tfxCUSTOM_IMAGE_DATA
-static_assert(sizeof(void *) != 8 || sizeof(tfx_image_data_t) == 304, "tfx_image_data_t size changed; the C API reads this struct through tfx_GetLibraryImage");
+static_assert(sizeof(void *) != 8 || sizeof(tfx_image_data_t) == 368, "tfx_image_data_t size changed; the C API reads this struct through tfx_GetLibraryImage");
 #endif
 #undef tfx__pin_image_data_offset
 
@@ -1673,8 +1678,53 @@ tfxINTERNAL tfxErrorFlags tfx__folder_has_library_data(const char *path, tfxU32 
 	return tfxErrorCode_success;
 }
 
+bool tfx__is_safe_relative_path(const char *path) {
+	if (!path || !path[0]) {
+		return false;
+	}
+	if (path[0] == '/' || path[0] == '\\') {
+		return false;
+	}
+	const char *segment_start = path;
+	for (const char *cursor = path; ; ++cursor) {
+		unsigned char character = (unsigned char)*cursor;
+		if (character == '/' || character == '\0') {
+			size_t segment_length = (size_t)(cursor - segment_start);
+			if (segment_length == 0) {
+				return false;
+			}
+			if ((segment_length == 1 && segment_start[0] == '.') || (segment_length == 2 && segment_start[0] == '.' && segment_start[1] == '.')) {
+				return false;
+			}
+			if (character == '\0') {
+				return true;
+			}
+			segment_start = cursor + 1;
+			continue;
+		}
+		if (character < 32 || character == '\\' || character == ':') {
+			return false;
+		}
+	}
+}
+
+//Prefixed entries (maps/..., shaders/...) live relative to the library root; bare names live in shapes/
+tfxINTERNAL void tfx__folder_asset_path(const char *folder, const char *entry_name, tfx_str512_t *out_path) {
+	if (strchr(entry_name, '/')) {
+		out_path->Setf("%s/%s", folder, entry_name);
+	} else {
+		out_path->Setf("%s/%s/%s", folder, tfxFOLDER_SHAPES_DIRECTORY, entry_name);
+	}
+}
+
+tfxINTERNAL const char *tfx__path_basename(const char *path) {
+	const char *last_slash = strrchr(path, '/');
+	return last_slash ? last_slash + 1 : path;
+}
+
 //Each image is keyed by the file it came from, which is what the shapes block of data.txt looks it up by:
 //the optional eighth field when the file name had to differ from the shape name, and the name itself otherwise.
+//Also loads auxiliary [shape_map] files referenced right after [/shapes].
 tfxINTERNAL tfxErrorFlags tfx__add_folder_shapes_to_package(const char *path, tfx_package package, tfx_stream_t *shapes_list) {
 	tfxErrorFlags error = 0;
 	tfx_str512_t file_path;
@@ -1686,7 +1736,7 @@ tfxINTERNAL tfxErrorFlags tfx__add_folder_shapes_to_package(const char *path, tf
 		tfxU32 line_context;
 		if (tfx__read_stream_context_line(line.start, (tfxU32)line.length, &line_context)) {
 			context = (int)line_context;
-			if (context == tfxEndShapes) {
+			if (context == tfxStartSpawnMaps || context == tfxStartLayers || context == tfxStartLayer || context == tfxStartEffect || context == tfxStartFolder || context == tfxStartTrail || context == tfxEndOfFile) {
 				break;
 			}
 		} else if (context == tfxStartShapes) {
@@ -1714,6 +1764,37 @@ tfxINTERNAL tfxErrorFlags tfx__add_folder_shapes_to_package(const char *path, tf
 			image_entry.file_size = image_entry.data.Size();
 			tfx__add_entry_to_package(package, image_entry);
 			fields.clear();
+		} else if (context == tfxStartShapeMap) {
+			tfxU32 length = (tfxU32)line.length;
+			if (length && line.start[length - 1] == '\r') {
+				length--;
+			}
+			if (length > 5 && memcmp(line.start, "file=", 5) == 0) {
+				char map_file[tfx_str256_t::capacity - 1];
+				tfxU32 map_file_length = tfx__Min(length - 5, (tfxU32)sizeof(map_file) - 1);
+				memcpy(map_file, line.start + 5, map_file_length);
+				map_file[map_file_length] = '\0';
+				if (!tfx__is_safe_relative_path(map_file)) {
+					error |= tfxErrorCode_error_loading_shapes;
+					continue;
+				}
+				//Two parent shapes can share the same auxiliary map file, so an existing entry isn't an error
+				if (tfx__file_exists_in_package(package, map_file)) {
+					continue;
+				}
+				tfx_package_entry_info_t image_entry;
+				image_entry.offset_from_start_of_file = 0;
+				image_entry.file_name.Set(map_file);
+				tfx__folder_asset_path(path, map_file, &file_path);
+				tfx__read_entire_file(file_path.c_str(), &image_entry.data, false);
+				if (image_entry.data.Size() == 0) {
+					image_entry.data.Free();
+					error |= tfxErrorCode_error_loading_shapes;
+					continue;
+				}
+				image_entry.file_size = image_entry.data.Size();
+				tfx__add_entry_to_package(package, image_entry);
+			}
 		}
 	}
 	fields.free();
@@ -3322,6 +3403,76 @@ tfx_image_format tfx_GetImageFormat(tfx_image_data_t *image) {
 	return image->format;
 }
 
+tfxKey tfx__shape_map_key(tfxKey parent_image_hash, tfx_shape_map_type map_type, const char *custom_tag) {
+	struct shape_map_key_data_t {
+		tfxKey parent_image_hash;
+		tfxU32 map_type;
+		char tag[tfx_str32_t::capacity];
+	};
+	shape_map_key_data_t key_data;
+	memset(&key_data, 0, sizeof(key_data));
+	key_data.parent_image_hash = parent_image_hash;
+	key_data.map_type = (tfxU32)map_type;
+	if (map_type == tfxShapeMapType_custom && custom_tag) {
+		for (tfxU32 index = 0; custom_tag[index] && index < tfx_str32_t::capacity - 2; ++index) {
+			key_data.tag[index] = (char)tolower((unsigned char)custom_tag[index]);
+		}
+	}
+	tfx_hasher_t hasher;
+	return tfx_Hash(&hasher, &key_data, sizeof(key_data), 0);
+}
+
+tfx_shape_map_type tfx_GetImageMapType(tfx_image_data_t *image) {
+	TFX_ASSERT(image);	//image pointer is NULL, must point to a valid tfx_image_data_t
+	return image->map_type;
+}
+
+tfxShapeMapFlags tfx_GetImageMapFlags(tfx_image_data_t *image) {
+	TFX_ASSERT(image);	//image pointer is NULL, must point to a valid tfx_image_data_t
+	return image->map_flags;
+}
+
+const char *tfx_GetImageMapTag(tfx_image_data_t *image) {
+	TFX_ASSERT(image);	//image pointer is NULL, must point to a valid tfx_image_data_t
+	return image->map_tag.c_str();
+}
+
+void *tfx_GetImageParentPointer(tfx_image_data_t *image) {
+	TFX_ASSERT(image);	//image pointer is NULL, must point to a valid tfx_image_data_t
+	return image->parent_ptr;
+}
+
+tfxU64 tfx_GetImageHash(tfx_image_data_t *image) {
+	TFX_ASSERT(image);	//image pointer is NULL, must point to a valid tfx_image_data_t
+	return image->image_hash;
+}
+
+tfxU64 tfx_GetImageParentHash(tfx_image_data_t *image) {
+	TFX_ASSERT(image);	//image pointer is NULL, must point to a valid tfx_image_data_t
+	return image->parent_image_hash;
+}
+
+tfxU32 tfx_GetLibraryShapeMapCount(tfx_library library) {
+	TFX_ASSERT_HANDLE(library);	//Not a valid library handle
+	return library->shape_maps.Size();
+}
+
+tfx_image_data_t *tfx_GetLibraryShapeMap(tfx_library library, tfxU32 index) {
+	TFX_ASSERT_HANDLE(library);	//Not a valid library handle
+	TFX_ASSERT(index < library->shape_maps.Size());	//Shape map index out of range
+	return &library->shape_maps.data[index];
+}
+
+tfx_image_data_t *tfx_FindShapeMap(tfx_library library, tfx_image_data_t *parent_shape, tfx_shape_map_type map_type, const char *custom_tag) {
+	TFX_ASSERT_HANDLE(library);	//Not a valid library handle
+	TFX_ASSERT(parent_shape);	//parent_shape pointer is NULL, must point to a valid tfx_image_data_t
+	if (map_type == tfxShapeMapType_custom && (!custom_tag || !custom_tag[0])) {
+		return nullptr;
+	}
+	tfxKey key = tfx__shape_map_key(parent_shape->image_hash, map_type, custom_tag);
+	return library->shape_maps.AtPtr(key);
+}
+
 //Only png and headerless rgba8 have ever been written, so anything without the png signature is raw
 tfx_image_format tfx__detect_image_format(const void *image_data, tfxU64 image_size) {
 	static const unsigned char png_signature[8] = { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A };
@@ -3360,6 +3511,8 @@ bool tfx__read_image_dimensions(const void *image_data, tfxU64 image_size, tfxU3
 tfx_image_format tfx__refreshed_image_format(const void *image_data, tfxU64 image_size, tfx_image_format current_format) {
 	const unsigned char *bytes = (const unsigned char *)image_data;
 	bool alpha_only = current_format == tfx_image_format_a8_png || current_format == tfx_image_format_a_bc4_ktx2;
+	bool linear_single = current_format == tfx_image_format_r_bc4_ktx2;
+	bool linear_rg = current_format == tfx_image_format_rg_bc5_ktx2;
 	if (bytes && image_size > 25 && memcmp(bytes, tfx__png_signature, sizeof(tfx__png_signature)) == 0) {
 		unsigned char png_color_type = bytes[25];
 		if (png_color_type == 0) {
@@ -3371,9 +3524,9 @@ tfx_image_format tfx__refreshed_image_format(const void *image_data, tfxU64 imag
 		tfxU32 vk_format = 0;
 		memcpy(&vk_format, bytes + 12, sizeof(tfxU32));
 		switch (vk_format) {
-		case 139: case 140: return alpha_only ? tfx_image_format_a_bc4_ktx2 : tfx_image_format_l_bc4_ktx2;	//VK_FORMAT_BC4_UNORM/SNORM_BLOCK
-		case 141: case 142: return tfx_image_format_la_bc5_ktx2;												//VK_FORMAT_BC5_UNORM/SNORM_BLOCK
-		case 145: case 146: return tfx_image_format_rgba_bc7_ktx2;												//VK_FORMAT_BC7_UNORM/SRGB_BLOCK
+		case 139: case 140: return linear_single ? tfx_image_format_r_bc4_ktx2 : (alpha_only ? tfx_image_format_a_bc4_ktx2 : tfx_image_format_l_bc4_ktx2);	//VK_FORMAT_BC4_UNORM/SNORM_BLOCK
+		case 141: case 142: return linear_rg ? tfx_image_format_rg_bc5_ktx2 : tfx_image_format_la_bc5_ktx2;	//VK_FORMAT_BC5_UNORM/SNORM_BLOCK
+		case 145: case 146: return tfx_image_format_rgba_bc7_ktx2;	//VK_FORMAT_BC7_UNORM/SRGB_BLOCK
 		default: return tfx_image_format_unknown;
 		}
 	}
@@ -3843,6 +3996,21 @@ bool tfx__remove_library_shape(tfx_library library, tfxKey image_hash) {
 	if (library->shape_files.ValidKey(image_hash)) {
 		library->shape_files.Remove(image_hash);
 	}
+	tmpStack(tfxKey, map_keys_to_remove);
+	for (const tfx_image_data_t &map_data : library->shape_maps.data) {
+		if (map_data.parent_image_hash == image_hash) {
+			map_keys_to_remove.push_back(tfx__shape_map_key(map_data.parent_image_hash, map_data.map_type, map_data.map_tag.c_str()));
+		}
+	}
+	for (tfxKey map_key : map_keys_to_remove) {
+		if (library->shape_maps.ValidKey(map_key)) {
+			library->shape_maps.Remove(map_key);
+		}
+		if (library->shape_map_files.ValidKey(map_key)) {
+			library->shape_map_files.Remove(map_key);
+		}
+	}
+	map_keys_to_remove.free();
 	return true;
 }
 
@@ -4480,6 +4648,239 @@ bool tfx__read_layer_line(tfx_library library, const char *line, tfxU32 length, 
 	return true;
 }
 
+tfxINTERNAL bool tfx__parse_u32_span(const char *text, tfxU32 length, tfxU32 *out_value) {
+	if (!length) {
+		return false;
+	}
+	tfxU64 parsed = 0;
+	for (tfxU32 index = 0; index != length; ++index) {
+		unsigned char character = (unsigned char)text[index];
+		if (character < '0' || character > '9') {
+			return false;
+		}
+		parsed = parsed * 10 + (tfxU64)(character - '0');
+		if (parsed > 0xFFFFFFFFu) {
+			return false;
+		}
+	}
+	*out_value = (tfxU32)parsed;
+	return true;
+}
+
+tfxINTERNAL bool tfx__parse_u64_span(const char *text, tfxU32 length, tfxU64 *out_value) {
+	if (!length) {
+		return false;
+	}
+	tfxU64 parsed = 0;
+	for (tfxU32 index = 0; index != length; ++index) {
+		unsigned char character = (unsigned char)text[index];
+		if (character < '0' || character > '9') {
+			return false;
+		}
+		const tfxU64 digit = (tfxU64)(character - '0');
+		if (parsed > (0xFFFFFFFFFFFFFFFFULL - digit) / 10ULL) {
+			return false;
+		}
+		parsed = parsed * 10ULL + digit;
+	}
+	*out_value = parsed;
+	return true;
+}
+
+//Auxiliary maps default BC4/BC5 KTX2 to linear data channels rather than alpha/luminance
+tfxINTERNAL tfx_image_format tfx__detect_shape_map_format(const void *image_data, tfxU64 image_size) {
+	const unsigned char *bytes = (const unsigned char *)image_data;
+	if (bytes && image_size > 25 && memcmp(bytes, tfx__png_signature, sizeof(tfx__png_signature)) == 0) {
+		unsigned char png_color_type = bytes[25];
+		if (png_color_type == 0) {
+			return tfx_image_format_l8_png;
+		}
+		return png_color_type == 4 ? tfx_image_format_la8_png : tfx_image_format_rgba8_png;
+	}
+	if (bytes && image_size >= 16 && memcmp(bytes, tfx__ktx2_identifier, sizeof(tfx__ktx2_identifier)) == 0) {
+		tfxU32 vk_format = 0;
+		memcpy(&vk_format, bytes + 12, sizeof(tfxU32));
+		switch (vk_format) {
+		case 139: case 140: return tfx_image_format_r_bc4_ktx2;		//VK_FORMAT_BC4_UNORM/SNORM_BLOCK
+		case 141: case 142: return tfx_image_format_rg_bc5_ktx2;	//VK_FORMAT_BC5_UNORM/SNORM_BLOCK
+		case 145: case 146: return tfx_image_format_rgba_bc7_ktx2;	//VK_FORMAT_BC7_UNORM/SRGB_BLOCK
+		default: return tfx_image_format_unknown;
+		}
+	}
+	return tfx__detect_image_format(image_data, image_size);
+}
+
+tfxINTERNAL void tfx__begin_shape_map_block(tfx_pending_shape_map_t *pending_map) {
+	TFX_ASSERT(pending_map);	//Not a valid pending shape map
+	memset((void *)pending_map, 0, sizeof(tfx_pending_shape_map_t));
+}
+
+tfxINTERNAL bool tfx__assign_shape_map_line(tfx_pending_shape_map_t *pending_map, const char *line, tfxU32 length) {
+	TFX_ASSERT(pending_map);	//Not a valid pending shape map
+	if (length && line[length - 1] == '\r') {
+		length--;
+	}
+	const char *equals = (const char *)memchr(line, '=', length);
+	if (!equals || equals == line) {
+		return false;
+	}
+	const tfxU32 key_length = (tfxU32)(equals - line);
+	const char *value = equals + 1;
+	const tfxU32 value_length = (tfxU32)((line + length) - value);
+
+	if (key_length == 10 && memcmp(line, "shape_hash", 10) == 0) {
+		return tfx__parse_u64_span(value, value_length, &pending_map->parent_image_hash);
+	}
+	if (key_length == 4 && memcmp(line, "type", 4) == 0) {
+		tfxU32 type_value = 0;
+		if (!tfx__parse_u32_span(value, value_length, &type_value)) {
+			return false;
+		}
+		pending_map->map_type = (tfx_shape_map_type)type_value;
+		return true;
+	}
+	if (key_length == 3 && memcmp(line, "tag", 3) == 0) {
+		if (!value_length) {
+			pending_map->map_tag.Clear();
+			return true;
+		}
+		char tag[tfx_str32_t::capacity - 1];
+		tfxU32 tag_length = tfx__Min(value_length, (tfxU32)sizeof(tag) - 1);
+		memcpy(tag, value, tag_length);
+		tag[tag_length] = '\0';
+		pending_map->map_tag.Set(tag);
+		return true;
+	}
+	if (key_length == 6 && memcmp(line, "format", 6) == 0) {
+		tfxU32 format_value = 0;
+		if (!tfx__parse_u32_span(value, value_length, &format_value)) {
+			return false;
+		}
+		pending_map->format = (tfx_image_format)format_value;
+		return true;
+	}
+	if (key_length == 5 && memcmp(line, "flags", 5) == 0) {
+		tfxU32 flags_value = 0;
+		if (!tfx__parse_u32_span(value, value_length, &flags_value)) {
+			return false;
+		}
+		pending_map->map_flags = (tfxShapeMapFlags)flags_value;
+		return true;
+	}
+	if (key_length == 4 && memcmp(line, "hash", 4) == 0) {
+		return tfx__parse_u64_span(value, value_length, &pending_map->recorded_hash);
+	}
+	if (key_length == 5 && memcmp(line, "width", 5) == 0) {
+		return tfx__parse_u32_span(value, value_length, &pending_map->width);
+	}
+	if (key_length == 6 && memcmp(line, "height", 6) == 0) {
+		return tfx__parse_u32_span(value, value_length, &pending_map->height);
+	}
+	if (key_length == 4 && memcmp(line, "file", 4) == 0) {
+		if (!value_length) {
+			pending_map->file_name.Clear();
+			return true;
+		}
+		char file_name[tfx_str256_t::capacity - 1];
+		tfxU32 file_length = tfx__Min(value_length, (tfxU32)sizeof(file_name) - 1);
+		memcpy(file_name, value, file_length);
+		file_name[file_length] = '\0';
+		pending_map->file_name.Set(file_name);
+		return true;
+	}
+	//Unknown keys are ignored so older builds load newer shape map properties cleanly
+	return true;
+}
+
+tfxINTERNAL bool tfx__validate_pending_shape_map(const tfx_pending_shape_map_t *pending_map) {
+	if (!pending_map->parent_image_hash) {
+		return false;
+	}
+	if (pending_map->map_type < tfxShapeMapType_emissive || pending_map->map_type >= tfxShapeMapType_max) {
+		return false;
+	}
+	if (pending_map->map_type == tfxShapeMapType_custom && !pending_map->map_tag.Length()) {
+		return false;
+	}
+	return tfx__is_safe_relative_path(pending_map->file_name.c_str());
+}
+
+void tfx__begin_layer_block(tfx_pending_layer_t *pending_layer) {
+	TFX_ASSERT(pending_layer);	//Not a valid pending layer
+	memset((void *)pending_layer, 0, sizeof(tfx_pending_layer_t));
+	pending_layer->index = tfxINVALID;
+}
+
+bool tfx__assign_layer_line(tfx_pending_layer_t *pending_layer, const char *line, tfxU32 length) {
+	TFX_ASSERT(pending_layer);	//Not a valid pending layer
+	if (length && line[length - 1] == '\r') {
+		length--;
+	}
+	const char *equals = (const char *)memchr(line, '=', length);
+	if (!equals || equals == line) {
+		return false;
+	}
+	const tfxU32 key_length = (tfxU32)(equals - line);
+	const char *value = equals + 1;
+	const tfxU32 value_length = (tfxU32)((line + length) - value);
+
+	if (key_length == 5 && memcmp(line, "index", 5) == 0) {
+		tfxU32 index = 0;
+		if (!tfx__parse_u32_span(value, value_length, &index) || index >= tfxLAYERS) {
+			return false;
+		}
+		pending_layer->index = index;
+		return true;
+	}
+	if (key_length == 4 && memcmp(line, "name", 4) == 0) {
+		if (!value_length) {
+			pending_layer->settings.name.Clear();
+			return true;
+		}
+		char name[tfx_str32_t::capacity - 1];
+		tfxU32 name_length = tfx__Min(value_length, (tfxU32)sizeof(name) - 1);
+		memcpy(name, value, name_length);
+		name[name_length] = '\0';
+		pending_layer->settings.name.Set(name);
+		return true;
+	}
+	if (key_length == 5 && memcmp(line, "flags", 5) == 0) {
+		tfxU32 flags = 0;
+		if (!tfx__parse_u32_span(value, value_length, &flags)) {
+			return false;
+		}
+		pending_layer->settings.flags = (tfxLayerFlags)flags;
+		return true;
+	}
+	if (key_length == 13 && memcmp(line, "max_particles", 13) == 0) {
+		tfxU32 max_particles = 0;
+		if (!tfx__parse_u32_span(value, value_length, &max_particles)) {
+			return false;
+		}
+		pending_layer->settings.max_particles = max_particles;
+		return true;
+	}
+	//Unknown keys are ignored so older builds load newer layer properties cleanly
+	return true;
+}
+
+bool tfx__end_layer_block(tfx_library library, const tfx_pending_layer_t *pending_layer) {
+	TFX_ASSERT_HANDLE(library);	//Not a valid library handle
+	TFX_ASSERT(pending_layer);	//Not a valid pending layer
+	if (pending_layer->index >= tfxLAYERS) {
+		return false;
+	}
+	const tfxU32 layer = pending_layer->index;
+	library->layer_count = tfxMax(library->layer_count, layer + 1);
+	library->layers[layer].max_particles = pending_layer->settings.max_particles;
+	if (layer < 2) {
+		return true;
+	}
+	library->layers[layer].name = pending_layer->settings.name;
+	library->layers[layer].flags = pending_layer->settings.flags & (tfxLayerFlags_writes_depth | tfxLayerFlags_lit | tfxLayerFlags_blend_mask);
+	return true;
+}
+
 //Everything tfx_FreeLibrary releases except the handle itself and, when keep_shapes is set, the shape set and
 //the gpu shape list that indexes it. Split out so a reload can empty the library in place: the descriptors
 //the loader then builds take the real library pointer from the start, which is what makes reloading into the
@@ -4500,6 +4901,8 @@ tfxINTERNAL void tfx__free_library_contents(tfx_library library, bool keep_shape
 	if (!keep_shapes) {
 		library->particle_shapes.FreeAll();
 		library->shape_files.FreeAll();
+		library->shape_maps.FreeAll();
+		library->shape_map_files.FreeAll();
 		if (TFX_VALID_HANDLE(library->gpu_shapes, tfx_struct_type_gpu_shapes)) {
 			tfx_FreeGPUShapesList(library->gpu_shapes);
 		}
@@ -7844,12 +8247,12 @@ static const char *const tfx__stream_context_tags[] = {
 	"[ribbon_frame_meta]", "[/ribbon_frame_meta]", "[ribbon_emitter_count]", "[/ribbon_emitter_count]",
 	"[forces]", "[/forces]", "[force_graphs]", "[/force_graphs]", "[force_graph_properties]", "[/force_graph_properties]",
 	"[morph_path]", "[/morph_path]", "[bookmarks]", "[/bookmarks]", "[spawn_maps]", "[/spawn_maps]", "[layers]", "[/layers]",
-	"[trail]", "[/trail]",
+	"[trail]", "[/trail]", "[layer]", "[/layer]", "[shape_map]", "[/shape_map]",
 };
-static_assert(sizeof(tfx__stream_context_tags) / sizeof(tfx__stream_context_tags[0]) == tfxEndTrail - tfxStartEffect + 1, "Every stream context needs a tag");
+static_assert(sizeof(tfx__stream_context_tags) / sizeof(tfx__stream_context_tags[0]) == tfxEndShapeMap - tfxStartEffect + 1, "Every stream context needs a tag");
 
 const char *tfx__stream_context_tag(tfxU32 context) {
-	TFX_ASSERT(context >= tfxStartEffect && context <= tfxEndTrail);
+	TFX_ASSERT(context >= tfxStartEffect && context <= tfxEndShapeMap);
 	return tfx__stream_context_tags[context - tfxStartEffect];
 }
 
@@ -7857,7 +8260,7 @@ bool tfx__read_stream_context_line(const char *line, tfxU32 length, tfxU32 *cont
 	if (length && line[length - 1] == '\r') length--;
 	if (!length) return false;
 	if (line[0] == '[') {
-		for (tfxU32 index = 0; index != tfxEndTrail - tfxStartEffect + 1; ++index) {
+		for (tfxU32 index = 0; index != tfxEndShapeMap - tfxStartEffect + 1; ++index) {
 			const char *tag = tfx__stream_context_tags[index];
 			if (strlen(tag) == length && memcmp(tag, line, length) == 0) {
 				*context = tfxStartEffect + index;
@@ -8115,6 +8518,8 @@ tfxAPI tfxErrorFlags tfx_LoadSpriteData(const char *filename, tfx_animation_mana
 	bool has_ribbon_frame_meta = false;
 	bool has_ribbon_count = false;
 	bool has_emitter_properties = false;
+	tfx_pending_shape_map_t pending_shape_map;
+	bool in_shape_map_block = false;
 	tmpStack(tfx_str256_t, pair);
 	tmpStack(tfx_str256_t, multi);
 
@@ -8163,10 +8568,22 @@ tfxAPI tfxErrorFlags tfx_LoadSpriteData(const char *filename, tfx_animation_mana
 				current_emitter_properties.alpha_threshold = 0.5f;
 				current_emitter_properties.lighting = tfxLIGHTING_DEFAULT_BILLBOARD;
 				has_emitter_properties = true;
+			} else if (context == tfxStartShapeMap) {
+				tfx__begin_shape_map_block(&pending_shape_map);
+				in_shape_map_block = true;
 			}
 		}
 
 		if (context_set == false) {
+			if ((tfxU32)context == tfxUNKNOWN_STREAM_CONTEXT) {
+				continue;
+			}
+			if (context == tfxStartShapeMap) {
+				if (!in_shape_map_block || !tfx__assign_shape_map_line(&pending_shape_map, line.start, (tfxU32)line.length)) {
+					error |= tfxErrorCode_some_data_not_loaded;
+				}
+				continue;
+			}
 			if (!tfx__split_line_pair(line, &pair)) {
 				error |= tfxErrorCode_some_data_not_loaded;
 				continue;
@@ -8286,6 +8703,47 @@ tfxAPI tfxErrorFlags tfx_LoadSpriteData(const char *filename, tfx_animation_mana
 			TFX_ASSERT(has_emitter_properties);
 			animation_manager->emitter_properties.push_back_copy(current_emitter_properties);
 			has_emitter_properties = false;
+		} else if (context == tfxEndShapeMap) {
+			if (!in_shape_map_block || !tfx__validate_pending_shape_map(&pending_shape_map)) {
+				error |= tfxErrorCode_some_data_not_loaded;
+			} else if (shape_loader != nullptr) {
+				tfx_image_data_t *parent_shape = animation_manager->particle_shapes.AtPtr(pending_shape_map.parent_image_hash);
+				if (!parent_shape) {
+					error |= tfxErrorCode_some_data_not_loaded;
+				} else {
+					tfxKey map_key = tfx__shape_map_key(pending_shape_map.parent_image_hash, pending_shape_map.map_type, pending_shape_map.map_tag.c_str());
+					if (animation_manager->shape_maps.ValidKey(map_key)) {
+						error |= tfxErrorCode_some_data_not_loaded;
+					} else {
+						tfx_package_entry_info_t *map_entry = tfx__get_package_file(package, pending_shape_map.file_name.c_str());
+						if (map_entry && map_entry->data.data && map_entry->file_size) {
+							tfx_image_data_t map_data = {};
+							map_data.name.Set(tfx__path_basename(pending_shape_map.file_name.c_str()));
+							map_data.image_hash = tfx_Hash(&tfxStore->hasher, map_entry->data.data, map_entry->file_size, 0);
+							map_data.animation_frames = parent_shape->animation_frames;
+							map_data.image_size = (pending_shape_map.width && pending_shape_map.height)
+								? tfx_float32x2_t{ (float)pending_shape_map.width, (float)pending_shape_map.height }
+								: parent_shape->image_size;
+							map_data.format = pending_shape_map.format;
+							if (map_data.format == tfx_image_format_unknown) {
+								map_data.format = tfx__detect_shape_map_format(map_entry->data.data, map_entry->file_size);
+							}
+							map_data.map_type = pending_shape_map.map_type;
+							map_data.map_flags = pending_shape_map.map_flags;
+							map_data.parent_image_hash = pending_shape_map.parent_image_hash;
+							map_data.parent_ptr = parent_shape->ptr;
+							if (map_data.map_type == tfxShapeMapType_custom) {
+								map_data.map_tag = pending_shape_map.map_tag;
+							}
+							shape_loader(map_data.name.c_str(), &map_data, map_entry->data.data, (int)map_entry->file_size, user_data);
+							animation_manager->shape_maps.Insert(map_key, map_data);
+						} else {
+							error |= tfxErrorCode_error_loading_shapes;
+						}
+					}
+				}
+			}
+			in_shape_map_block = false;
 		}
 
 	}
@@ -8517,6 +8975,10 @@ tfxErrorFlags tfx__load_effect_library_package(tfx_package package, tfx_library 
 	//come before its first emitter and would otherwise land on the emitter that holds it
 	tfxU32 sub_effect_depth = 0;
 	bool in_sub_effect_header = false;
+	tfx_pending_layer_t pending_layer;
+	bool in_layer_block = false;
+	tfx_pending_shape_map_t pending_shape_map;
+	bool in_shape_map_block = false;
 
 	bool version_read = false;
 
@@ -8566,6 +9028,78 @@ tfxErrorFlags tfx__load_effect_library_package(tfx_package package, tfx_library 
 				effect_stack.push_back(tfx__begin_ribbon_block(lib, uid++));
 			} else if (context == tfxStartTrail) {
 				effect_stack.push_back(tfx__begin_trail_block(lib, uid++));
+			} else if (context == tfxStartLayer) {
+				tfx__begin_layer_block(&pending_layer);
+				in_layer_block = true;
+			} else if (context == tfxEndLayer) {
+				if (!in_layer_block || !tfx__end_layer_block(lib, &pending_layer)) {
+					error |= tfxErrorCode_some_data_not_loaded;
+				}
+				in_layer_block = false;
+			} else if (context == tfxStartShapeMap) {
+				tfx__begin_shape_map_block(&pending_shape_map);
+				in_shape_map_block = true;
+			} else if (context == tfxEndShapeMap) {
+				if (!in_shape_map_block || !tfx__validate_pending_shape_map(&pending_shape_map)) {
+					error |= tfxErrorCode_some_data_not_loaded;
+				} else {
+					tfxKey parent_hash = pending_shape_map.parent_image_hash;
+					for (changed_shape_hash_t &changed_shape : changed_shape_hashes) {
+						if (parent_hash == changed_shape.recorded_hash) {
+							parent_hash = changed_shape.loaded_hash;
+							break;
+						}
+					}
+					tfx_image_data_t *parent_shape = lib->particle_shapes.AtPtr(parent_hash);
+					if (!parent_shape) {
+						error |= tfxErrorCode_some_data_not_loaded;
+					} else {
+						tfxKey map_key = tfx__shape_map_key(parent_hash, pending_shape_map.map_type, pending_shape_map.map_tag.c_str());
+						bool map_already_loaded = library_kept_shapes && pending_shape_map.recorded_hash && lib->shape_maps.ValidKey(map_key)
+							&& lib->shape_maps.At(map_key).image_hash == pending_shape_map.recorded_hash;
+						if (map_already_loaded) {
+							lib->shape_maps.At(map_key).parent_ptr = parent_shape->ptr;
+						} else if (lib->shape_maps.ValidKey(map_key)) {
+							error |= tfxErrorCode_some_data_not_loaded;
+						} else {
+							tfx_image_data_t map_data = {};
+							map_data.name.Set(tfx__path_basename(pending_shape_map.file_name.c_str()));
+							map_data.animation_frames = parent_shape->animation_frames;
+							map_data.image_size = (pending_shape_map.width && pending_shape_map.height)
+								? tfx_float32x2_t{ (float)pending_shape_map.width, (float)pending_shape_map.height }
+								: parent_shape->image_size;
+							map_data.format = pending_shape_map.format;
+							map_data.map_type = pending_shape_map.map_type;
+							map_data.map_flags = pending_shape_map.map_flags;
+							map_data.parent_image_hash = parent_hash;
+							map_data.parent_ptr = parent_shape->ptr;
+							if (map_data.map_type == tfxShapeMapType_custom) {
+								map_data.map_tag = pending_shape_map.map_tag;
+							}
+							if (shapes_from_recorded_hashes) {
+								map_data.image_hash = pending_shape_map.recorded_hash;
+								lib->shape_maps.Insert(map_key, map_data);
+								lib->shape_map_files.Insert(map_key, pending_shape_map.file_name);
+							} else {
+								tfx_package_entry_info_t *map_entry = tfx__get_package_file(package, pending_shape_map.file_name.c_str());
+								if (map_entry && map_entry->data.data && map_entry->file_size) {
+									map_data.image_hash = tfx_Hash(&tfxStore->hasher, map_entry->data.data, map_entry->file_size, 0);
+									if (map_data.format == tfx_image_format_unknown) {
+										map_data.format = tfx__detect_shape_map_format(map_entry->data.data, map_entry->file_size);
+									}
+									if (shape_loader) {
+										shape_loader(map_data.name.c_str(), &map_data, map_entry->data.data, (int)map_entry->file_size, user_data);
+									}
+									lib->shape_maps.Insert(map_key, map_data);
+									lib->shape_map_files.Insert(map_key, pending_shape_map.file_name);
+								} else {
+									error |= tfxErrorCode_error_loading_shapes;
+								}
+							}
+						}
+					}
+				}
+				in_shape_map_block = false;
 			} else if (context == tfxStartMorphPath && effect_stack.current_size) {
 				morph_path_swap = tfx__begin_morph_path_block(effect_stack.back());
 			} else if (context == tfxEndMorphPath && effect_stack.current_size) {
@@ -8578,6 +9112,9 @@ tfxErrorFlags tfx__load_effect_library_package(tfx_package package, tfx_library 
 			if (in_sub_effect_header || (context == tfxStartEffect && !current_effect)) {
 				continue;
 			}
+			if ((tfxU32)context == tfxUNKNOWN_STREAM_CONTEXT) {
+				continue;
+			}
 			//Read whole, the split below would cut the grid data at a field's 256 characters
 			if (context == tfxStartSpawnMaps) {
 				if (!tfx__read_spawn_map_line(lib, line.start, (tfxU32)line.length)) {
@@ -8587,6 +9124,18 @@ tfxErrorFlags tfx__load_effect_library_package(tfx_package package, tfx_library 
 			}
 			if (context == tfxStartLayers) {
 				if (!tfx__read_layer_line(lib, line.start, (tfxU32)line.length, package->header.file_version)) {
+					error |= tfxErrorCode_some_data_not_loaded;
+				}
+				continue;
+			}
+			if (context == tfxStartLayer) {
+				if (!in_layer_block || !tfx__assign_layer_line(&pending_layer, line.start, (tfxU32)line.length)) {
+					error |= tfxErrorCode_some_data_not_loaded;
+				}
+				continue;
+			}
+			if (context == tfxStartShapeMap) {
+				if (!in_shape_map_block || !tfx__assign_shape_map_line(&pending_shape_map, line.start, (tfxU32)line.length)) {
 					error |= tfxErrorCode_some_data_not_loaded;
 				}
 				continue;
@@ -8656,6 +9205,9 @@ tfxErrorFlags tfx__load_effect_library_package(tfx_package package, tfx_library 
 						//Enough to tell one shape set from another, which is all a diff asks.
 						if (image_data.image_hash) {
 							lib->particle_shapes.Insert(image_data.image_hash, image_data);
+							tfx_shape_file_t recorded_file = {};
+							recorded_file.file_name.Set(shape_entry_name);
+							lib->shape_files.Insert(image_data.image_hash, recorded_file);
 							if (first_shape_hash == 0) {
 								first_shape_hash = image_data.image_hash;
 							}
@@ -9107,10 +9659,12 @@ tfxINTERNAL void tfx__add_effects_from_disk(tfx_library library, tfx_library dis
 }
 
 
-//Called by tfx_RefreshLibrary to update the library with what shapes were removed or added
+//Called by tfx_RefreshLibrary to update the library with what shapes and auxiliary shape maps were removed or added
 tfxINTERNAL void tfx__refresh_library_shapes(tfx_library library, tfx_library disk_library, tfx_shape_loader shape_loader, tfx_shape_remover shape_remover, void *user_data, bool is_folder, tfx_refresh_result_t *result) {
 	tfx_vector_t<tfx_image_data_t> added_shapes;
 	tfx_vector_t<tfx_image_data_t> removed_shapes;
+	tfx_vector_t<tfx_image_data_t> added_shape_maps;
+	tfx_vector_t<tfx_image_data_t> removed_shape_maps;
 
 	for (tfx_image_data_t &image : library->particle_shapes.data) {
 		if (!disk_library->particle_shapes.ValidKey(image.image_hash)) {
@@ -9124,24 +9678,92 @@ tfxINTERNAL void tfx__refresh_library_shapes(tfx_library library, tfx_library di
 		}
 	}
 
-	if (added_shapes.size() == 0 && removed_shapes.size() == 0) {
+	//Hand-authored [shape_map] blocks may omit hash=; hash those files on demand so refresh doesn't drop them
+	tfx_stream_t shape_data{};
+	for (tfx_image_data_t &map_data : disk_library->shape_maps.data) {
+		if (map_data.image_hash != 0) {
+			continue;
+		}
+		tfxKey map_key = tfx__shape_map_key(map_data.parent_image_hash, map_data.map_type, map_data.map_tag.c_str());
+		tfx_str256_t *disk_entry_file = disk_library->shape_map_files.AtPtr(map_key);
+		if (!disk_entry_file || !tfx__is_safe_relative_path(disk_entry_file->c_str())) {
+			continue;
+		}
+		shape_data.Free();
+		if (is_folder) {
+			tfx_str512_t map_path;
+			tfx__folder_asset_path(library->library_file_path.data, disk_entry_file->c_str(), &map_path);
+			tfx__read_entire_file(map_path.c_str(), &shape_data, false);
+		} else {
+			tfx__load_file_from_package(library->library_file_path.data, disk_entry_file->c_str(), &shape_data);
+		}
+		if (shape_data.data && shape_data.Size()) {
+			map_data.image_hash = tfx_Hash(&tfxStore->hasher, shape_data.data, (tfxU32)shape_data.Size(), 0);
+		}
+	}
+	shape_data.Free();
+
+	for (tfx_image_data_t &map_data : library->shape_maps.data) {
+		tfxKey map_key = tfx__shape_map_key(map_data.parent_image_hash, map_data.map_type, map_data.map_tag.c_str());
+		tfx_image_data_t *disk_map = disk_library->shape_maps.AtPtr(map_key);
+		bool parent_removed = !disk_library->particle_shapes.ValidKey(map_data.parent_image_hash);
+		bool format_changed = disk_map && disk_map->format != tfx_image_format_unknown && disk_map->format != map_data.format;
+		bool flags_changed = disk_map && disk_map->map_flags != map_data.map_flags;
+		if (parent_removed || !disk_map || disk_map->image_hash != map_data.image_hash || format_changed || flags_changed) {
+			tfx_image_data_t copy = map_data;
+			tfx_image_data_t *parent_shape = library->particle_shapes.AtPtr(copy.parent_image_hash);
+			if (parent_shape) {
+				copy.parent_ptr = parent_shape->ptr;
+			}
+			removed_shape_maps.push_back(copy);
+		}
+	}
+
+	for (tfx_image_data_t &map_data : disk_library->shape_maps.data) {
+		tfxKey map_key = tfx__shape_map_key(map_data.parent_image_hash, map_data.map_type, map_data.map_tag.c_str());
+		tfx_image_data_t *live_map = library->shape_maps.AtPtr(map_key);
+		bool format_changed = live_map && map_data.format != tfx_image_format_unknown && map_data.format != live_map->format;
+		bool flags_changed = live_map && map_data.map_flags != live_map->map_flags;
+		if (!live_map || live_map->image_hash != map_data.image_hash || format_changed || flags_changed) {
+			added_shape_maps.push_back(map_data);
+		}
+	}
+
+	if (added_shapes.size() == 0 && removed_shapes.size() == 0 && added_shape_maps.size() == 0 && removed_shape_maps.size() == 0) {
 		added_shapes.free();
 		removed_shapes.free();
+		added_shape_maps.free();
+		removed_shape_maps.free();
 		return;
 	}
 
-	tfx_stream_t shape_data{};
+	//Remove deleted or replaced auxiliary maps first so parent_ptr is still alive if the host detaches them from their parent
+	for (tfx_image_data_t &map_data : removed_shape_maps) {
+		tfxKey map_key = tfx__shape_map_key(map_data.parent_image_hash, map_data.map_type, map_data.map_tag.c_str());
+		if (library->shape_maps.ValidKey(map_key)) {
+			library->shape_maps.Remove(map_key);
+		}
+		if (library->shape_map_files.ValidKey(map_key)) {
+			library->shape_map_files.Remove(map_key);
+		}
+		if (shape_remover) {
+			shape_remover(&map_data, user_data);
+		}
+	}
+
 	for (tfx_image_data_t &image : added_shapes) {
 		void *data = nullptr;
 		tfxU32 size = 0;
+		tfx_shape_file_t *disk_file = disk_library->shape_files.AtPtr(image.image_hash);
+		const char *entry_name = (disk_file && disk_file->file_name.Length()) ? disk_file->file_name.c_str() : image.name.c_str();
+		shape_data.Free();
 		if (is_folder) {
-			shape_data.Free();
 			tfx_str512_t shape_path;
-			shape_path.Setf("%s/%s/%s", library->library_file_path.data, tfxFOLDER_SHAPES_DIRECTORY, image.name.c_str());
+			shape_path.Setf("%s/%s/%s", library->library_file_path.data, tfxFOLDER_SHAPES_DIRECTORY, entry_name);
 			tfx__read_entire_file(shape_path.c_str(), &shape_data, false);
 			data = shape_data.data;
 			size = (tfxU32)shape_data.Size();
-		} else if (tfx__load_file_from_package(library->library_file_path.data, image.name.c_str(), &shape_data) == tfxErrorCode_success) {
+		} else if (tfx__load_file_from_package(library->library_file_path.data, entry_name, &shape_data) == tfxErrorCode_success) {
 			data = shape_data.data;
 			size = (tfxU32)shape_data.Size();
 		}
@@ -9160,9 +9782,8 @@ tfxINTERNAL void tfx__refresh_library_shapes(tfx_library library, tfx_library di
 		}
 		//Inserted whether or not the host took it, the same as a load does - the pointer belongs to the host
 		library->particle_shapes.Insert(image.image_hash, image);
-		tfx__record_library_shape_file(library, image.image_hash, image.name.c_str(), data, size);
+		tfx__record_library_shape_file(library, image.image_hash, entry_name, data, size);
 	}
-	shape_data.Free();
 
 	for (tfx_image_data_t &image : removed_shapes) {
 		tfx__remove_library_shape(library, image.image_hash);
@@ -9171,12 +9792,65 @@ tfxINTERNAL void tfx__refresh_library_shapes(tfx_library library, tfx_library di
 		}
 	}
 
+	//Add new or replaced auxiliary maps after base shapes so newly added parents already hold their host ptr
+	tfxU32 loaded_shape_map_count = 0;
+	for (tfx_image_data_t &map_data : added_shape_maps) {
+		tfx_image_data_t *parent_shape = library->particle_shapes.AtPtr(map_data.parent_image_hash);
+		if (!parent_shape) {
+			continue;
+		}
+		tfxKey map_key = tfx__shape_map_key(map_data.parent_image_hash, map_data.map_type, map_data.map_tag.c_str());
+		tfx_str256_t *disk_entry_file = disk_library->shape_map_files.AtPtr(map_key);
+		if (!disk_entry_file || !tfx__is_safe_relative_path(disk_entry_file->c_str())) {
+			result->flags |= tfxRefreshFlags_needs_reload;
+			continue;
+		}
+		void *data = nullptr;
+		tfxU32 size = 0;
+		shape_data.Free();
+		if (is_folder) {
+			tfx_str512_t map_path;
+			tfx__folder_asset_path(library->library_file_path.data, disk_entry_file->c_str(), &map_path);
+			tfx__read_entire_file(map_path.c_str(), &shape_data, false);
+			data = shape_data.data;
+			size = (tfxU32)shape_data.Size();
+		} else if (tfx__load_file_from_package(library->library_file_path.data, disk_entry_file->c_str(), &shape_data) == tfxErrorCode_success) {
+			data = shape_data.data;
+			size = (tfxU32)shape_data.Size();
+		}
+		if (!data || !size) {
+			tfxPrint("There was an error loading a new shape map on a refresh of the library. It will need to be reloaded.");
+			result->flags |= tfxRefreshFlags_needs_reload;
+			continue;
+		}
+		map_data.image_hash = tfx_Hash(&tfxStore->hasher, data, size, 0);
+		map_data.animation_frames = parent_shape->animation_frames;
+		map_data.parent_ptr = parent_shape->ptr;
+		if (map_data.format == tfx_image_format_unknown) {
+			map_data.format = tfx__detect_shape_map_format(data, size);
+		}
+		if (shape_loader) {
+			shape_loader(map_data.name.c_str(), &map_data, data, (int)size, user_data);
+		}
+		library->shape_maps.Insert(map_key, map_data);
+		library->shape_map_files.Insert(map_key, *disk_entry_file);
+		loaded_shape_map_count++;
+	}
+	shape_data.Free();
+
 	result->added_shape_count = added_shapes.size();
 	result->removed_shape_count = removed_shapes.size();
+	result->added_shape_map_count = loaded_shape_map_count;
+	result->removed_shape_map_count = removed_shape_maps.size();
 	added_shapes.free();
 	removed_shapes.free();
+	added_shape_maps.free();
+	removed_shape_maps.free();
 	if (result->added_shape_count || result->removed_shape_count) {
 		result->flags |= tfxRefreshFlags_shapes_changed;
+	}
+	if (result->added_shape_map_count || result->removed_shape_map_count) {
+		result->flags |= tfxRefreshFlags_shape_maps_changed;
 	}
 }
 
@@ -9530,6 +10204,20 @@ tfxINTERNAL tfxRefreshFlags tfx__refresh_library_shape(tfx_library library, tfx_
 			if ((style.flags & tfxTrailStyleFlags_occupied) && style.library == library && style.shape_hash == old_hash) {
 				style.shape_hash = image_hash;
 			}
+		}
+	}
+	for (tfx_image_data_t &map_data : library->shape_maps.data) {
+		if (map_data.parent_image_hash != old_hash) {
+			continue;
+		}
+		map_data.parent_ptr = image->ptr;
+		map_data.animation_frames = image->animation_frames;
+		if (image_hash != old_hash) {
+			tfxKey old_map_key = tfx__shape_map_key(old_hash, map_data.map_type, map_data.map_tag.c_str());
+			tfxKey new_map_key = tfx__shape_map_key(image_hash, map_data.map_type, map_data.map_tag.c_str());
+			map_data.parent_image_hash = image_hash;
+			library->shape_maps.Rekey(old_map_key, new_map_key);
+			library->shape_map_files.Rekey(old_map_key, new_map_key);
 		}
 	}
 	tfx__record_library_shape_file(library, image_hash, file_name.c_str(), data, size);
@@ -10153,6 +10841,7 @@ tfxINTERNAL void tfx__teardown_animation_manager(tfx_animation_manager animation
 	}
 	tfx__clear_or_free_map<FreeStorage>(animation_manager->effect_animation_info);
 	tfx__clear_or_free_map<FreeStorage>(animation_manager->particle_shapes);
+	tfx__clear_or_free_map<FreeStorage>(animation_manager->shape_maps);
 	for (tfx_bitmap_t &bitmap : animation_manager->color_ramps.color_ramp_bitmaps) {
 		tfx__free_bitmap(&bitmap);
 	}

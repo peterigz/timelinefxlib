@@ -2666,7 +2666,11 @@ typedef enum {
 	tfxStartLayers,
 	tfxEndLayers,
 	tfxStartTrail,
-	tfxEndTrail
+	tfxEndTrail,
+	tfxStartLayer,
+	tfxEndLayer,
+	tfxStartShapeMap,
+	tfxEndShapeMap
 } tfx_effect_library_stream_context;
 
 // -- [Bit_fields]
@@ -4855,7 +4859,7 @@ const tfxU32 tfxMAGIC_NUMBER_INVENTORY = 559304265;      //'!VNI'
 //The clip window can zoom in at most this far before the stored path samples start to be magnified
 #define tfxRIBBON_MAX_SAMPLES_PER_SEGMENT 8
 
-const tfxU32 tfxFILE_VERSION = 13;//Any version before 3 was when 2d effects were still a thing. 4 replaced ribbon clip_start/clip_end with clip_offset/clip_size. 5 added the effect bookmarks block. 6 records a tfx_image_format in the shape row field that used to be import_filter. 7 added the spawn maps block for the Bitmap emission type. 8 added the layers block and the emitters' alpha_threshold. 9 added each layer's max_particles, writes every layer up to the count including Default, Depth and gaps, and stores baked sprite data per layer offsets sparsely. 10 added the hue graphs, growing each baked ribbon emitter's graph rows from 23 to 25. 11 added the effect LoD distances and the emitters' LoD amount graphs. 12 writes block tags such as [effect] in place of the context numbers, and bools as 0 or 1. 13 changes the default particle image handle from (0, 0) to (0.5, 0.5).
+const tfxU32 tfxFILE_VERSION = 14;//Any version before 3 was when 2d effects were still a thing. 4 replaced ribbon clip_start/clip_end with clip_offset/clip_size. 5 added the effect bookmarks block. 6 records a tfx_image_format in the shape row field that used to be import_filter. 7 added the spawn maps block for the Bitmap emission type. 8 added the layers block and the emitters' alpha_threshold. 9 added each layer's max_particles, writes every layer up to the count including Default, Depth and gaps, and stores baked sprite data per layer offsets sparsely. 10 added the hue graphs, growing each baked ribbon emitter's graph rows from 23 to 25. 11 added the effect LoD distances and the emitters' LoD amount graphs. 12 writes block tags such as [effect] in place of the context numbers, and bools as 0 or 1. 13 changes the default particle image handle from (0, 0) to (0.5, 0.5). 14 writes layers as [layer] key=value blocks and adds [shape_map] blocks for auxiliary shape images.
 
 #define tfxLIBRARY_DATA_FILE "effects.txt"
 //The first line of effects.txt, and what tells a library folder from any other directory
@@ -5195,6 +5199,11 @@ typedef struct tfx_image_data_s {
 	tfxU32 compute_shape_index;
 	//How raw_image_data is encoded and what its channels mean. Set by tfx before shape_loader is called
 	tfx_image_format format;
+	tfx_shape_map_type map_type;			//tfxShapeMapType_base for primary shapes; auxiliary map role otherwise
+	tfxShapeMapFlags map_flags;				//Reserved per-map flags
+	tfxU64 parent_image_hash;				//0 for primary shapes; owning shape's image_hash for auxiliary maps
+	void *parent_ptr;						//Owning shape's host ptr, set before shape_loader/shape_remover
+	tfx_str32_t map_tag;					//Custom tag when map_type == tfxShapeMapType_custom
 	//use this definition if you need more spefic data to point to the image texture in whatever renderer you're using
 	//Just define tfxCUSTOM_IMAGE_DATA before you include timelinefx.h
 #ifdef tfxCUSTOM_IMAGE_DATA
@@ -6648,6 +6657,7 @@ typedef struct tfx_animation_manager_s {
 	//Other wise if you're adding sprite data from an effect library then the shapes will just be
 	//referenced from there instead
 	tfx_storage_map_t<tfx_image_data_t> particle_shapes;
+	tfx_storage_map_t<tfx_image_data_t> shape_maps;			//Keyed by tfx__shape_map_key(parent_hash, map_type, map_tag)
 	//Flips between 1 and 0 each frame to be used when accessing instances_in_use
 	tfxU32 current_in_use_buffer;
 	//This struct contains the size of the buffers that need to be uploaded to the GPU. Offsets and 
@@ -7043,6 +7053,23 @@ typedef struct tfx_layer_settings_s {
 	tfxU32 max_particles;			//CPU particles the layer can hold across the stage, 0 for no limit beyond the stage's
 } tfx_layer_settings_t;
 
+typedef struct tfx_pending_layer_s {
+	tfxU32 index;					//tfxINVALID until index= is read
+	tfx_layer_settings_t settings;
+} tfx_pending_layer_t;
+
+typedef struct tfx_pending_shape_map_s {
+	tfxKey parent_image_hash;
+	tfx_shape_map_type map_type;
+	tfxShapeMapFlags map_flags;
+	tfx_image_format format;
+	tfxKey recorded_hash;
+	tfxU32 width;
+	tfxU32 height;
+	tfx_str32_t map_tag;
+	tfx_str256_t file_name;
+} tfx_pending_shape_map_t;
+
 typedef struct tfx_library_s {
 	tfxU32 magic;
 	tfxErrorFlags error_flags;
@@ -7055,6 +7082,8 @@ typedef struct tfx_library_s {
 	tfx_vector_t<tfx_effect_descriptor> effects;
 	tfx_storage_map_t<tfx_image_data_t> particle_shapes;
 	tfx_storage_map_t<tfx_shape_file_t> shape_files;	//Keyed by image hash, like particle_shapes
+	tfx_storage_map_t<tfx_image_data_t> shape_maps;		//Keyed by tfx__shape_map_key(parent_hash, map_type, map_tag)
+	tfx_storage_map_t<tfx_str256_t> shape_map_files;	//Same key; package entry / folder relative path (e.g. maps/smoke_normal.ktx2)
 	tfx_storage_map_t<tfx_spawn_map_t> spawn_maps;		//Keyed by spawn_map_hash, shared by every Bitmap emitter baked from the same grid
 	tfx_vector_t<tfx_particle_emitter_properties_t> emitter_properties;
 	tfx_vector_t<tfx_shared_properties_t> shared_properties;
@@ -7388,6 +7417,11 @@ tfxINTERNAL void tfx__build_spawn_map(tfx_spawn_map_t *spawn_map);
 tfxAPI_EDITOR bool tfx__read_spawn_map_line(tfx_library library, const char *line, tfxU32 length);
 tfxINTERNAL void tfx__set_default_layers(tfx_library library);
 tfxAPI_EDITOR bool tfx__read_layer_line(tfx_library library, const char *line, tfxU32 length, tfxU32 file_version);
+tfxAPI_EDITOR void tfx__begin_layer_block(tfx_pending_layer_t *pending_layer);
+tfxAPI_EDITOR bool tfx__assign_layer_line(tfx_pending_layer_t *pending_layer, const char *line, tfxU32 length);
+tfxAPI_EDITOR bool tfx__end_layer_block(tfx_library library, const tfx_pending_layer_t *pending_layer);
+tfxAPI_EDITOR tfxKey tfx__shape_map_key(tfxKey parent_image_hash, tfx_shape_map_type map_type, const char *custom_tag);
+tfxAPI_EDITOR bool tfx__is_safe_relative_path(const char *path);
 tfxINTERNAL void tfx__copy_spawn_map(tfx_library source_library, tfx_library destination_library, tfxKey spawn_map_hash);
 tfxINTERNAL void tfx__free_spawn_maps(tfx_library library);
 tfxAPI_EDITOR tfxErrorFlags tfx__load_package_file(const char *file_name, tfx_package package);
