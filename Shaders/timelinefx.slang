@@ -297,6 +297,7 @@ static const int tfx_easing_constant = 0;
 static const int tfx_easing_in = 4;
 static const int tfx_easing_out = 5;
 static const int tfx_easing_in_out = 6;
+static const int tfx_easing_linear = 16;
 static const int tfx_easing_smoothstep = 17;
 static const int tfx_easing_out_in = 18;
 
@@ -328,12 +329,14 @@ float tfx_apply_easing(int easing_type, float t) {
 	}
 }
 
-//Constant easing samples t = 0, which is why the CPU skips the bezier and the oscillator for it, and so does this
+//Constant easing samples t = 0, so the CPU skips the bezier and the oscillator for it, and so does this
 float tfx_sample_graph(tfx_gpu_graph_data graph, float t) {
-	const float time = tfx_apply_easing(graph.easing_type, t);
-	const bool constant = graph.easing_type == tfx_easing_constant;
+	if (graph.easing_type == tfx_easing_constant) {
+		return graph.node_data.x;
+	}
+	const float time = graph.easing_type == tfx_easing_linear ? t : tfx_apply_easing(graph.easing_type, t);
 	float value;
-	if ((graph.flags & tfx_graph_use_bezier_sampling) != 0 && !constant) {
+	if ((graph.flags & tfx_graph_use_bezier_sampling) != 0) {
 		const float inverse = 1.0 - time;
 		const float weight1 = inverse * inverse * inverse;
 		const float weight2 = 3.0 * inverse * inverse * time;
@@ -343,7 +346,7 @@ float tfx_sample_graph(tfx_gpu_graph_data graph, float t) {
 	} else {
 		value = graph.node_data.x + (graph.node_data.w - graph.node_data.x) * time;
 	}
-	if ((graph.flags & tfx_graph_enable_oscillator) != 0 && !constant && graph.oscillator.x != 0.0 && graph.oscillator.y != 0.0) {
+	if ((graph.flags & tfx_graph_enable_oscillator) != 0 && graph.oscillator.x != 0.0 && graph.oscillator.y != 0.0) {
 		const float oscillator = 0.5 + sin((time + graph.oscillator.z) * graph.oscillator.x * tfx_two_pi) * graph.oscillator.y;
 		value *= oscillator + graph.oscillator.w;
 	}
@@ -827,6 +830,10 @@ static const uint tfx_tick_row_bytes = 64;
 static const uint tfx_graph_row_bytes = 48;
 //offsetof(tfx_gpu_spawn_run_t, first_spawn)
 static const uint tfx_spawn_run_first_spawn_offset = 4;
+//offsetof(tfx_gpu_particle_cold_t, ...) for optional draw fields loaded inside their dispatch flag branches
+static const uint tfx_cold_random_color_offset = 32;
+static const uint tfx_cold_spin_offset = 40;
+static const uint tfx_cold_image_start_frame_offset = 52;
 
 //---- The render passes' push constants, one block per pass
 
@@ -3264,6 +3271,44 @@ TFX_BINDLESS_ACCESS tfx_gpu_particle_cold tfx_load_cold(tfx_gpu_particle_push pu
 	}
 }
 
+//Optional draw fields loaded inside their dispatch flag branches so they don't stay live in registers across the simulation loop
+TFX_BINDLESS_ACCESS float tfx_load_cold_random_color(tfx_gpu_particle_push push, uint slot) {
+	__target_switch {
+	case metal: return asfloat(tfx_metal_buffers.buffers[push.cold_buffer_index].Load((push.cold_base + slot) * tfx_cold_row_bytes + tfx_cold_random_color_offset));
+	TFX_FIXED_CASES return asfloat(tfx_fixed_pool.Load((push.cold_base + slot) * tfx_cold_row_bytes + tfx_cold_random_color_offset));
+	default: return cold_buffers[push.cold_buffer_index][push.cold_base + slot].random_color;
+	}
+}
+
+TFX_BINDLESS_ACCESS float tfx_load_cold_roll_spin(tfx_gpu_particle_push push, uint slot) {
+	__target_switch {
+	case metal: return asfloat(tfx_metal_buffers.buffers[push.cold_buffer_index].Load((push.cold_base + slot) * tfx_cold_row_bytes + tfx_cold_spin_offset));
+	TFX_FIXED_CASES return asfloat(tfx_fixed_pool.Load((push.cold_base + slot) * tfx_cold_row_bytes + tfx_cold_spin_offset));
+	default: return cold_buffers[push.cold_buffer_index][push.cold_base + slot].base_roll_spin;
+	}
+}
+
+TFX_BINDLESS_ACCESS float3 tfx_load_cold_spin_3d(tfx_gpu_particle_push push, uint slot) {
+	__target_switch {
+	case metal: return asfloat(tfx_metal_buffers.buffers[push.cold_buffer_index].Load3((push.cold_base + slot) * tfx_cold_row_bytes + tfx_cold_spin_offset));
+	TFX_FIXED_CASES return asfloat(tfx_fixed_pool.Load3((push.cold_base + slot) * tfx_cold_row_bytes + tfx_cold_spin_offset));
+	default: {
+		const uint row = push.cold_base + slot;
+		return float3(cold_buffers[push.cold_buffer_index][row].base_roll_spin,
+		              cold_buffers[push.cold_buffer_index][row].base_pitch_spin,
+		              cold_buffers[push.cold_buffer_index][row].base_yaw_spin);
+	}
+	}
+}
+
+TFX_BINDLESS_ACCESS float tfx_load_cold_image_start_frame(tfx_gpu_particle_push push, uint slot) {
+	__target_switch {
+	case metal: return asfloat(tfx_metal_buffers.buffers[push.cold_buffer_index].Load((push.cold_base + slot) * tfx_cold_row_bytes + tfx_cold_image_start_frame_offset));
+	TFX_FIXED_CASES return asfloat(tfx_fixed_pool.Load((push.cold_base + slot) * tfx_cold_row_bytes + tfx_cold_image_start_frame_offset));
+	default: return cold_buffers[push.cold_buffer_index][push.cold_base + slot].image_start_frame;
+	}
+}
+
 TFX_BINDLESS_ACCESS void tfx_store_cold(tfx_gpu_particle_push push, uint slot, tfx_gpu_particle_cold cold) {
 	__target_switch {
 	case metal: tfx_metal_buffers.buffers[push.cold_buffer_index].Store<tfx_gpu_particle_cold>((push.cold_base + slot) * tfx_cold_row_bytes, cold);
@@ -3604,13 +3649,8 @@ float tfx_force_inverse_length(float length_squared) {
 	return rsqrt(max(length_squared, tfx_noise_epsilon));
 }
 
-//tfx__wide_apply_vortex_force, with tfx__wide_vortex_fluctuation from the row after it when the force fluctuates
-void tfx_apply_vortex_force(tfx_gpu_particle_force force, tfx_gpu_particle_vortex_fluctuation fluctuation, float3 position, inout float3 medium) {
+void tfx_apply_vortex_radial(tfx_gpu_particle_force force, tfx_gpu_particle_vortex_fluctuation fluctuation, float3 radial, float radial_length_squared, inout float3 medium) {
 	const float3 axis = force.axis;
-	const float3 offset = position - force.origin;
-	const float axial_distance = dot(offset, axis);
-	float3 radial = offset - axial_distance * axis;
-	const float radial_length_squared = dot(radial, radial);
 	const float inverse_radial_length = tfx_force_inverse_length(radial_length_squared);
 	radial *= inverse_radial_length;
 	const float radial_distance = radial_length_squared * inverse_radial_length;
@@ -3643,17 +3683,19 @@ void tfx_apply_vortex_force(tfx_gpu_particle_force force, tfx_gpu_particle_vorte
 				base_real = next_real;
 			}
 		}
-		//Each further harmonic has one more lobe than the last, so it is one more multiply by the arm
-		float variation = 1.0;
-		for (uint harmonic_index = 0; harmonic_index != 3; ++harmonic_index) {
-			if (harmonic_index > 0) {
-				const float next_real = power_real * arm_real - power_imaginary * arm_imaginary;
-				power_imaginary = power_real * arm_imaginary + power_imaginary * arm_real;
-				power_real = next_real;
-			}
-			variation = power_real * fluctuation.harmonic_cos[harmonic_index] + variation;
-			variation = power_imaginary * fluctuation.harmonic_sin[harmonic_index] + variation;
-		}
+		//Unrolled over the three harmonics so Slang never emits function-scoped float3 allocas for indexed vector components
+		float variation = power_real * fluctuation.harmonic_cos.x + 1.0;
+		variation = power_imaginary * fluctuation.harmonic_sin.x + variation;
+		float next_real = power_real * arm_real - power_imaginary * arm_imaginary;
+		power_imaginary = power_real * arm_imaginary + power_imaginary * arm_real;
+		power_real = next_real;
+		variation = power_real * fluctuation.harmonic_cos.y + variation;
+		variation = power_imaginary * fluctuation.harmonic_sin.y + variation;
+		next_real = power_real * arm_real - power_imaginary * arm_imaginary;
+		power_imaginary = power_real * arm_imaginary + power_imaginary * arm_real;
+		power_real = next_real;
+		variation = power_real * fluctuation.harmonic_cos.z + variation;
+		variation = power_imaginary * fluctuation.harmonic_sin.z + variation;
 		scale *= variation;
 	}
 
@@ -3662,10 +3704,15 @@ void tfx_apply_vortex_force(tfx_gpu_particle_force force, tfx_gpu_particle_vorte
 	medium = flow * scale + medium;
 }
 
-//tfx__wide_apply_attract_force: the pull grows with distance towards the edge of the field
-void tfx_apply_attract_force(tfx_gpu_particle_force force, float3 position, inout float3 medium) {
+//tfx__wide_apply_vortex_force, with tfx__wide_vortex_fluctuation from the row after it when the force fluctuates
+void tfx_apply_vortex_force(tfx_gpu_particle_force force, tfx_gpu_particle_vortex_fluctuation fluctuation, float3 position, inout float3 medium) {
 	const float3 offset = position - force.origin;
-	const float length_squared = dot(offset, offset);
+	const float axial_distance = dot(offset, force.axis);
+	const float3 radial = offset - axial_distance * force.axis;
+	tfx_apply_vortex_radial(force, fluctuation, radial, dot(radial, radial), medium);
+}
+
+void tfx_apply_attract_offset(tfx_gpu_particle_force force, float3 offset, float length_squared, inout float3 medium) {
 	const float inverse_length = tfx_force_inverse_length(length_squared);
 	const float distance = length_squared * inverse_length;
 	float scale = force.strength * tfx_sample_force_profile(force, distance * force.falloff_scale);
@@ -3673,15 +3720,24 @@ void tfx_apply_attract_force(tfx_gpu_particle_force force, float3 position, inou
 	medium = (offset * inverse_length) * scale + medium;
 }
 
-//tfx__wide_apply_shockwave_force: the profile runs back from the leading edge, so only particles it hasn't reached need masking
-void tfx_apply_shockwave_force(tfx_gpu_particle_force force, float front, float3 position, inout float3 medium) {
+//tfx__wide_apply_attract_force: the pull grows with distance towards the edge of the field
+void tfx_apply_attract_force(tfx_gpu_particle_force force, float3 position, inout float3 medium) {
 	const float3 offset = position - force.origin;
-	const float length_squared = dot(offset, offset);
+	tfx_apply_attract_offset(force, offset, dot(offset, offset), medium);
+}
+
+void tfx_apply_shockwave_offset(tfx_gpu_particle_force force, float front, float3 offset, float length_squared, inout float3 medium) {
 	const float inverse_length = tfx_force_inverse_length(length_squared);
 	const float distance = length_squared * inverse_length;
 	const float profile_time = (front - distance) * force.falloff_scale;
 	const float scale = profile_time >= 0.0 ? force.strength * tfx_sample_force_profile(force, profile_time) : 0.0;
 	medium = (offset * inverse_length) * scale + medium;
+}
+
+//tfx__wide_apply_shockwave_force: the profile runs back from the leading edge, so only particles it hasn't reached need masking
+void tfx_apply_shockwave_force(tfx_gpu_particle_force force, float front, float3 position, inout float3 medium) {
+	const float3 offset = position - force.origin;
+	tfx_apply_shockwave_offset(force, front, offset, dot(offset, offset), medium);
 }
 
 //The noise force from its row. Like the CPU it samples the field at the start of tick position and splits against the previous velocity.
@@ -3732,7 +3788,7 @@ struct tfx_ring_transform {
 	uint flags;
 	float3 handle;
 	float4 emitter_rotation;
-	uint2 location_rotation;			//16 bit snorm, as tfx_gpu_spawn_location packs it
+	float4 location_rotation;
 	float3 location_position;
 	uint location_id;					//tfxINVALID when the particle's location slot is out of the table
 	float overall_scale;
@@ -3742,7 +3798,7 @@ struct tfx_ring_transform {
 			float3 world = tfx_rotate_vector(position + handle, emitter_rotation);
 			//After the emitter rotation, so the emitter keeps its own angle and the location turns the whole thing into its frame
 			if ((flags & tfx_dispatch_location_rotation) != 0) {
-				world = tfx_rotate_vector(world, tfx_unpack16bit_quaternion(location_rotation));
+				world = tfx_rotate_vector(world, location_rotation);
 			}
 			return world * overall_scale + location_position;
 		}
@@ -3753,7 +3809,7 @@ struct tfx_ring_transform {
 		if ((flags & tfx_dispatch_relative_location) != 0) {
 			float3 position = (world - location_position) / overall_scale;
 			if ((flags & tfx_dispatch_location_rotation) != 0) {
-				position = tfx_rotate_vector(position, tfx_conjugate(tfx_unpack16bit_quaternion(location_rotation)));
+				position = tfx_rotate_vector(position, tfx_conjugate(location_rotation));
 			}
 			return tfx_rotate_vector(position, tfx_conjugate(emitter_rotation)) - handle;
 		}
@@ -3767,7 +3823,7 @@ struct tfx_ring_transform {
 		}
 		float3 world = tfx_rotate_vector(direction, emitter_rotation);
 		if ((flags & tfx_dispatch_location_rotation) != 0) {
-			world = tfx_rotate_vector(world, tfx_unpack16bit_quaternion(location_rotation));
+			world = tfx_rotate_vector(world, location_rotation);
 		}
 		return world;
 	}
@@ -3778,38 +3834,57 @@ struct tfx_ring_transform {
 		}
 		float3 direction = world;
 		if ((flags & tfx_dispatch_location_rotation) != 0) {
-			direction = tfx_rotate_vector(direction, tfx_conjugate(tfx_unpack16bit_quaternion(location_rotation)));
+			direction = tfx_rotate_vector(direction, tfx_conjugate(location_rotation));
 		}
 		return tfx_rotate_vector(direction, tfx_conjugate(emitter_rotation));
 	}
 };
 
-//Only a relative location ring reads the location table
-tfx_ring_transform tfx_particle_ring_transform(tfx_gpu_particle_push push, tfx_gpu_particle_dispatch dispatch, tfx_gpu_particle_tick tick, tfx_gpu_particle_cold cold) {
+//Location fields reused between global forces and the last tick's world transform so the location table is read once
+struct tfx_cached_location {
+	float3 position;
+	float4 rotation;
+	uint local_id;
+	bool loaded;
+};
+
+tfx_ring_transform tfx_ring_transform_from_cached(tfx_gpu_particle_dispatch dispatch, tfx_gpu_particle_tick tick, tfx_cached_location location) {
 	tfx_ring_transform transform;
 	transform.flags = dispatch.flags;
 	transform.handle = dispatch.handle;
 	transform.emitter_rotation = dispatch.emitter_rotation;
-	transform.location_rotation = uint2(0u, 0x7FFF0000u);
-	transform.location_position = float3(0.0, 0.0, 0.0);
-	transform.location_id = 0xFFFFFFFFu;
+	transform.location_rotation = location.rotation;
+	transform.location_position = location.position;
+	transform.location_id = location.local_id;
 	transform.overall_scale = tick.overall_scale;
+	return transform;
+}
+
+//Only a relative location ring reads the location table
+tfx_ring_transform tfx_particle_ring_transform(tfx_gpu_particle_push push, tfx_gpu_particle_dispatch dispatch, tfx_gpu_particle_tick tick, tfx_gpu_particle_cold cold) {
+	tfx_cached_location cached;
+	cached.position = float3(0.0, 0.0, 0.0);
+	cached.rotation = float4(0.0, 0.0, 0.0, 1.0);
+	cached.local_id = tfx_invalid_index;
+	cached.loaded = false;
 	if ((dispatch.flags & tfx_dispatch_relative_location) != 0) {
 		const uint slot = cold.spawn_location & tfx_spawn_location_slot_mask;
 		if (slot < dispatch.location_count) {
 			const tfx_gpu_spawn_location location = tfx_load_location(push, dispatch.location_offset + slot);
-			transform.location_rotation = location.packed_rotation;
-			transform.location_position = location.position;
-			transform.location_id = location.local_id;
+			cached.position = location.position;
+			cached.local_id = location.local_id;
+			if ((dispatch.flags & tfx_dispatch_location_rotation) != 0) {
+				cached.rotation = tfx_unpack16bit_quaternion(location.packed_rotation);
+			}
 		}
 	}
-	return transform;
+	return tfx_ring_transform_from_cached(dispatch, tick, cached);
 }
 
 //A relative particle whose location has gone is removed here, before the write, so it's drawn with no size and isn't captured, which
 //is what the CPU's location_alive mask does in the instance pass ahead of its age pass kill
-float3 tfx_particle_world_position(tfx_gpu_particle_push push, tfx_gpu_particle_dispatch dispatch, tfx_gpu_particle_tick tick, inout tfx_gpu_particle_hot hot, tfx_gpu_particle_cold cold, out uint2 location_rotation) {
-	const tfx_ring_transform transform = tfx_particle_ring_transform(push, dispatch, tick, cold);
+float3 tfx_particle_world_position(tfx_gpu_particle_push push, tfx_gpu_particle_dispatch dispatch, tfx_gpu_particle_tick tick, inout tfx_gpu_particle_hot hot, tfx_gpu_particle_cold cold, tfx_cached_location cached_location, out float4 location_rotation) {
+	const tfx_ring_transform transform = cached_location.loaded ? tfx_ring_transform_from_cached(dispatch, tick, cached_location) : tfx_particle_ring_transform(push, dispatch, tick, cold);
 	if ((dispatch.flags & tfx_dispatch_relative_location) != 0 && transform.location_id != cold.spawn_location) {
 		hot.flags |= tfx_particle_remove;
 	}
@@ -3886,7 +3961,7 @@ tfx_gpu_particle_vortex_fluctuation tfx_location_fluctuation(tfx_gpu_particle_vo
 	return row;
 }
 
-//Shared per-tick stage global force rows in world space, with per-force radius/shell early-outs
+//Shared per-tick stage global force rows in world space, with per-force radius/shell early-outs. No divergent continue, or LLVM demotes row to a VGPR
 void tfx_apply_global_force_rows(tfx_particle_context context, uint first_row, uint end_row, float3 position, inout float3 medium) {
 	for (uint row = first_row; row < end_row; ++row) {
 		const tfx_gpu_particle_force force = tfx_load_force(context.push, row);
@@ -3894,9 +3969,7 @@ void tfx_apply_global_force_rows(tfx_particle_context context, uint first_row, u
 		if (type == tfx_force_wind) {
 			//Global wind accumulates onto emitter medium rather than overwriting it
 			medium += force.axis;
-			continue;
-		}
-		if (type == tfx_force_vortex) {
+		} else if (type == tfx_force_vortex) {
 			const bool fluctuating = (force.type_flags & tfx_force_fluctuating) != 0;
 			const uint fluctuation_row = row + 1;
 			if (fluctuating) {
@@ -3906,49 +3979,54 @@ void tfx_apply_global_force_rows(tfx_particle_context context, uint first_row, u
 			const float axial_distance = dot(offset, force.axis);
 			const float3 radial = offset - axial_distance * force.axis;
 			const float radial_length_squared = dot(radial, radial);
-			if (radial_length_squared * (force.falloff_scale * force.falloff_scale) >= 1.0) {
-				continue;
+			if (radial_length_squared * (force.falloff_scale * force.falloff_scale) < 1.0) {
+				tfx_gpu_particle_vortex_fluctuation fluctuation = {};
+				if (fluctuating) {
+					fluctuation = tfx_load_fluctuation(context.push, fluctuation_row);
+				}
+				tfx_apply_vortex_radial(force, fluctuation, radial, radial_length_squared, medium);
 			}
-			tfx_gpu_particle_vortex_fluctuation fluctuation = {};
-			if (fluctuating) {
-				fluctuation = tfx_load_fluctuation(context.push, fluctuation_row);
-			}
-			tfx_apply_vortex_force(force, fluctuation, position, medium);
 		} else if (type == tfx_force_attract) {
 			const float3 offset = position - force.origin;
 			const float length_squared = dot(offset, offset);
-			if (length_squared * (force.falloff_scale * force.falloff_scale) >= 1.0) {
-				continue;
+			if (length_squared * (force.falloff_scale * force.falloff_scale) < 1.0) {
+				tfx_apply_attract_offset(force, offset, length_squared, medium);
 			}
-			tfx_apply_attract_force(force, position, medium);
 		} else if (type == tfx_force_shockwave) {
 			const float3 offset = position - force.origin;
 			const float length_squared = dot(offset, offset);
 			const float inner = max(force.front - 1.0 / force.falloff_scale, 0.0);
-			if (length_squared > force.front * force.front || length_squared < inner * inner) {
-				continue;
+			if (length_squared <= force.front * force.front && length_squared >= inner * inner) {
+				tfx_apply_shockwave_offset(force, force.front, offset, length_squared, medium);
 			}
-			tfx_apply_shockwave_force(force, force.front, position, medium);
 		}
 	}
 }
 
 //tfx_apply_forces over the tick's force rows, which the CPU packed in its order: wind, vortices, attracts, shockwaves, the same at
 //locations, noise; followed by any shared stage global force rows
-float3 tfx_force_medium(tfx_particle_context context, tfx_gpu_particle_hot hot, tfx_gpu_particle_cold cold) {
+float3 tfx_force_medium(tfx_particle_context context, tfx_gpu_particle_hot hot, tfx_gpu_particle_cold cold, out tfx_cached_location cached_location) {
+	cached_location.position = float3(0.0, 0.0, 0.0);
+	cached_location.rotation = float4(0.0, 0.0, 0.0, 1.0);
+	cached_location.local_id = tfx_invalid_index;
+	cached_location.loaded = false;
 	const uint first_row = context.tick.force_offset;
 	const uint emitter_count = context.tick.force_count & tfx_tick_emitter_force_count_mask;
 	const uint end_row = first_row + emitter_count;
 	const uint global_count = context.tick.force_count >> tfx_tick_global_force_count_shift;
 	float3 medium = float3(0.0, 0.0, 0.0);
 	if (emitter_count != 0) {
-		bool location_forces = (context.dispatch.flags & tfx_dispatch_location_forces) != 0;
+		const bool location_forces = (context.dispatch.flags & tfx_dispatch_location_forces) != 0;
 		tfx_location_frame frame = { hot.position, float4(0.0, 0.0, 0.0, 1.0), 0.0, false };
 		if (location_forces) {
 			frame = tfx_particle_location_frame(context, hot, cold);
 		}
+		//Noise is always packed as the last emitter force row; keeping it outside the loop stops LICM hoisting all easing curves
+		const tfx_gpu_particle_force last_force = tfx_load_force(context.push, end_row - 1);
+		const bool has_noise_row = (last_force.type_flags & tfx_force_type_mask) == tfx_force_noise;
+		const uint loop_end_row = has_noise_row ? end_row - 1 : end_row;
 		float3 location_medium = float3(0.0, 0.0, 0.0);
-		for (uint row = first_row; row < end_row; ++row) {
+		for (uint row = first_row; row < loop_end_row; ++row) {
 			const tfx_gpu_particle_force force = tfx_load_force(context.push, row);
 			const uint type = force.type_flags & tfx_force_type_mask;
 			if (type == tfx_force_wind) {
@@ -3960,34 +4038,25 @@ float3 tfx_force_medium(tfx_particle_context context, tfx_gpu_particle_hot hot, 
 				}
 				continue;
 			}
-			if (type == tfx_force_noise) {
-				//The location flow joins before the noise, as on the CPU
-				if (location_forces && frame.alive) {
-					medium += tfx_rotate_vector(location_medium, frame.rotation);
-				}
-				const bool noise_at_location = location_forces && (force.type_flags & tfx_force_at_location) != 0;
-				//tfx__wide_location_delay_reached: a gone location's particles keep the noise
-				const bool noise_on = (force.type_flags & tfx_force_location_delay) == 0 || !frame.alive || frame.time >= force.front;
-				location_forces = false;
-				if (noise_on) {
-					medium += tfx_noise_medium(context.push, context.dispatch, force, context.tick, hot, cold, context.noise, context.life, noise_at_location ? frame.position : hot.position, !noise_at_location || frame.alive);
-				}
-				continue;
-			}
 			const bool at_location = location_forces && (force.type_flags & tfx_force_at_location) != 0;
 			const float3 position = at_location ? frame.position : hot.position;
 			float3 target = at_location ? location_medium : medium;
 			//An at_location attract or vortex holds its delay in front, waited out from the particle's location time
 			const bool switched_on = !at_location || frame.time >= force.front;
 			if (type == tfx_force_vortex) {
-				tfx_gpu_particle_vortex_fluctuation fluctuation = {};
-				if ((force.type_flags & tfx_force_fluctuating) != 0) {
-					fluctuation = tfx_load_fluctuation(context.push, ++row);
-					if (at_location) {
-						fluctuation = tfx_location_fluctuation(fluctuation, frame.time);
-					}
+				const bool fluctuating = (force.type_flags & tfx_force_fluctuating) != 0;
+				const uint fluctuation_row = row + 1;
+				if (fluctuating) {
+					++row;
 				}
 				if (switched_on) {
+					tfx_gpu_particle_vortex_fluctuation fluctuation = {};
+					if (fluctuating) {
+						fluctuation = tfx_load_fluctuation(context.push, fluctuation_row);
+						if (at_location) {
+							fluctuation = tfx_location_fluctuation(fluctuation, frame.time);
+						}
+					}
 					tfx_apply_vortex_force(force, fluctuation, position, target);
 				}
 			} else if (type == tfx_force_attract) {
@@ -4007,22 +4076,40 @@ float3 tfx_force_medium(tfx_particle_context context, tfx_gpu_particle_hot hot, 
 				medium = target;
 			}
 		}
-		if (location_forces && frame.alive) {
+		if (loop_end_row != first_row && location_forces && frame.alive) {
 			medium += tfx_rotate_vector(location_medium, frame.rotation);
+		}
+		if (has_noise_row) {
+			const bool noise_at_location = location_forces && (last_force.type_flags & tfx_force_at_location) != 0;
+			//tfx__wide_location_delay_reached: a gone location's particles keep the noise
+			const bool noise_on = (last_force.type_flags & tfx_force_location_delay) == 0 || !frame.alive || frame.time >= last_force.front;
+			if (noise_on) {
+				medium += tfx_noise_medium(context.push, context.dispatch, last_force, context.tick, hot, cold, context.noise, context.life, noise_at_location ? frame.position : hot.position, !noise_at_location || frame.alive);
+			}
 		}
 	}
 	if (global_count != 0) {
 		const uint global_first_row = context.tick.flags >> tfx_tick_global_force_offset_shift;
 		const uint global_end_row = global_first_row + global_count;
-		if ((context.dispatch.flags & tfx_dispatch_relative_location) != 0) {
-			const tfx_ring_transform transform = context.ring_transform(cold);
-			if (transform.location_id == cold.spawn_location) {
-				float3 global_medium = float3(0.0, 0.0, 0.0);
-				tfx_apply_global_force_rows(context, global_first_row, global_end_row, transform.to_world(hot.position), global_medium);
-				medium += transform.direction_to_ring(global_medium);
+		const bool relative = (context.dispatch.flags & tfx_dispatch_relative_location) != 0;
+		tfx_ring_transform transform = {};
+		float3 global_position = hot.position;
+		bool apply_global = true;
+		if (relative) {
+			transform = context.ring_transform(cold);
+			cached_location.position = transform.location_position;
+			cached_location.rotation = transform.location_rotation;
+			cached_location.local_id = transform.location_id;
+			cached_location.loaded = true;
+			apply_global = transform.location_id == cold.spawn_location;
+			if (apply_global) {
+				global_position = transform.to_world(hot.position);
 			}
-		} else {
-			tfx_apply_global_force_rows(context, global_first_row, global_end_row, hot.position, medium);
+		}
+		if (apply_global) {
+			float3 global_medium = relative ? float3(0.0, 0.0, 0.0) : medium;
+			tfx_apply_global_force_rows(context, global_first_row, global_end_row, global_position, global_medium);
+			medium = relative ? medium + transform.direction_to_ring(global_medium) : global_medium;
 		}
 	}
 	return medium;
@@ -4100,7 +4187,7 @@ struct tfx_no_particle_write : ITfxParticleWrite {
 //--- Particle_control
 
 //tfx_apply_lookup_velocity, tfx_apply_lookup_weight, tfx_apply_forces, tfx_apply_velocity and tfx_apply_position
-void tfx_control_particle<TUpdate : ITfxParticleUpdate>(tfx_particle_context context, inout tfx_gpu_particle_hot hot, tfx_gpu_particle_cold cold, tfx_gpu_graph_data velocity_graph, tfx_gpu_graph_data weight_graph, bool drag_variation, TUpdate update) {
+void tfx_control_particle<TUpdate : ITfxParticleUpdate>(tfx_particle_context context, inout tfx_gpu_particle_hot hot, tfx_gpu_particle_cold cold, tfx_gpu_graph_data velocity_graph, tfx_gpu_graph_data weight_graph, bool drag_variation, inout tfx_cached_location cached_location, TUpdate update) {
 	const tfx_gpu_particle_push push = context.push;
 	const tfx_gpu_particle_dispatch dispatch = context.dispatch;
 	const tfx_gpu_particle_tick tick = context.tick;
@@ -4110,7 +4197,7 @@ void tfx_control_particle<TUpdate : ITfxParticleUpdate>(tfx_particle_context con
 	float3 acceleration = tfx_unpack10bit(cold.velocity_normal) * velocity;
 	//A force before its delay, or with nothing to describe this tick, has no row
 	if (tick.force_count != 0) {
-		acceleration += tfx_force_medium(context, hot, cold);
+		acceleration += tfx_force_medium(context, hot, cold, cached_location);
 	}
 	acceleration += update.acceleration(hot, cold, context);
 	acceleration.y -= weight;
@@ -4168,20 +4255,20 @@ float4 tfx_location_roll_quaternion(float roll, float4 location) {
 }
 
 //location_rotation is only read when a relative location ring's locations have rotations
-float4 tfx_particle_quaternion(tfx_gpu_particle_push push, tfx_gpu_particle_dispatch dispatch, tfx_gpu_particle_cold cold, float life, uint2 location_rotation) {
+float4 tfx_particle_quaternion(tfx_gpu_particle_push push, tfx_gpu_particle_dispatch dispatch, tfx_gpu_particle_cold cold, uint pool_slot, float life, float4 location_rotation) {
 	const uint flags = dispatch.flags;
 	const bool rotate_from_location = (flags & tfx_dispatch_location_rotation) != 0;
 	if ((flags & tfx_dispatch_spin_pitch_and_yaw) == 0) {
 		float roll = 0.0;
 		if ((flags & tfx_dispatch_spin_roll) != 0) {
-			roll = tfx_sample_graph(tfx_graph(push, dispatch.graph_offset, tfx_graph_roll_spin), life) * cold.base_roll_spin;
+			roll = tfx_sample_graph(tfx_graph(push, dispatch.graph_offset, tfx_graph_roll_spin), life) * tfx_load_cold_roll_spin(push, pool_slot);
 		}
 		if ((flags & tfx_dispatch_relative_angle) != 0) {
 			roll += dispatch.emitter_roll;
 		}
 		roll += asfloat(cold.rotation_offsets);
 		if ((flags & tfx_dispatch_relative_angle) != 0 && rotate_from_location) {
-			return tfx_location_roll_quaternion(roll, tfx_unpack16bit_quaternion(location_rotation));
+			return tfx_location_roll_quaternion(roll, location_rotation);
 		}
 		return tfx_euler_to_quaternion(0.0, 0.0, roll);
 	}
@@ -4191,9 +4278,10 @@ float4 tfx_particle_quaternion(tfx_gpu_particle_push push, tfx_gpu_particle_disp
 	float yaw = 0.0;
 	float roll = 0.0;
 	if ((flags & tfx_dispatch_spin_3d) != 0) {
-		pitch = tfx_sample_graph(tfx_graph(push, dispatch.graph_offset, tfx_graph_pitch_spin), life) * cold.base_pitch_spin;
-		yaw = tfx_sample_graph(tfx_graph(push, dispatch.graph_offset, tfx_graph_yaw_spin), life) * cold.base_yaw_spin;
-		roll = tfx_sample_graph(tfx_graph(push, dispatch.graph_offset, tfx_graph_roll_spin), life) * cold.base_roll_spin;
+		const float3 spin = tfx_load_cold_spin_3d(push, pool_slot);
+		pitch = tfx_sample_graph(tfx_graph(push, dispatch.graph_offset, tfx_graph_pitch_spin), life) * spin.y;
+		yaw = tfx_sample_graph(tfx_graph(push, dispatch.graph_offset, tfx_graph_yaw_spin), life) * spin.z;
+		roll = tfx_sample_graph(tfx_graph(push, dispatch.graph_offset, tfx_graph_roll_spin), life) * spin.x;
 	}
 	float4 q = tfx_euler_to_quaternion(pitch + offsets.x, yaw + offsets.y, roll + offsets.z);
 
@@ -4201,7 +4289,7 @@ float4 tfx_particle_quaternion(tfx_gpu_particle_push push, tfx_gpu_particle_disp
 	if ((flags & tfx_dispatch_relative_angle) != 0) {
 		//The location sits in front of the emitter: conj(location * emitter) = conj(emitter) * conj(location)
 		if (rotate_from_location) {
-			q = tfx_conjugate_multiply(tfx_unpack16bit_quaternion(location_rotation), q);
+			q = tfx_conjugate_multiply(location_rotation, q);
 		}
 		q = tfx_conjugate_multiply(dispatch.emitter_rotation, q);
 	}
@@ -4210,8 +4298,14 @@ float4 tfx_particle_quaternion(tfx_gpu_particle_push push, tfx_gpu_particle_disp
 
 //tfx__block_particle_image_frame without the stored frame: the CPU advances it once per tick before using it, so on the tick a
 //particle is aged age it reads image_start_frame + rate * (age + update_time)
-uint tfx_particle_image_frame(tfx_gpu_particle_dispatch dispatch, tfx_gpu_particle_cold cold, tfx_gpu_particle_hot hot, tfx_gpu_particle_tick tick) {
-	float image_frame = cold.image_start_frame + dispatch.image_frame_rate * 0.001 * hot.age + dispatch.image_frame_rate * tick.update_time;
+uint tfx_particle_image_frame(tfx_gpu_particle_push push, tfx_gpu_particle_dispatch dispatch, uint pool_slot, tfx_gpu_particle_hot hot, tfx_gpu_particle_tick tick) {
+	if (dispatch.end_frame == 0.0 && dispatch.image_frame_rate == 0.0) {
+		return 0u;
+	}
+	float image_frame = tfx_load_cold_image_start_frame(push, pool_slot);
+	if (dispatch.image_frame_rate != 0.0) {
+		image_frame = image_frame + dispatch.image_frame_rate * 0.001 * hot.age + dispatch.image_frame_rate * tick.update_time;
+	}
 	const float frames = dispatch.end_frame + 1.0;
 	const bool play_once = (dispatch.flags & tfx_dispatch_play_once) != 0;
 	const bool reverse_animation = (dispatch.flags & tfx_dispatch_reverse_animation) != 0;
@@ -4245,7 +4339,7 @@ void tfx_write_empty_instance(tfx_gpu_particle_push push, tfx_gpu_particle_dispa
 }
 
 //tfx__control_particle_instances for one particle, at the context's ring position on the last tick
-void tfx_write_particle_instance<TWrite : ITfxParticleWrite>(tfx_particle_context context, tfx_gpu_particle_hot hot, tfx_gpu_particle_cold cold, float3 position, uint2 location_rotation, TWrite write_hook) {
+void tfx_write_particle_instance<TWrite : ITfxParticleWrite>(tfx_particle_context context, tfx_gpu_particle_hot hot, tfx_gpu_particle_cold cold, uint pool_slot, float3 position, float4 location_rotation, TWrite write_hook) {
 	const tfx_gpu_particle_push push = context.push;
 	const tfx_gpu_particle_dispatch dispatch = context.dispatch;
 	const tfx_gpu_particle_tick tick = context.tick;
@@ -4262,7 +4356,7 @@ void tfx_write_particle_instance<TWrite : ITfxParticleWrite>(tfx_particle_contex
 	draw.position = position;
 
 	//----Transform
-	const float stretch = tfx_sample_graph(tfx_graph(push, graph_offset, tfx_graph_stretch), life) * dispatch.global_stretch;
+	const float stretch = dispatch.global_stretch != 0.0 ? tfx_sample_graph(tfx_graph(push, graph_offset, tfx_graph_stretch), life) * dispatch.global_stretch : 0.0;
 	draw.stretch = stretch;
 	draw.alignment = float3(0.0, 0.0, 0.0);
 	if ((flags & tfx_dispatch_align_emission) != 0) {
@@ -4271,19 +4365,19 @@ void tfx_write_particle_instance<TWrite : ITfxParticleWrite>(tfx_particle_contex
 			alignment = tfx_rotate_vector(alignment, dispatch.emitter_rotation);
 		}
 		if ((flags & tfx_dispatch_location_rotation) != 0) {
-			alignment = tfx_rotate_vector(alignment, tfx_unpack16bit_quaternion(location_rotation));
+			alignment = tfx_rotate_vector(alignment, location_rotation);
 		}
 		draw.alignment = alignment;
 	} else if ((flags & tfx_dispatch_align_emitter) != 0) {
 		float3 alignment = tfx_rotate_vector(float3(0.0, 1.0, 0.0), dispatch.emitter_rotation);
 		if ((flags & tfx_dispatch_location_rotation) != 0) {
-			alignment = tfx_rotate_vector(alignment, tfx_unpack16bit_quaternion(location_rotation));
+			alignment = tfx_rotate_vector(alignment, location_rotation);
 		}
 		draw.alignment = alignment;
 	}
 
 	//----Spin
-	draw.rotation = tfx_particle_quaternion(push, dispatch, cold, life, location_rotation);
+	draw.rotation = tfx_particle_quaternion(push, dispatch, cold, pool_slot, life, location_rotation);
 
 	//----Size
 	draw.size = float2(0.0, 0.0);
@@ -4307,9 +4401,13 @@ void tfx_write_particle_instance<TWrite : ITfxParticleWrite>(tfx_particle_contex
 	draw.intensity = dispatch.global_intensity * tfx_sample_graph(tfx_graph(push, graph_offset, tfx_graph_intensity), life) * cold.intensity_factor;
 	draw.curved_alpha = tfx_sample_graph(tfx_graph(push, graph_offset, tfx_graph_curved_alpha), life);
 	draw.alpha_sharpness = tfx_sample_graph(tfx_graph(push, graph_offset, tfx_graph_alpha_sharpness), life);
-	draw.gradient_map = (flags & tfx_dispatch_random_color) != 0 ? cold.random_color : tfx_sample_graph(tfx_graph(push, graph_offset, tfx_graph_gradient_mapper), life);
+	if ((flags & tfx_dispatch_random_color) != 0) {
+		draw.gradient_map = tfx_load_cold_random_color(push, pool_slot);
+	} else {
+		draw.gradient_map = tfx_sample_graph(tfx_graph(push, graph_offset, tfx_graph_gradient_mapper), life);
+	}
 	draw.hue = (flags & tfx_dispatch_hue) != 0 ? tfx_sample_graph(tfx_graph(push, graph_offset, tfx_graph_hue), life) * (1.0 / 360.0) + tfx_dispatch_effect_hue(dispatch.property_index) : 0.0;
-	draw.image_frame = tfx_particle_image_frame(dispatch, cold, hot, tick);
+	draw.image_frame = tfx_particle_image_frame(push, dispatch, pool_slot, hot, tick);
 
 	write_hook.before_write(draw, hot, cold, context);
 
@@ -4428,7 +4526,6 @@ void tfx_simulate<TUpdate : ITfxParticleUpdate, TSpawn : ITfxParticleSpawn, TWri
 	tfx_gpu_particle_cold cold;
 	tfx_gpu_particle_noise noise = {};
 	bool live = false;
-	bool ingested = false;
 	//Removed before this fetch and waiting for its batch to be bumped: cold is never loaded and hot is never stored
 	bool dead = false;
 	const uint end_tick = dispatch.first_tick + dispatch.tick_count;
@@ -4452,7 +4549,11 @@ void tfx_simulate<TUpdate : ITfxParticleUpdate, TSpawn : ITfxParticleSpawn, TWri
 					noise = tfx_load_spawn_noise(push, row);
 				}
 			}
-			ingested = true;
+			//Cold and noise are immutable after spawn, so storing them here avoids carrying them past the tick loop
+			tfx_store_cold(push, pool_slot, cold);
+			if (has_noise) {
+				tfx_store_noise(push, pool_slot, noise);
+			}
 			dead = false;
 		} else if (!live) {
 			hot = tfx_load_hot(push, pool_slot);
@@ -4481,27 +4582,22 @@ void tfx_simulate<TUpdate : ITfxParticleUpdate, TSpawn : ITfxParticleSpawn, TWri
 		context.life = hot.age * cold.inv_max_age;
 		context.ring_position = ring_position;
 		context.last_tick = last_tick;
+		tfx_cached_location cached_location = { float3(0.0, 0.0, 0.0), float4(0.0, 0.0, 0.0, 1.0), tfx_invalid_index, false };
 		//An expired or killed particle holds its slot until its batch expires, and is written with no size
 		if ((hot.flags & tfx_particle_remove) == 0) {
-			tfx_control_particle(context, hot, cold, velocity_graph, weight_graph, drag_variation, update);
+			tfx_control_particle(context, hot, cold, velocity_graph, weight_graph, drag_variation, cached_location, update);
 			update.after_move(hot, cold, context);
 		}
 		if (last_tick) {
-			uint2 location_rotation;
-			const float3 position = tfx_particle_world_position(push, dispatch, tick, hot, cold, location_rotation);
-			tfx_write_particle_instance(context, hot, cold, position, location_rotation, write_hook);
+			float4 location_rotation;
+			const float3 position = tfx_particle_world_position(push, dispatch, tick, hot, cold, cached_location, location_rotation);
+			tfx_write_particle_instance(context, hot, cold, pool_slot, position, location_rotation, write_hook);
 		}
 		tfx_age_particle(hot, cold, tick);
 	}
 
 	if (live && !dead) {
 		tfx_store_hot(push, pool_slot, hot);
-		if (ingested) {
-			tfx_store_cold(push, pool_slot, cold);
-			if (has_noise) {
-				tfx_store_noise(push, pool_slot, noise);
-			}
-		}
 	}
 }
 
