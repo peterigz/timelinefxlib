@@ -3852,7 +3852,7 @@ tfxAPI void tfx_PointSpawnLocationAt(tfx_stage stage, tfxSpawnLocationID locatio
 Per location multipliers, the location's own version of the tfx_SetEffect*Multiplier functions, so one effect can drive sources that differ
 from each other. They multiply on top of the effect's, and they all default to 1. Every one of them is applied as each particle or ribbon
 spawns, so changing one never disturbs anything already alive. That includes intensity, which on the effect also changes the particles
-already out.
+and ribbons already out.
 Life: how long particles and ribbons spawned here last. A location that's counting down to removing itself, whether auto removing or soft
 expiring with a time worked out for you, has its countdown lengthened to cover a larger multiplier, but a smaller one never shortens it.
 Particle width and height: the base size of particles spawned here, and width is also the width of ribbons. If the effect is set to a uniform
@@ -4252,7 +4252,7 @@ Set the intensity multiplier of an effect. Multiplies on top of the effect's own
 stays until you change it. 1 is no change.
 * @param stage           A pointer to a tfx_stage_t where the effect is being managed
 * @param effect_id       The id of the effect, returned when you added it to the stage
-* @param intensity       The intensity of every particle in the effect, including the ones already alive.
+* @param intensity       The intensity of every particle and ribbon in the effect, including the ones already alive.
 */
 tfxAPI void tfx_SetEffectIntensityMultiplier(tfx_stage stage, tfxEffectID effect_id, float intensity);
 

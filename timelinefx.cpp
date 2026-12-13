@@ -15590,6 +15590,7 @@ void tfx__control_ribbon_attributes(tfx_work_queue_t *queue, void *data) {
 		hue_sampler = tfx__make_graph_sampler(hue_graph);
 	}
 
+	const float global_intensity = pm.effects[ribbon_emitter.parent_index].spawn_controls.intensity;
 	const float effect_hue = tfx__emitter_effect_hue(&pm, ribbon_emitter.parent_index, ribbon_emitter.state_properties.shared_flags);
 	const tfxU32 effect_hue_bits = tfx__pack_half_pair(0.f, effect_hue) & 0xFFFF0000;
 	const bool random_color = (state_properties.shared_flags & tfxSharedEmitterPropertyFlags_random_color) != 0;
@@ -15607,7 +15608,7 @@ void tfx__control_ribbon_attributes(tfx_work_queue_t *queue, void *data) {
 		float &image_frame = bucket->ribbons.image_frame[ribbon_index];
 		const float age_lerp = age / max_age;
 
-		const float lookup_intensity = tfx__sample_graph_sampler(intensity_sampler, age_lerp);
+		const float lookup_intensity = tfx__sample_graph_sampler(intensity_sampler, age_lerp) * global_intensity;
 		const float lookup_curved_alpha = tfx__sample_graph_sampler(curved_alpha_sampler, age_lerp);
 		const float lookup_alpha_sharpness = tfx__sample_graph_sampler(alpha_sharpness_sampler, age_lerp);
 		const float gradient_mapper_time = random_color ? random_age : (gradient_mapper_sampler.easing ? gradient_mapper_sampler.easing(age_lerp) : age_lerp);
