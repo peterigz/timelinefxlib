@@ -5677,7 +5677,13 @@ void tfx_sprite_playback(uint3 thread_id : SV_DispatchThreadID) {
 	const float3 lerped_position = lerp(captured.position.xyz, current.position.xyz, lerp_amount) * animation.scale + animation.position;
 	const float4 lerped_quaternion = lerp(tfx_unpack16bit_quaternion(captured.quaternion), tfx_unpack16bit_quaternion(current.quaternion), lerp_amount);
 	const float2 lerped_scale = lerp(tfx_unpack_uscaled16x2(captured.size), tfx_unpack_uscaled16x2(current.size), lerp_amount) * tfx_size_unpack_scale * spawn_scale * animation.scale;
-	const float3 lerped_alignment = lerp(tfx_unpack_snorm8x3(captured.alignment), tfx_unpack_snorm8x3(current.alignment), lerp_amount);
+	const float4 captured_alignment_hue = tfx_unpack_snorm8x4(captured.alignment);
+	const float4 current_alignment_hue = tfx_unpack_snorm8x4(current.alignment);
+	const float3 lerped_alignment = lerp(captured_alignment_hue.xyz, current_alignment_hue.xyz, lerp_amount);
+	//The hue in the top byte is snorm8 half-turns, interpolated the shortest way round so a wrap or loop seam doesn't sweep a whole turn
+	const float captured_hue = captured_alignment_hue.w * 0.5;
+	const float hue_delta = current_alignment_hue.w * 0.5 - captured_hue;
+	const float lerped_hue = captured_hue + (hue_delta - round(hue_delta)) * lerp_amount;
 	const float lerped_stretch = lerp(captured.position.w, current.position.w, lerp_amount) * spawn_scale * animation.scale;
 	const float2 lerped_intensity_gradient_map = lerp(tfx_unpack_uscaled16x2(captured.intensity_gradient_map), tfx_unpack_uscaled16x2(current.intensity_gradient_map), lerp_amount) * tfx_color_unpack_scale;
 	const float3 lerped_curved_alpha_life = lerp(tfx_unpack_unorm8x4(captured.curved_alpha_life).xyz, curved_alpha_life.xyz, lerp_amount);
@@ -5705,8 +5711,7 @@ void tfx_sprite_playback(uint3 thread_id : SV_DispatchThreadID) {
 	sprite.position = float4(lerped_position, lerped_stretch);
 	sprite.quaternion = uint2(tfx_pack_snorm16x2(lerped_quaternion.xy), tfx_pack_snorm16x2(lerped_quaternion.zw));
 	sprite.size = (uint(lerped_scale.y * tfx_size_packed_scale) << 16) + uint(lerped_scale.x * tfx_size_packed_scale);
-	//The hue wraps, so it's taken from the current sprite rather than interpolated
-	sprite.alignment = tfx_pack_snorm8x4(float4(lerped_alignment, 0)) | (current.alignment & 0xFF000000u);
+	sprite.alignment = tfx_pack_snorm8x4(float4(lerped_alignment, 0)) | tfx_pack_hue8(lerped_hue);
 	sprite.intensity_gradient_map = (uint(lerped_intensity_gradient_map.y * tfx_color_packed_scale) << 16) + uint(lerped_intensity_gradient_map.x * tfx_color_packed_scale);
 	sprite.curved_alpha_life = tfx_pack_unorm8x4(float4(lerped_curved_alpha_life, 0));
 	sprite.indexes = indexes;
