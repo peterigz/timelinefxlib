@@ -503,7 +503,7 @@ struct tfx_animation_instance {
 	float tween;
 	uint flags;
 	uint frame;
-	uint padding1;
+	uint bookend_passes;				//[stop_loop << 24 | loop_count << 16 | max_pass << 8 | min_pass]
 };
 
 //Mirrors tfx_ribbon_instance_data_t, a baked ribbon
@@ -511,7 +511,7 @@ struct tfx_ribbon_instance_data {
 	float4 position;					//w is the normalised age
 	float width;
 	uint start_index;
-	uint flags;							//tfx_ribbon_flag_bits in the low 8 bits, the hue in turns as a half float in the high 16
+	uint flags;							//tfx_ribbon_flag_bits in bits 0..7, bookend wrap_pass in bits 8..15, hue in turns as f16 in bits 16..31
 	uint captured_index;				//The same ribbon in the previous frame, tfx_invalid_index in its first
 	uint2 quaternion;
 	float scale;
@@ -5631,6 +5631,18 @@ void tfx_trail_compute(uint3 thread_id : SV_DispatchThreadID) {
 
 //tfxReverseAnimationFlag in the emitter properties flags
 static const uint tfx_reverse_animation_flag = 8192;
+static const uint tfx_animation_instance_bookends_flag = 64u;
+static const uint tfx_bookend_captured_index_mask = 0x0FFFFFFFu;
+static const uint tfx_bookend_pass_shift = 28u;
+static const uint tfx_ribbon_bookend_pass_shift = 8u;
+static const uint tfx_ribbon_bookend_pass_mask = 0xFFu;
+
+bool tfx_bookend_pass_visible(tfx_animation_instance animation, uint wrap_pass) {
+	if ((animation.flags & tfx_animation_instance_bookends_flag) == 0u) return true;
+	const uint min_pass = animation.bookend_passes & 0xFFu;
+	const uint max_pass = (animation.bookend_passes >> 8) & 0xFFu;
+	return wrap_pass >= min_pass && wrap_pass <= max_pass;
+}
 
 [shader("compute")]
 [numthreads(tfx_playback_group_size, 1, 1)]
@@ -5646,8 +5658,10 @@ void tfx_sprite_playback(uint3 thread_id : SV_DispatchThreadID) {
 
 	const uint sprite_data_index = (index - sprite_index_offset) + animation.offset_into_sprite_data;
 	const tfx_instance current = tfx_load_instance_row(push.sprite_data_index, sprite_data_index);
-	//A sprite in its first frame interpolates with itself
-	const uint captured_index = current.captured_index == tfx_invalid_index ? sprite_data_index : current.captured_index;
+	//A sprite in its first frame interpolates with itself; top 4 bits carry bookend wrap_pass when captured_index is valid
+	const bool has_captured = current.captured_index != tfx_invalid_index;
+	const uint wrap_pass = has_captured ? (current.captured_index >> tfx_bookend_pass_shift) : 0u;
+	const uint captured_index = has_captured ? (current.captured_index & tfx_bookend_captured_index_mask) : sprite_data_index;
 	const tfx_instance captured = tfx_load_instance_row(push.sprite_data_index, captured_index);
 
 	const uint property_index = (current.indexes & 0xFFFF0000u) >> 16;
@@ -5655,7 +5669,8 @@ void tfx_sprite_playback(uint3 thread_id : SV_DispatchThreadID) {
 	//lerp_offset is how far into the frame the sprite spawns, held on the spawn record, which is the captured sprite of the frame after.
 	//Until then it has no size
 	const float lerp_offset = tfx_unpack_unorm8x4(captured.curved_alpha_life).w;
-	const float spawn_scale = (lerp_offset >= 1.0 - lerp_amount && captured_index != sprite_data_index) ? 1.0 : 0.0;
+	const bool pass_visible = tfx_bookend_pass_visible(animation, wrap_pass);
+	const float spawn_scale = (lerp_offset >= 1.0 - lerp_amount && has_captured && pass_visible) ? 1.0 : 0.0;
 	//The captured state is the sprite at its spawn time, so interpolate from the spawn point rather than the start of the frame
 	lerp_amount = saturate((lerp_amount - (1.0 - lerp_offset)) / max(lerp_offset, 1.0 / 255.0));
 
@@ -5723,7 +5738,9 @@ void tfx_ribbon_playback(uint3 thread_id : SV_DispatchThreadID) {
 
 	//The spawn record holds the lerp_offset, and it's the captured ribbon of the frame after, the first one that interpolates from it
 	const float lerp_offset = float(captured.additional & 0xFFFFu) * (1.0 / 65535.0);
-	const float spawn_scale = (lerp_offset >= 1.0 - lerp_amount && captured_index != ribbon_record_index) ? 1.0 : 0.0;
+	const uint wrap_pass = (current.flags >> tfx_ribbon_bookend_pass_shift) & tfx_ribbon_bookend_pass_mask;
+	const bool pass_visible = tfx_bookend_pass_visible(animation, wrap_pass);
+	const float spawn_scale = (lerp_offset >= 1.0 - lerp_amount && captured_index != ribbon_record_index && pass_visible) ? 1.0 : 0.0;
 	//The captured state is the ribbon at its spawn time, so interpolate from the spawn point rather than the start of the frame
 	lerp_amount = saturate((lerp_amount - (1.0 - lerp_offset)) / max(lerp_offset, 1.0 / 65535.0));
 

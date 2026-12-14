@@ -4770,6 +4770,26 @@ assert in debug builds.
 tfxAPI void tfx_RemoveAnimationInstance(tfx_animation_manager animation_manager, tfxAnimationID animation_id);
 
 /*
+Requests a graceful play-out for an animation instance. On a bookended looping animation, new spawns stop at the next
+loop boundary and already-live particles and ribbons finish across their remaining wrap passes before the instance
+frees itself automatically. On a non-bookended looping animation, clears the loop flag so it finishes at the end of the
+current pass. One-shot animations and stale ids are silent no-ops; malformed ids (including 0) assert in debug builds.
+Call from the same thread that calls tfx_UpdateAnimationManager.
+* @param animation_manager        A pointer to a tfx_animation_manager_t where the effect animation is being managed
+* @param animation_id             The id returned by tfx_AddAnimationInstance
+*/
+tfxAPI void tfx_SoftExpireAnimation(tfx_animation_manager animation_manager, tfxAnimationID animation_id);
+
+/*
+Skips the warm-up phase of a bookended animation instance so it starts immediately in its steady-state loop even when
+added with start_frame == 0. Has no effect on non-bookended animations, instances already playing out, or stale ids;
+malformed ids (including 0) assert in debug builds. Call from the same thread that calls tfx_UpdateAnimationManager.
+* @param animation_manager        A pointer to a tfx_animation_manager_t where the effect animation is being managed
+* @param animation_id             The id returned by tfx_AddAnimationInstance
+*/
+tfxAPI void tfx_SkipAnimationWarmup(tfx_animation_manager animation_manager, tfxAnimationID animation_id);
+
+/*
 Create and initialise an animation manager for playing pre-recorded sprite data on the GPU as opposed to simulating
 particles in real time on a stage. The pre-recorded frames can be uploaded once and interpolated between frames in a
 compute shader.

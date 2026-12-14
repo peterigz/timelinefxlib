@@ -21,6 +21,11 @@ static_assert(sizeof(tfx_gpu_particle_push_t) % 16 == 0, "Uniform blocks must be
 static_assert(sizeof(tfx_ribbon_bucket_globals_t) % 16 == 0, "Uniform blocks must be a multiple of 16 bytes");
 static_assert(sizeof(tfx_sprite_data_push_t) % 16 == 0, "Uniform blocks must be a multiple of 16 bytes");
 static_assert(sizeof(tfx_ribbon_data_push_t) % 16 == 0, "Uniform blocks must be a multiple of 16 bytes");
+static_assert(sizeof(tfx_instance_t) == 48, "tfx_instance_t must stay 48 bytes");
+static_assert(sizeof(tfx_ribbon_instance_data_t) == 64, "tfx_ribbon_instance_data_t must match timelinefx.slang");
+static_assert(sizeof(tfx_animation_instance_t) == 64, "tfx_animation_instance_t must match tfx_animation_instance in timelinefx.slang");
+static_assert(offsetof(tfx_animation_instance_t, bookend_passes) == 60, "tfx_animation_instance_t.bookend_passes must stay at byte 60");
+static_assert((tfxU32)tfxAnimationFlags_loop == (tfxU32)tfxAnimationInstanceFlags_loop && (tfxU32)tfxAnimationFlags_bookends == (tfxU32)tfxAnimationInstanceFlags_bookends, "Animation flag bits must match instance flag bits");
 
 //tfx_image_data_t offsets on 64 bit pointers; the sizeof(void *) != 8 term makes these asserts
 //hold trivially on 32 bit targets, where the pointer-dependent offsets differ.
@@ -5865,6 +5870,8 @@ static const tfx_dictionary_key_t tfx__dictionary_extra_keys[] = {
 	{ "ribbon_segment_start_offset", tfxUInt },
 	{ "ribbon_property_start", tfxUInt },
 	{ "ribbon_property_count", tfxUInt },
+	{ "max_wrap_pass", tfxUInt },
+	{ "outro_tail_time", tfxFloat },
 
 	//Frame meta
 	{ "min_corner", tfxFloat3 },
@@ -6303,6 +6310,7 @@ tfxINTERNAL void tfx__assign_sprite_data_metrics_property(tfx_sprite_data_metric
 				{ "ribbon_segment_start_offset", offsetof(tfx_sprite_data_metrics_t, ribbon_segment_start_offset) },
 				{ "ribbon_property_start",       offsetof(tfx_sprite_data_metrics_t, ribbon_property_start) },
 				{ "ribbon_property_count",       offsetof(tfx_sprite_data_metrics_t, ribbon_property_count) },
+				{ "max_wrap_pass",               offsetof(tfx_sprite_data_metrics_t, max_wrap_pass) },
 			};
 			tfxU32 value = (tfxU32)atoi(raw_value);
 			for (const u32_field_entry_t &entry : u32_fields) {
@@ -6315,6 +6323,7 @@ tfxINTERNAL void tfx__assign_sprite_data_metrics_property(tfx_sprite_data_metric
 		}
 		case tfxFloat:
 			if (field == "animation_length_in_time") metrics->animation_length_in_time = (float)atof(raw_value);
+			else if (field == "outro_tail_time") metrics->outro_tail_time = (float)atof(raw_value);
 			break;
 		case tfxString:
 			TFX_ASSERT(strlen(raw_value) <= 64);	//Trying to assign property that is too large
@@ -10457,6 +10466,12 @@ void tfx_AddSpriteData(tfx_animation_manager animation_manager, tfx_effect_descr
 		metrics.frames_after_compression = external_sprite_data->compressed.frame_count;
 		metrics.real_frames = external_sprite_data->normal.frame_count;
 	}
+	const bool bookends = (metrics.animation_flags & (tfxAnimationFlags_loop | tfxAnimationFlags_bookends)) == (tfxAnimationFlags_loop | tfxAnimationFlags_bookends);
+	if (!bookends) {
+		metrics.animation_flags &= ~tfxAnimationFlags_bookends;
+		metrics.max_wrap_pass = 0u;
+		metrics.outro_tail_time = 0.f;
+	}
 	metrics.flags = has_animated_shape ? tfxAnimationManagerFlags_has_animated_shapes : 0;
 	tfx_sprite_data_soa_t &sprites = sprite_data.compressed_sprites;
 	metrics.start_offset = animation_manager->sprite_data.current_size;
@@ -10464,11 +10479,19 @@ void tfx_AddSpriteData(tfx_animation_manager animation_manager, tfx_effect_descr
 	if (needed_sprites > animation_manager->sprite_data.capacity) {
 		animation_manager->sprite_data.reserve(animation_manager->sprite_data._grow_capacity(needed_sprites));
 	}
-	for (tfxU32 i = 0; i != metrics.total_sprites; ++i) {
-		tfx_instance_t sprite = sprites.billboard_instance[i];
-		sprite.captured_index += sprite.captured_index == tfxINVALID ? 0 : metrics.start_offset;
-		sprite.curved_alpha_life.w = tfxU32(sprites.lerp_offset[i] * 255.f);
-		tfxU32 animation_property_index = emitter_property_map[sprites.uid[i].property_index];
+	for (tfxU32 sprite_index = 0; sprite_index != metrics.total_sprites; ++sprite_index) {
+		tfx_instance_t sprite = sprites.billboard_instance[sprite_index];
+		if (sprite.captured_index != tfxINVALID) {
+			sprite.captured_index += metrics.start_offset;
+			if (bookends) {
+				TFX_ASSERT((sprite.captured_index & ~tfxBOOKEND_CAPTURED_INDEX_MASK) == 0);	//Sprite data exceeds 268M sprites
+				TFX_ASSERT(sprites.wrap_pass);	//Bookends recording requires wrap_pass SoA lane
+				const tfxU32 wrap_pass = sprites.wrap_pass ? tfx__Min((tfxU32)sprites.wrap_pass[sprite_index], tfxBOOKEND_MAX_WRAP_PASS) : 0u;
+				sprite.captured_index = (sprite.captured_index & tfxBOOKEND_CAPTURED_INDEX_MASK) | (wrap_pass << tfxBOOKEND_PASS_SHIFT);
+			}
+		}
+		sprite.curved_alpha_life.w = tfxU32(sprites.lerp_offset[sprite_index] * 255.f);
+		tfxU32 animation_property_index = emitter_property_map[sprites.uid[sprite_index].property_index];
 		sprite.indexes &= 0x0000FFFF;
 		sprite.indexes |= animation_property_index << 16;
 		animation_manager->sprite_data.push_back_copy(sprite);
@@ -10511,12 +10534,17 @@ void tfx_AddSpriteData(tfx_animation_manager animation_manager, tfx_effect_descr
 		if (needed_ribbons > animation_manager->ribbon_data.capacity) {
 			animation_manager->ribbon_data.reserve(animation_manager->ribbon_data._grow_capacity(needed_ribbons));
 		}
-		for (tfxU32 i = 0; i != metrics.total_ribbons; ++i) {
-			tfx_ribbon_instance_data_t ribbon = ribbons.ribbon_instance[i];
+		for (tfxU32 ribbon_index = 0; ribbon_index != metrics.total_ribbons; ++ribbon_index) {
+			tfx_ribbon_instance_data_t ribbon = ribbons.ribbon_instance[ribbon_index];
 			ribbon.captured_index += ribbon.captured_index == tfxINVALID ? 0 : metrics.ribbon_start_offset;
 			ribbon.start_index += ribbon.start_index == tfxINVALID ? 0 : metrics.ribbon_segment_start_offset;
-			ribbon.additional = tfxU32(ribbons.lerp_offset[i] * 65535.f);
-			tfxU32 animation_property_index = ribbon_property_map[ribbons.uid[i].property_index];
+			if (bookends) {
+				TFX_ASSERT(ribbons.wrap_pass);	//Bookends recording requires wrap_pass SoA lane
+				const tfxU32 wrap_pass = ribbons.wrap_pass ? tfx__Min((tfxU32)ribbons.wrap_pass[ribbon_index], tfxBOOKEND_MAX_WRAP_PASS) : 0u;
+				ribbon.flags = (ribbon.flags & ~(tfxRIBBON_BOOKEND_PASS_MASK << tfxRIBBON_BOOKEND_PASS_SHIFT)) | (wrap_pass << tfxRIBBON_BOOKEND_PASS_SHIFT);
+			}
+			ribbon.additional = tfxU32(ribbons.lerp_offset[ribbon_index] * 65535.f);
+			tfxU32 animation_property_index = ribbon_property_map[ribbons.uid[ribbon_index].property_index];
 			TFX_ASSERT(animation_property_index != tfxINVALID);	//A ribbon was recorded for an emitter that never had its properties added
 			ribbon.additional |= (animation_property_index << 16);
 			ribbon.texture_indexes &= 0x0000FFFF;
@@ -10625,7 +10653,16 @@ tfxAnimationID tfx_AddAnimationInstanceByKey(tfx_animation_manager animation_man
 	instance.current_time = start_frame * frame_length_total;
 	instance.animation_length_in_time = metrics.animation_length_in_time;
 	instance.tween = 0.f;
-	instance.flags = metrics.animation_flags;
+	const bool loops = (metrics.animation_flags & tfxAnimationFlags_loop) != 0;
+	const bool bookends = loops && (metrics.animation_flags & tfxAnimationFlags_bookends) != 0;
+	instance.flags = (metrics.animation_flags & ~(tfxAnimationInstanceFlags_bookends | tfxAnimationInstanceFlags_soft_expiring))
+		| (bookends ? tfxAnimationInstanceFlags_bookends : tfxAnimationInstanceFlags_none);
+	if (bookends) {
+		const tfxU32 initial_loop = start_frame > 0 ? tfx__Min(metrics.max_wrap_pass, tfxBOOKEND_MAX_WRAP_PASS) : 0u;
+		instance.bookend_passes = tfx__pack_bookend_passes(0u, initial_loop, initial_loop, 0u);
+	} else {
+		instance.bookend_passes = 0u;
+	}
 	instance.info_index = info_index;
 	instance.offset_into_sprite_data = metrics.start_offset;
 	instance.sprite_count = metrics.frame_meta[start_frame].total_sprites;
@@ -10657,19 +10694,60 @@ tfxINTERNAL inline void tfx__step_animation_manager(tfx_animation_manager animat
 	for (tfxU32 instance_index : animation_manager->instances_in_use[animation_manager->current_in_use_buffer]) {
 		tfx_animation_instance_t &instance = animation_manager->instances[instance_index];
 		tfx_sprite_data_metrics_t &metrics = animation_manager->effect_animation_info.data[instance.info_index];
-		if (advance_time) {
-			instance.current_time += elapsed;
-		}
-		float frame_time = (instance.current_time / instance.animation_length_in_time) * (float)instance.frame_count;
-		tfxU32 frame = tfxU32(frame_time) + 1;
-		frame = frame >= metrics.frame_count ? 0 : frame;
-		if (advance_time && instance.current_time >= instance.animation_length_in_time) {
-			if (!(instance.flags & tfxAnimationInstanceFlags_loop)) {
-				tfx__free_animation_instance(animation_manager, instance_index);
-				continue;
+		const bool bookends = (instance.flags & tfxAnimationInstanceFlags_bookends) != 0;
+		tfxU32 frame = 0;
+		if (bookends) {
+			tfxU32 loop_count = tfx__bookend_loop_count(instance.bookend_passes);
+			tfxU32 stop_loop = tfx__bookend_stop_loop(instance.bookend_passes);
+			const bool soft_expiring = (instance.flags & tfxAnimationInstanceFlags_soft_expiring) != 0;
+			if (advance_time) {
+				instance.current_time += elapsed;
+				if (instance.current_time >= instance.animation_length_in_time) {
+					if (!(instance.flags & tfxAnimationInstanceFlags_loop)) {
+						tfx__free_animation_instance(animation_manager, instance_index);
+						continue;
+					}
+					while (instance.animation_length_in_time > 0.f && instance.current_time >= instance.animation_length_in_time) {
+						instance.current_time -= instance.animation_length_in_time;
+						if (soft_expiring) {
+							if (loop_count < 255u) {
+								++loop_count;
+							}
+						} else if (loop_count < metrics.max_wrap_pass) {
+							++loop_count;
+						}
+					}
+				}
 			}
-			frame = 0;
-			instance.current_time -= instance.animation_length_in_time;
+			float frame_time = (instance.current_time / instance.animation_length_in_time) * (float)instance.frame_count;
+			frame = tfxU32(frame_time) + 1;
+			frame = frame >= metrics.frame_count ? 0 : frame;
+			const tfxU32 effective_loop = loop_count + (frame == 0 ? 1u : 0u);
+			const tfxU32 min_pass = (soft_expiring && effective_loop > stop_loop) ? (effective_loop - stop_loop) : 0u;
+			if (advance_time && soft_expiring) {
+				if (min_pass > metrics.max_wrap_pass
+					|| (loop_count > stop_loop && (loop_count - stop_loop) == metrics.max_wrap_pass && instance.current_time >= metrics.outro_tail_time)) {
+					tfx__free_animation_instance(animation_manager, instance_index);
+					continue;
+				}
+			}
+			const tfxU32 max_pass = tfx__Min(effective_loop, tfxBOOKEND_MAX_WRAP_PASS + 1u);
+			instance.bookend_passes = tfx__pack_bookend_passes(min_pass, max_pass, loop_count, stop_loop);
+		} else {
+			if (advance_time) {
+				instance.current_time += elapsed;
+			}
+			float frame_time = (instance.current_time / instance.animation_length_in_time) * (float)instance.frame_count;
+			frame = tfxU32(frame_time) + 1;
+			frame = frame >= metrics.frame_count ? 0 : frame;
+			if (advance_time && instance.current_time >= instance.animation_length_in_time) {
+				if (!(instance.flags & tfxAnimationInstanceFlags_loop)) {
+					tfx__free_animation_instance(animation_manager, instance_index);
+					continue;
+				}
+				frame = 0;
+				instance.current_time -= instance.animation_length_in_time;
+			}
 		}
 		instance.frame = frame;
 		instance.sprite_count = metrics.frame_meta[frame].total_sprites;
@@ -24569,10 +24647,17 @@ tfxINTERNAL void tfx__describe_animation_manager(tfx_text_writer_t *writer, tfx_
 		for (const tfx_ribbon_frame_meta_t &frame : metrics.ribbon_frame_meta) {
 			peak_ribbons = tfx__Max(peak_ribbons, frame.ribbon_count);
 		}
+		const bool loops = (metrics.animation_flags & tfxAnimationFlags_loop) != 0;
+		const bool bookends = loops && (metrics.animation_flags & tfxAnimationFlags_bookends) != 0;
 		tfx_str512_t details;
 		details.Setf("%.0fms, %u frame%s (%s), peak %u sprites",
 			metrics.animation_length_in_time, metrics.frame_count, metrics.frame_count == 1u ? "" : "s",
-			(metrics.animation_flags & tfxAnimationFlags_loop) ? "loops" : "plays once", peak_sprites);
+			bookends ? "loops, bookends" : (loops ? "loops" : "plays once"), peak_sprites);
+		if (bookends) {
+			const float outro_duration = metrics.max_wrap_pass > 0u ? (float)(metrics.max_wrap_pass - 1u) * metrics.animation_length_in_time + metrics.outro_tail_time : 0.f;
+			details.Appendf(", %u wrap pass%s, %.0fms outro",
+				metrics.max_wrap_pass, metrics.max_wrap_pass == 1u ? "" : "es", outro_duration);
+		}
 		if (peak_ribbons > 0) {
 			details.Appendf(", peak %u ribbons", peak_ribbons);
 		}
@@ -25895,6 +25980,8 @@ void tfx__free_sprite_data(tfx_sprite_data_t *sprite_data) {
 	sprite_data->normal.ribbon_segment_start_offset = sprite_data->compressed.ribbon_segment_start_offset = 0;
 	sprite_data->normal.ribbon_property_start = sprite_data->compressed.ribbon_property_start = 0;
 	sprite_data->normal.ribbon_property_count = sprite_data->compressed.ribbon_property_count = 0;
+	sprite_data->normal.max_wrap_pass = sprite_data->compressed.max_wrap_pass = 0;
+	sprite_data->normal.outro_tail_time = sprite_data->compressed.outro_tail_time = 0.f;
 	sprite_data->real_time_ribbons = tfx_ribbon_data_soa_t{};
 	sprite_data->compressed_ribbons = tfx_ribbon_data_soa_t{};
 	sprite_data->total_ribbons = 0;
@@ -26744,6 +26831,38 @@ void tfx_RemoveAnimationInstance(tfx_animation_manager animation_manager, tfxAni
 		}
 	}
 	tfx__free_animation_instance(animation_manager, slot);
+}
+
+void tfx_SoftExpireAnimation(tfx_animation_manager animation_manager, tfxAnimationID animation_id) {
+	TFX_ASSERT_HANDLE(animation_manager);	//Not a valid animation manager handle
+	TFX_VALIDATE_ANIMATION(animation_manager, animation_id, );
+	tfx_animation_instance_t &instance = animation_manager->instances[tfx__animation_slot(animation_id)];
+	if (instance.flags & tfxAnimationInstanceFlags_bookends) {
+		if (instance.flags & tfxAnimationInstanceFlags_soft_expiring) {
+			return;
+		}
+		const tfxU32 min_pass = tfx__bookend_min_pass(instance.bookend_passes);
+		const tfxU32 max_pass = tfx__bookend_max_pass(instance.bookend_passes);
+		const tfxU32 loop_count = tfx__bookend_loop_count(instance.bookend_passes);
+		const float frame_time = instance.animation_length_in_time > 0.f ? (instance.current_time / instance.animation_length_in_time) * (float)instance.frame_count : 0.f;
+		const bool in_wrap = (tfxU32(frame_time) + 1u) >= instance.frame_count;
+		const tfxU32 stop_loop = tfx__Min(loop_count + (in_wrap ? 1u : 0u), 255u);
+		instance.flags |= tfxAnimationInstanceFlags_soft_expiring;
+		instance.bookend_passes = tfx__pack_bookend_passes(min_pass, max_pass, loop_count, stop_loop);
+	} else {
+		instance.flags &= ~tfxAnimationInstanceFlags_loop;
+	}
+}
+
+void tfx_SkipAnimationWarmup(tfx_animation_manager animation_manager, tfxAnimationID animation_id) {
+	TFX_ASSERT_HANDLE(animation_manager);	//Not a valid animation manager handle
+	TFX_VALIDATE_ANIMATION(animation_manager, animation_id, );
+	tfx_animation_instance_t &instance = animation_manager->instances[tfx__animation_slot(animation_id)];
+	if ((instance.flags & tfxAnimationInstanceFlags_bookends) && !(instance.flags & tfxAnimationInstanceFlags_soft_expiring)) {
+		const tfx_sprite_data_metrics_t &metrics = animation_manager->effect_animation_info.data[instance.info_index];
+		const tfxU32 loop_count = tfx__Min(metrics.max_wrap_pass, tfxBOOKEND_MAX_WRAP_PASS);
+		instance.bookend_passes = tfx__pack_bookend_passes(0u, loop_count, loop_count, 0u);
+	}
 }
 
 void tfx_MoveEffectVec3(tfx_stage pm, tfxEffectID effect_index, const float amount[3]) {

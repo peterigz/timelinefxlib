@@ -3055,7 +3055,7 @@ typedef enum {
 	tfxAttributeNodeFlags_path_node_accumulate                  = 1 << 4,
 } tfx_attribute_node_flag_bits;
 
-typedef enum {
+typedef enum {	//Append only
 	tfxAnimationFlags_none                                      = 0,
 	tfxAnimationFlags_loop                                      = 1 << 0,
 	tfxAnimationFlags_seamless                                  = 1 << 1,
@@ -3063,6 +3063,7 @@ typedef enum {
 	tfxAnimationFlags_export_with_transparency                  = 1 << 3,
 	tfxAnimationFlags_auto_set_length                           = 1 << 4,
 	tfxAnimationFlags_reverse                                   = 1 << 5,
+	tfxAnimationFlags_bookends                                  = 1 << 6,
 } tfx_animation_flag_bits;
 
 typedef enum {
@@ -3075,6 +3076,8 @@ typedef enum {
 typedef enum {
 	tfxAnimationInstanceFlags_none                              = 0,
 	tfxAnimationInstanceFlags_loop                              = 1 << 0,
+	tfxAnimationInstanceFlags_bookends                          = 1 << 6,	//Matches tfxAnimationFlags_bookends
+	tfxAnimationInstanceFlags_soft_expiring                     = 1 << 7,
 } tfx_animation_instance_flag_bits;
 
 typedef enum {
@@ -6142,7 +6145,7 @@ typedef struct tfx_ribbon_instance_data_s {	//64 bytes, the baked (and recorded)
 	tfx_vec4_t position;						//xyz position, w = normalised age
 	float width;
 	tfxU32 start_index;							//Into shared segment data
-	tfxU32 flags;								//tfx_ribbon_flag_bits in the low 8 bits, the hue overtime plus effect hue in turns as a half float in the high 16
+	tfxU32 flags;								//tfx_ribbon_flag_bits in bits 0..7, bookend wrap_pass in bits 8..15, hue overtime plus effect hue in turns as f16 in bits 16..31
 	tfxU32 captured_index;						//Previous frame ribbon for interpolation (was _padding_pre_quat)
 	tfxU64 quaternion;							//16-bit snorm packed rotation
 	float scale;								//Per frame overall_scale. The emitter index is derived from additional's property index
@@ -6158,12 +6161,14 @@ typedef struct tfx_sprite_data_soa_s {
 	tfx_instance_t *billboard_instance;
 	tfx_unique_sprite_id_t *uid;
 	float *lerp_offset;
+	tfxU8 *wrap_pass;
 }tfx_sprite_data_soa_t;
 
 typedef struct tfx_ribbon_data_soa_s {
 	tfx_ribbon_instance_data_t *ribbon_instance;
 	tfx_unique_sprite_id_t *uid;
 	float *lerp_offset;
+	tfxU8 *wrap_pass;
 }tfx_ribbon_data_soa_t;
 
 typedef struct tfx_sprite_data_metrics_s {
@@ -6191,6 +6196,8 @@ typedef struct tfx_sprite_data_metrics_s {
 	tfx_vector_t<tfxU32> per_property_ribbon_counts;
 	tfxU32 ribbon_property_start;
 	tfxU32 ribbon_property_count;
+	tfxU32 max_wrap_pass;							//Highest wrap pass (0..14) alive after soft-expire when tfxAnimationFlags_bookends is set
+	float outro_tail_time;							//Milliseconds into the final wrap pass where the last sprite or ribbon dies
 } tfx_sprite_data_metrics_t;
 
 #ifdef __cplusplus
@@ -6607,8 +6614,23 @@ typedef struct tfx_animation_instance_s {
 	float tween;                        //The point time within the frame (0..1)
 	tfxAnimationInstanceFlags flags;    //Flags associated with the instance
 	tfxU32 frame;                       //The frame meta the last update or cycle picked, which holds the instance's per layer ranges
-	tfxU32 padding1;
+	tfxU32 bookend_passes;              //[stop_loop << 24 | loop_count << 16 | max_pass << 8 | min_pass]
 } tfx_animation_instance_t;
+
+#define tfxBOOKEND_MAX_WRAP_PASS 14u
+#define tfxBOOKEND_PASS_SHIFT 28u
+#define tfxBOOKEND_CAPTURED_INDEX_MASK 0x0FFFFFFFu
+#define tfxRIBBON_BOOKEND_PASS_SHIFT 8u
+#define tfxRIBBON_BOOKEND_PASS_MASK 0xFFu
+
+//bookend_passes layout: [stop_loop u8 << 24 | loop_count u8 << 16 | max_pass u8 << 8 | min_pass u8]
+tfxINTERNAL inline tfxU32 tfx__pack_bookend_passes(tfxU32 min_pass, tfxU32 max_pass, tfxU32 loop_count, tfxU32 stop_loop) {
+	return (min_pass & 0xFFu) | ((max_pass & 0xFFu) << 8) | ((loop_count & 0xFFu) << 16) | ((stop_loop & 0xFFu) << 24);
+}
+tfxINTERNAL inline tfxU32 tfx__bookend_min_pass(tfxU32 packed)   { return packed & 0xFFu; }
+tfxINTERNAL inline tfxU32 tfx__bookend_max_pass(tfxU32 packed)   { return (packed >> 8) & 0xFFu; }
+tfxINTERNAL inline tfxU32 tfx__bookend_loop_count(tfxU32 packed) { return (packed >> 16) & 0xFFu; }
+tfxINTERNAL inline tfxU32 tfx__bookend_stop_loop(tfxU32 packed)  { return (packed >> 24) & 0xFFu; }
 
 typedef struct tfx_animation_ribbon_properties_s {
 	tfxU32 segment_count;
