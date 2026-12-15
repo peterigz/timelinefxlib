@@ -113,6 +113,7 @@ static const float tfx_color_packed_scale = 32767.0 / 128.0;
 static const float tfx_size_unpack_scale = 64.0 / 32767.0;
 static const float tfx_color_unpack_scale = 128.0 / 32767.0;
 static const uint tfx_capture_bit = 1 << 15;
+static const uint tfx_prealigned_vector_flag = 1u << 2;
 
 //tfx__wide_unpack16bit: each lane sign extended, x and y from .x, z and w from .y
 float4 tfx_unpack16bit_quaternion(uint2 packed) {
@@ -1497,7 +1498,7 @@ tfx_billboard_vertex_data tfx_live_billboard_data(tfx_billboard_push push, tfx_b
 	motion = normalize(motion);
 	const float3 final_alignment = has_alignment ? input.alignment_hue.xyz : motion;
 
-	const uint align_flags = properties.flags & 0x3u;
+	const uint align_flags = (properties.flags & tfx_prealigned_vector_flag) != 0u ? 0x1u : (properties.flags & 0x3u);
 	const bool billboarding = (align_flags & 0x1u) != 0;
 
 	//GLSL's v * inverse(mat3(view)), which is the view rotation times v because a look at view is orthonormal
@@ -1564,7 +1565,7 @@ tfx_billboard_vertex_data tfx_baked_billboard_data(tfx_baked_billboard_push push
 	const tfx_view_uniforms camera = tfx_load_view(push.uniform_index);
 	const tfx_emitter_properties properties = tfx_load_emitter_properties(push.properties_index, (input.indexes >> 16) & 0xFFFFu);
 
-	const uint align_flags = properties.flags & 0x3u;
+	const uint align_flags = (properties.flags & tfx_prealigned_vector_flag) != 0u ? 0x1u : (properties.flags & 0x3u);
 	const bool billboarding = (align_flags & 0x1u) != 0;
 	const float3x3 view_rotation = tfx_view_rotation(camera.view);
 	const float3 alignment = input.alignment_hue.xyz;
@@ -3533,6 +3534,7 @@ static const uint tfx_dispatch_noise_anisotropic = 1 << 22;
 static const uint tfx_dispatch_location_forces = 1 << 23;
 static const uint tfx_dispatch_location_forces_rotation = 1 << 24;
 static const uint tfx_dispatch_hue = 1 << 25;
+static const uint tfx_dispatch_prealign_vector = 1 << 26;
 
 //The noise algorithm bits, tfx_noise_type - tfxWhiteNoise
 static const uint tfx_noise_white = 0;
@@ -4229,6 +4231,39 @@ void tfx_age_particle(inout tfx_gpu_particle_hot hot, tfx_gpu_particle_cold cold
 
 //--- Instance_write
 
+//Unit quaternion matching tfx_alignment_frame(alignment), with fallback to identity for a zero vector
+float4 tfx_alignment_frame_quaternion(float3 alignment) {
+	const float normal_len_sq = dot(alignment, alignment);
+	const float3 normal = normal_len_sq > 1e-20 ? alignment * (1.0 / sqrt(normal_len_sq)) : float3(0.0, 0.0, 1.0);
+	const float3 raw_tangent = cross(tfx_billboard_up, normal);
+	const float tangent_len_sq = dot(raw_tangent, raw_tangent);
+	const float3 tangent = tangent_len_sq > 1e-20 ? raw_tangent * (1.0 / sqrt(tangent_len_sq)) : float3(-1.0, 0.0, 0.0);
+	//normal and tangent are already unit length and orthogonal, so their cross product is unit length
+	const float3 bitangent = cross(normal, tangent);
+
+	//Columns are (tangent, bitangent, normal): branchless-equivalent 4-way selection keeps the trace term >= 1.0
+	float4 q;
+	float t;
+	if (normal.z < 0.0) {
+		if (tangent.x > bitangent.y) {
+			t = 1.0 + tangent.x - bitangent.y - normal.z;
+			q = float4(t, bitangent.x + tangent.y, tangent.z + normal.x, bitangent.z - normal.y);
+		} else {
+			t = 1.0 - tangent.x + bitangent.y - normal.z;
+			q = float4(bitangent.x + tangent.y, t, normal.y + bitangent.z, normal.x - tangent.z);
+		}
+	} else {
+		if (tangent.x < -bitangent.y) {
+			t = 1.0 - tangent.x - bitangent.y + normal.z;
+			q = float4(tangent.z + normal.x, normal.y + bitangent.z, t, tangent.y - bitangent.x);
+		} else {
+			t = 1.0 + tangent.x + bitangent.y + normal.z;
+			q = float4(bitangent.z - normal.y, normal.x - tangent.z, tangent.y - bitangent.x, t);
+		}
+	}
+	return q * (0.5 / sqrt(max(t, 1e-20)));
+}
+
 //tfx__block_particle_spin
 //q = conj(a) * q
 float4 tfx_conjugate_multiply(float4 a, float4 q) {
@@ -4285,8 +4320,24 @@ float4 tfx_particle_quaternion(tfx_gpu_particle_push push, tfx_gpu_particle_disp
 	}
 	float4 q = tfx_euler_to_quaternion(pitch + offsets.x, yaw + offsets.y, roll + offsets.z);
 
-	//conj(emitter) * particle, because the CPU's position transform rotates the opposite way to the vertex shader
-	if ((flags & tfx_dispatch_relative_angle) != 0) {
+	if ((flags & tfx_dispatch_prealign_vector) != 0) {
+		//Fold the emitter-local alignment frame into the quaternion so rotating the effect or spawn location turns the full 3D basis rigidly
+		float4 align_local = float4(0.0, 0.70710678, 0.70710678, 0.0);
+		if ((flags & tfx_dispatch_align_emission) != 0) {
+			float3 local_alignment = tfx_unpack10bit(cold.velocity_normal);
+			if ((flags & tfx_dispatch_align_rotated_emission) == 0) {
+				local_alignment = tfx_rotate_vector(local_alignment, float4(-dispatch.emitter_rotation.xyz, dispatch.emitter_rotation.w));
+			}
+			align_local = tfx_alignment_frame_quaternion(local_alignment);
+		}
+		q = tfx_multiply_quaternions(align_local, q);
+		q = tfx_conjugate_multiply(dispatch.emitter_rotation, q);
+		if (rotate_from_location) {
+			q = tfx_conjugate_multiply(location_rotation, q);
+		}
+		q = clamp(q, -1.0, 1.0);
+	} else if ((flags & tfx_dispatch_relative_angle) != 0) {
+		//conj(emitter) * particle, because the CPU's position transform rotates the opposite way to the vertex shader
 		//The location sits in front of the emitter: conj(location * emitter) = conj(emitter) * conj(location)
 		if (rotate_from_location) {
 			q = tfx_conjugate_multiply(location_rotation, q);
@@ -5675,7 +5726,10 @@ void tfx_sprite_playback(uint3 thread_id : SV_DispatchThreadID) {
 	lerp_amount = saturate((lerp_amount - (1.0 - lerp_offset)) / max(lerp_offset, 1.0 / 255.0));
 
 	const float3 lerped_position = lerp(captured.position.xyz, current.position.xyz, lerp_amount) * animation.scale + animation.position;
-	const float4 lerped_quaternion = lerp(tfx_unpack16bit_quaternion(captured.quaternion), tfx_unpack16bit_quaternion(current.quaternion), lerp_amount);
+	float4 captured_quaternion = tfx_unpack16bit_quaternion(captured.quaternion);
+	const float4 current_quaternion = tfx_unpack16bit_quaternion(current.quaternion);
+	captured_quaternion = dot(captured_quaternion, current_quaternion) < 0.0 ? -captured_quaternion : captured_quaternion;
+	const float4 lerped_quaternion = lerp(captured_quaternion, current_quaternion, lerp_amount);
 	const float2 lerped_scale = lerp(tfx_unpack_uscaled16x2(captured.size), tfx_unpack_uscaled16x2(current.size), lerp_amount) * tfx_size_unpack_scale * spawn_scale * animation.scale;
 	const float4 captured_alignment_hue = tfx_unpack_snorm8x4(captured.alignment);
 	const float4 current_alignment_hue = tfx_unpack_snorm8x4(current.alignment);
@@ -5752,7 +5806,10 @@ void tfx_ribbon_playback(uint3 thread_id : SV_DispatchThreadID) {
 	const float lerped_age = lerp(captured.position.w, current.position.w, lerp_amount);
 	//No width until it's spawned
 	const float lerped_width = lerp(captured.width, current.width, lerp_amount) * spawn_scale;
-	const float4 lerped_quaternion = lerp(tfx_unpack16bit_quaternion(captured.quaternion), tfx_unpack16bit_quaternion(current.quaternion), lerp_amount);
+	float4 captured_quaternion = tfx_unpack16bit_quaternion(captured.quaternion);
+	const float4 current_quaternion = tfx_unpack16bit_quaternion(current.quaternion);
+	captured_quaternion = dot(captured_quaternion, current_quaternion) < 0.0 ? -captured_quaternion : captured_quaternion;
+	const float4 lerped_quaternion = lerp(captured_quaternion, current_quaternion, lerp_amount);
 	const float2 lerped_intensity_gradient_map = lerp(tfx_unpack_uscaled16x2(captured.intensity_gradient_map), tfx_unpack_uscaled16x2(current.intensity_gradient_map), lerp_amount) * tfx_color_unpack_scale;
 	//Packed as live ribbons pack it, sscaled, and lerped in whole steps so a ribbon that doesn't change comes out bit for bit
 	const float2 lerped_curved_alpha = round(lerp(tfx_unpack_sscaled16x2(captured.curved_alpha), tfx_unpack_sscaled16x2(current.curved_alpha), lerp_amount));
@@ -5816,7 +5873,7 @@ void tfx_reduce_bounds(uint local_index, uint group_index, float3 min_vertex, fl
 void tfx_add_sprite_bounds(tfx_sprite_data_push push, uint sprite_data_index, inout float3 min_vertex, inout float3 max_vertex) {
 	const tfx_instance sprite = tfx_load_instance_row(push.sprite_data_index, sprite_data_index);
 	const tfx_emitter_properties properties = tfx_load_emitter_properties(push.emitter_properties_index, (sprite.indexes & 0xFFFF0000u) >> 16);
-	const uint align_flags = properties.flags & 0x3u;
+	const uint align_flags = (properties.flags & tfx_prealigned_vector_flag) != 0u ? 0x1u : (properties.flags & 0x3u);
 	const float2 size = tfx_unpack_uscaled16x2(sprite.size) * tfx_size_unpack_scale;
 	const float2 handle = properties.image_handle;
 	const float stretch = sprite.position.w;

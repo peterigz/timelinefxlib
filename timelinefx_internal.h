@@ -2010,6 +2010,7 @@ inline __attribute__((always_inline)) float32x4_t tfx__128_SET(float e3, float e
 #define tfxWideAddi vaddq_s32
 #define tfxWideSubi vsubq_s32
 #define tfxWideMuli vmulq_s32
+#define tfxWideSqrt vsqrtq_f32
 #define tfxWideRSqrt vrsqrteq_f32 // for reciprocal square root approximation
 #define tfxWideShiftRight vshrq_n_u32
 #define tfxWideShiftLeft vshlq_n_u32
@@ -2884,7 +2885,7 @@ typedef enum {
 
 typedef enum {
 	tfxEmitterPropertyFlags_none							    = 0,
-	//First 2 bits reserved for billboarding type
+	//First 3 bits reserved for billboarding type and tfxGPUParticlePropertyFlags_prealigned_vector
 	tfxEmitterPropertyFlags_edge_traversal					    = 1 << 3,       //Line and Path emitters only: make particles traverse the line/path
 	tfxEmitterPropertyFlags_base_uniform_size				    = 1 << 4,       //Keep the base particle size uniform
 	tfxEmitterPropertyFlags_lifetime_uniform_size			    = 1 << 5,		//Keep the size over lifetime of the particle uniform

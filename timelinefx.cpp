@@ -5603,7 +5603,7 @@ static const tfx_property_descriptor_t tfx__property_descriptors[] = {
 	//Particle emitter properties
 	TFX_PROPERTY_FIELD("emission_divisions", tfxUInt, tfxPropertyOwner_emitter, tfx_particle_emitter_properties_t, emission_steps.divisions, 0, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template | tfxPropertyFlag_clamp_min_one),
 	TFX_PROPERTY_FIELD("roll_divisions", tfxUInt, tfxPropertyOwner_emitter, tfx_particle_emitter_properties_t, roll_steps.divisions, 0, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template | tfxPropertyFlag_clamp_min_one),
-	TFX_PROPERTY_FIELD("vector_align_type", tfxUInt, tfxPropertyOwner_emitter, tfx_particle_emitter_properties_t, vector_align_type, tfxVectorAlignType_max, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template | tfxPropertyFlag_reset_on_bad_enum),
+	TFX_PROPERTY_FIELD("vector_align_type", tfxUInt, tfxPropertyOwner_emitter, tfx_particle_emitter_properties_t, vector_align_type, tfxVectorAlignType_max, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template | tfxPropertyFlag_gpu_unshare | tfxPropertyFlag_reset_on_bad_enum),
 	TFX_PROPERTY_CUSTOM("angle_setting", tfxUInt, tfxPropertyOwner_emitter, tfxCustomProperty_angle_setting, offsetof(tfx_particle_emitter_properties_t, angle_settings), 0, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template, nullptr),
 	TFX_PROPERTY_CUSTOM("emission_direction", tfxSInt, tfxPropertyOwner_emitter, tfxCustomProperty_emission_direction, offsetof(tfx_particle_emitter_properties_t, emission_direction), tfxMaxEmissionDirection, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template, nullptr),
 	TFX_PROPERTY_FIELD("noise_algorithm", tfxSInt, tfxPropertyOwner_emitter, tfx_particle_emitter_properties_t, noise_algorithm, tfxValueNoise + 1, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template),
@@ -12479,6 +12479,11 @@ void tfx__sanitize_gpu_emitter(tfx_effect_descriptor emitter) {
 	}
 }
 
+tfxINTERNAL inline bool tfx__emitter_prealigns_vector(const tfx_gpu_particle_properties_t *gpu_properties, const tfx_particle_emitter_properties_t *emitter_properties) {
+	return (gpu_properties->flags & tfxGPUParticlePropertyFlags_billboard_mask) == tfxBillboarding_align_to_vector
+		&& (emitter_properties->vector_align_type == tfxVectorAlignType_emission || emitter_properties->vector_align_type == tfxVectorAlignType_emitter);
+}
+
 void tfx__update_emitter_control_profile(tfx_effect_descriptor emitter) {
 	tfx__sanitize_gpu_emitter(emitter);
 	tfx_particle_emitter_properties_t *emitter_properties = tfx__get_particle_emitter_properties(emitter);
@@ -12497,6 +12502,14 @@ void tfx__update_emitter_control_profile(tfx_effect_descriptor emitter) {
 	grid_points.y = tfxMax(grid_points.y, 1.f);
 	grid_points.z = tfxMax(grid_points.z, 1.f);
 	tfx_gpu_particle_properties_t *gpu_properties = tfx__get_gpu_particle_properties(emitter);
+	const bool prealign_vector = tfx__emitter_prealigns_vector(gpu_properties, emitter_properties);
+	const tfxU32 updated_gpu_flags = prealign_vector
+		? (gpu_properties->flags | tfxGPUParticlePropertyFlags_prealigned_vector)
+		: (gpu_properties->flags & ~tfxGPUParticlePropertyFlags_prealigned_vector);
+	if (updated_gpu_flags != gpu_properties->flags) {
+		gpu_properties->flags = updated_gpu_flags;
+		emitter->library->particle_properties_version++;
+	}
 	emitter->state_properties.control_profile = 0;
 	//Keyed on an enabled entry rather than force_count, which is what makes the enabled flag worth having: a list
 	//of muted forces costs an emitter nothing, not even the dispatch arm.
@@ -14888,11 +14901,16 @@ typedef struct tfx_instance_pass_s {
 
 	//----Spin. can_spin_pitch_and_yaw picks which of the two mutually exclusive rotation offset arrays the
 	//bank allocated, so it also picks which of the two spin paths may run.
+	tfx_quaternion_t inverse_emitter_rotation;
 	tfxWideFloat emitter_roll;
 	tfxWideFloat emitter_qw;
 	tfxWideFloat emitter_qx;
 	tfxWideFloat emitter_qy;
 	tfxWideFloat emitter_qz;
+	tfxWideFloat prealign_emitter_qw;
+	tfxWideFloat prealign_emitter_qx;
+	tfxWideFloat prealign_emitter_qy;
+	tfxWideFloat prealign_emitter_qz;
 	tfxWideFloat two_pi;
 	tfxWideFloat half;
 	tfxWideFloat snorm_scale;
@@ -14905,6 +14923,8 @@ typedef struct tfx_instance_pass_s {
 	bool has_spin_roll;
 	bool has_spin_3d;
 	bool relative_angle;
+	bool prealign_vector;
+	bool unrotate_emission_for_frame;
 
 	//----Size
 	tfxWideFloat size_node_count;
@@ -15011,10 +15031,24 @@ tfxINTERNAL void tfx__setup_instance_pass(tfx_control_work_entry_t *work_entry, 
 	}
 
 	//----Spin
+	const tfx_gpu_particle_properties_t &gpu_properties = emitter.library->particle_gpu_properties[emitter.state_properties.gpu_property_index];
+	pass->inverse_emitter_rotation = tfx_quaternion_t(emitter.rotation.w, -emitter.rotation.x, -emitter.rotation.y, -emitter.rotation.z);
 	pass->emitter_qw = tfxWideSetSingle(emitter.rotation.w);
 	pass->emitter_qx = tfxWideSetSingle(emitter.rotation.x);
 	pass->emitter_qy = tfxWideSetSingle(emitter.rotation.y);
 	pass->emitter_qz = tfxWideSetSingle(emitter.rotation.z);
+	pass->prealign_vector = (gpu_properties.flags & tfxGPUParticlePropertyFlags_prealigned_vector) != 0;
+	const bool emitter_is_rotated = emitter.rotation.x != 0.f || emitter.rotation.y != 0.f || emitter.rotation.z != 0.f;
+	pass->unrotate_emission_for_frame = pass->prealign_vector && pass->vector_align_type == tfxVectorAlignType_emission && !pass->align_to_rotated_emission && emitter_is_rotated;
+	if (pass->prealign_vector && pass->vector_align_type == tfxVectorAlignType_emitter) {
+		//tfx_alignment_frame((0, 1, 0)) has columns (-X, +Z, +Y), quaternion (0, sqrt(0.5), sqrt(0.5), 0); compose conj(emitter.rotation) once per emitter
+		const float half_turn = 0.7071067811865475f;
+		const tfx_quaternion_t emitter_frame = pass->inverse_emitter_rotation * tfx_quaternion_t(0.f, 0.f, half_turn, half_turn);
+		pass->prealign_emitter_qw = tfxWideSetSingle(emitter_frame.w);
+		pass->prealign_emitter_qx = tfxWideSetSingle(emitter_frame.x);
+		pass->prealign_emitter_qy = tfxWideSetSingle(emitter_frame.y);
+		pass->prealign_emitter_qz = tfxWideSetSingle(emitter_frame.z);
+	}
 	pass->two_pi = tfxWideSetSingle(tfxPI2);
 	pass->half = tfxWideSetSingle(.5f);
 	pass->snorm_scale = tfxWideSetSingle(32767.f);
@@ -15165,6 +15199,87 @@ tfxINTERNAL tfxFORCE_INLINE void tfx__block_particle_transform(const tfx_instanc
 	}
 }
 
+//q = a * q
+tfxINTERNAL inline void tfx__wide_multiply_quaternion(tfxWideFloat a_w, tfxWideFloat a_x, tfxWideFloat a_y, tfxWideFloat a_z, tfxWideFloat *q_w, tfxWideFloat *q_x, tfxWideFloat *q_y, tfxWideFloat *q_z) {
+	const tfxWideFloat w = *q_w;
+	const tfxWideFloat x = *q_x;
+	const tfxWideFloat y = *q_y;
+	const tfxWideFloat z = *q_z;
+	*q_w = tfxWideSub(tfxWideSub(tfxWideMul(a_w, w), tfxWideMul(a_x, x)), tfxWideAdd(tfxWideMul(a_y, y), tfxWideMul(a_z, z)));
+	*q_x = tfxWideAdd(tfxWideAdd(tfxWideMul(a_w, x), tfxWideMul(a_x, w)), tfxWideSub(tfxWideMul(a_y, z), tfxWideMul(a_z, y)));
+	*q_y = tfxWideAdd(tfxWideSub(tfxWideMul(a_w, y), tfxWideMul(a_x, z)), tfxWideAdd(tfxWideMul(a_y, w), tfxWideMul(a_z, x)));
+	*q_z = tfxWideAdd(tfxWideAdd(tfxWideMul(a_w, z), tfxWideMul(a_x, y)), tfxWideSub(tfxWideMul(a_z, w), tfxWideMul(a_y, x)));
+}
+
+//Unit quaternion matching tfx_alignment_frame(alignment) in timelinefx.slang, with fallback to identity for a zero vector
+tfxINTERNAL inline void tfx__wide_alignment_frame_quaternion(tfxWideFloat nx, tfxWideFloat ny, tfxWideFloat nz, tfxWideFloat *out_w, tfxWideFloat *out_x, tfxWideFloat *out_y, tfxWideFloat *out_z) {
+	const tfxWideFloat zero = tfxWideSetZero;
+	const tfxWideFloat one = tfxWIDEONE.m;
+	const tfxWideFloat half = tfxWideSetSingle(0.5f);
+	const tfxWideFloat epsilon = tfxWideSetSingle(1e-20f);
+	const tfxWideFloat up_z = tfxWideSetSingle(0.00001f);
+
+	const tfxWideFloat normal_len_sq = tfxWideAdd(tfxWideAdd(tfxWideMul(nx, nx), tfxWideMul(ny, ny)), tfxWideMul(nz, nz));
+	const tfxWideFloat valid_normal = tfxWideLess(epsilon, normal_len_sq);
+	const tfxWideFloat inv_normal_len = tfxWideDiv(one, tfxWideSqrt(tfxWideMax(normal_len_sq, epsilon)));
+	nx = tfxWideBlendv(zero, tfxWideMul(nx, inv_normal_len), valid_normal);
+	ny = tfxWideBlendv(zero, tfxWideMul(ny, inv_normal_len), valid_normal);
+	nz = tfxWideBlendv(one, tfxWideMul(nz, inv_normal_len), valid_normal);
+
+	//tangent = normalize(cross((0, 1, 0.00001), normal)) = normalize((nz - up_z * ny, up_z * nx, -nx))
+	tfxWideFloat tx = tfxWideSub(nz, tfxWideMul(up_z, ny));
+	tfxWideFloat ty = tfxWideMul(up_z, nx);
+	tfxWideFloat tz = tfxWideSub(zero, nx);
+	const tfxWideFloat tangent_len_sq = tfxWideAdd(tfxWideAdd(tfxWideMul(tx, tx), tfxWideMul(ty, ty)), tfxWideMul(tz, tz));
+	const tfxWideFloat valid_tangent = tfxWideLess(epsilon, tangent_len_sq);
+	const tfxWideFloat inv_tangent_len = tfxWideDiv(one, tfxWideSqrt(tfxWideMax(tangent_len_sq, epsilon)));
+	tx = tfxWideBlendv(tfxWideSetSingle(-1.f), tfxWideMul(tx, inv_tangent_len), valid_tangent);
+	ty = tfxWideBlendv(zero, tfxWideMul(ty, inv_tangent_len), valid_tangent);
+	tz = tfxWideBlendv(zero, tfxWideMul(tz, inv_tangent_len), valid_tangent);
+
+	//bitangent = cross(normal, tangent), already unit length because normal and tangent are unit and orthogonal
+	const tfxWideFloat bx = tfxWideSub(tfxWideMul(ny, tz), tfxWideMul(nz, ty));
+	const tfxWideFloat by = tfxWideSub(tfxWideMul(nz, tx), tfxWideMul(nx, tz));
+	const tfxWideFloat bz = tfxWideSub(tfxWideMul(nx, ty), tfxWideMul(ny, tx));
+
+	//Columns are (tangent, bitangent, normal): m00=tx, m01=bx, m02=nx, m10=ty, m11=by, m12=ny, m20=tz, m21=bz, m22=nz
+	const tfxWideFloat m01_plus_m10 = tfxWideAdd(bx, ty);
+	const tfxWideFloat m10_minus_m01 = tfxWideSub(ty, bx);
+	const tfxWideFloat m20_plus_m02 = tfxWideAdd(tz, nx);
+	const tfxWideFloat m02_minus_m20 = tfxWideSub(nx, tz);
+	const tfxWideFloat m12_plus_m21 = tfxWideAdd(ny, bz);
+	const tfxWideFloat m21_minus_m12 = tfxWideSub(bz, ny);
+
+	//Branchless 4-way matrix-to-quaternion selection so the selected trace term is always >= 1.0
+	const tfxWideFloat t0 = tfxWideSub(tfxWideSub(tfxWideAdd(one, tx), by), nz);
+	const tfxWideFloat t1 = tfxWideSub(tfxWideAdd(tfxWideSub(one, tx), by), nz);
+	const tfxWideFloat t2 = tfxWideAdd(tfxWideSub(tfxWideSub(one, tx), by), nz);
+	const tfxWideFloat t3 = tfxWideAdd(tfxWideAdd(tfxWideAdd(one, tx), by), nz);
+
+	const tfxWideFloat use_x = tfxWideLess(by, tx);
+	const tfxWideFloat use_z = tfxWideLess(tx, tfxWideSub(zero, by));
+	const tfxWideFloat m22_neg = tfxWideLess(nz, zero);
+
+	const tfxWideFloat q01_x = tfxWideBlendv(m01_plus_m10, t0, use_x);
+	const tfxWideFloat q01_y = tfxWideBlendv(t1, m01_plus_m10, use_x);
+	const tfxWideFloat q01_z = tfxWideBlendv(m12_plus_m21, m20_plus_m02, use_x);
+	const tfxWideFloat q01_w = tfxWideBlendv(m02_minus_m20, m21_minus_m12, use_x);
+	const tfxWideFloat t01 = tfxWideBlendv(t1, t0, use_x);
+
+	const tfxWideFloat q23_x = tfxWideBlendv(m21_minus_m12, m20_plus_m02, use_z);
+	const tfxWideFloat q23_y = tfxWideBlendv(m02_minus_m20, m12_plus_m21, use_z);
+	const tfxWideFloat q23_z = tfxWideBlendv(m10_minus_m01, t2, use_z);
+	const tfxWideFloat q23_w = tfxWideBlendv(t3, m10_minus_m01, use_z);
+	const tfxWideFloat t23 = tfxWideBlendv(t3, t2, use_z);
+
+	const tfxWideFloat t = tfxWideBlendv(t23, t01, m22_neg);
+	const tfxWideFloat scale = tfxWideDiv(half, tfxWideSqrt(tfxWideMax(t, epsilon)));
+	*out_x = tfxWideMul(tfxWideBlendv(q23_x, q01_x, m22_neg), scale);
+	*out_y = tfxWideMul(tfxWideBlendv(q23_y, q01_y, m22_neg), scale);
+	*out_z = tfxWideMul(tfxWideBlendv(q23_z, q01_z, m22_neg), scale);
+	*out_w = tfxWideMul(tfxWideBlendv(q23_w, q01_w, m22_neg), scale);
+}
+
 //q = conj(a) * q
 tfxINTERNAL inline void tfx__wide_conjugate_multiply_quaternion(tfxWideFloat a_w, tfxWideFloat a_x, tfxWideFloat a_y, tfxWideFloat a_z, tfxWideFloat *q_w, tfxWideFloat *q_x, tfxWideFloat *q_y, tfxWideFloat *q_z) {
 	const tfxWideFloat w = *q_w;
@@ -15175,6 +15290,39 @@ tfxINTERNAL inline void tfx__wide_conjugate_multiply_quaternion(tfxWideFloat a_w
 	*q_x = tfxWideAdd(tfxWideSub(tfxWideMul(a_w, x), tfxWideMul(a_x, w)), tfxWideSub(tfxWideMul(a_z, y), tfxWideMul(a_y, z)));
 	*q_y = tfxWideAdd(tfxWideSub(tfxWideMul(a_w, y), tfxWideMul(a_y, w)), tfxWideSub(tfxWideMul(a_x, z), tfxWideMul(a_z, x)));
 	*q_z = tfxWideAdd(tfxWideSub(tfxWideMul(a_w, z), tfxWideMul(a_z, w)), tfxWideSub(tfxWideMul(a_y, x), tfxWideMul(a_x, y)));
+}
+
+//Kept out of tfx__block_particle_spin so prealigned vector alignment does not bloat tfx__particle_instance_blocks's register allocation
+tfxINTERNAL tfxNOINLINE void tfx__wide_apply_prealign_vector(const tfx_instance_pass_t *pass, tfxU32 index, const tfx_instance_location_block_t *location_block, tfxWideFloat *q_w, tfxWideFloat *q_x, tfxWideFloat *q_y, tfxWideFloat *q_z) {
+	tfxWideFloat qw = *q_w;
+	tfxWideFloat qx = *q_x;
+	tfxWideFloat qy = *q_y;
+	tfxWideFloat qz = *q_z;
+	if (pass->vector_align_type == tfxVectorAlignType_emission) {
+		const tfxWideInt velocity_normal = tfxWideLoadi((tfxWideIntLoader *)&pass->bank->velocity_normal[index]);
+		tfxWideFloat alignment_x, alignment_y, alignment_z;
+		tfx__wide_unpack10bit(velocity_normal, alignment_x, alignment_y, alignment_z);
+		if (pass->unrotate_emission_for_frame) {
+			tfx__wide_transform_quaternion_vec3(&pass->inverse_emitter_rotation, &alignment_x, &alignment_y, &alignment_z);
+		}
+		tfxWideFloat align_w, align_x, align_y, align_z;
+		tfx__wide_alignment_frame_quaternion(alignment_x, alignment_y, alignment_z, &align_w, &align_x, &align_y, &align_z);
+		tfx__wide_multiply_quaternion(align_w, align_x, align_y, align_z, &qw, &qx, &qy, &qz);
+		tfx__wide_conjugate_multiply_quaternion(pass->emitter_qw, pass->emitter_qx, pass->emitter_qy, pass->emitter_qz, &qw, &qx, &qy, &qz);
+	} else {
+		tfx__wide_multiply_quaternion(pass->prealign_emitter_qw, pass->prealign_emitter_qx, pass->prealign_emitter_qy, pass->prealign_emitter_qz, &qw, &qx, &qy, &qz);
+	}
+	if (pass->user_spawn_rotation) {
+		//Matches tfx__wide_user_spawn_location_transform: emitter rotation first, location rotation second
+		tfxWideFloat location_qx, location_qy, location_qz, location_qw;
+		tfx__wide_unpack16bit(location_block->rotation_xy, location_block->rotation_zw, location_qx, location_qy, location_qz, location_qw);
+		tfx__wide_conjugate_multiply_quaternion(location_qw, location_qx, location_qy, location_qz, &qw, &qx, &qy, &qz);
+	}
+	const tfxWideFloat neg_one = tfxWideSetSingle(-1.f);
+	*q_w = tfxWideMax(tfxWideMin(qw, tfxWIDEONE.m), neg_one);
+	*q_x = tfxWideMax(tfxWideMin(qx, tfxWIDEONE.m), neg_one);
+	*q_y = tfxWideMax(tfxWideMin(qy, tfxWIDEONE.m), neg_one);
+	*q_z = tfxWideMax(tfxWideMin(qz, tfxWIDEONE.m), neg_one);
 }
 
 //The roll plus the location's twist about the roll axis, 2 * atan2(x, w) as tfx__spawn_particle_user_location_tweaks bakes it for non
@@ -15274,8 +15422,9 @@ tfxINTERNAL tfxFORCE_INLINE void tfx__block_particle_spin(const tfx_instance_pas
 	tfxWideFloat qx = tfxWideMulAdd(cr, spcy, tfxWideMul(sr, cpsy));
 	tfxWideFloat qy = tfxWideMulSub(cr, cpsy, tfxWideMul(sr, spcy));
 
-	// Compose with emitter rotation if relative_angle is set
-	if (pass->relative_angle) {
+	if (pass->prealign_vector) {
+		tfx__wide_apply_prealign_vector(pass, index, location_block, &qw, &qx, &qy, &qz);
+	} else if (pass->relative_angle) {
 		// Multiply conj(q_emitter) * q_particle to properly compose rotations.
 		// Conjugate is needed because the CPU position transform uses a reversed
 		// quaternion rotation convention compared to the shader.
@@ -23665,7 +23814,9 @@ tfxINTERNAL tfxGPUParticleDispatchFlags tfx__gpu_dispatch_flags(tfx_particle_emi
 	flags |= shared_flags & tfxSharedEmitterPropertyFlags_play_once ? tfxGPUParticleDispatchFlags_play_once : 0;
 	flags |= shared_flags & tfxSharedEmitterPropertyFlags_reverse_animation ? tfxGPUParticleDispatchFlags_reverse_animation : 0;
 	flags |= properties->drag_variation > 0.f ? tfxGPUParticleDispatchFlags_drag_variation : 0;
+	const tfxU32 gpu_flags = emitter.library->particle_gpu_properties[emitter.state_properties.gpu_property_index].flags;
 	flags |= properties->vector_align_type == tfxVectorAlignType_emission && shared_flags & tfxSharedEmitterPropertyFlags_relative_position ? tfxGPUParticleDispatchFlags_align_rotated_emission : 0;
+	flags |= (gpu_flags & tfxGPUParticlePropertyFlags_prealigned_vector) ? tfxGPUParticleDispatchFlags_prealign_vector : 0;
 	return flags;
 }
 

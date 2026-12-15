@@ -230,7 +230,7 @@ typedef struct tfx_ribbon_vertex_s {
 typedef struct tfx_gpu_particle_properties_s {
 	tfx_float32x2_t image_handle;			
 	tfxU32 color_ramp_indexes;			//Color ramp layer << 8 | row. The layer is a global layer in tfx_GetGlobalParticlePropertiesBuffer
-	tfxU32 flags;						//Flags like billboard alignment type
+	tfxU32 flags;						//Bits 0..1: tfx_billboarding_option, bit 2: tfxGPUParticlePropertyFlags_prealigned_vector
 	tfxU32 start_frame_index;			//First shape frame, an index into tfx_GetGlobalGPUShapes in tfx_GetGlobalParticlePropertiesBuffer
 	float animation_frames;
 	float alpha_threshold;				//Pixels below this alpha are discarded on a layer that writes depth
@@ -593,6 +593,12 @@ typedef enum {
 	tfxBillboarding_align_to_vector                             = 3,            //Align to vector
 	tfxBillboarding_max                                         = 4
 } tfx_billboarding_option;
+
+typedef enum {
+	tfxGPUParticlePropertyFlags_none                            = 0,
+	tfxGPUParticlePropertyFlags_billboard_mask                  = 0x3,          //tfx_billboarding_option in bits 0..1
+	tfxGPUParticlePropertyFlags_prealigned_vector               = 1 << 2,       //Align to Vector with emission/emitter frame folded into sprite->quaternion
+} tfx_gpu_particle_property_flag_bits;
 
 //These values must stay the same
 typedef enum {
@@ -1060,6 +1066,7 @@ typedef enum {
 	tfxGPUParticleDispatchFlags_location_forces = 1 << 23,				//Some force rows are at_location, read the location table by the cold spawn_location. A relative ring's position is already in the frame
 	tfxGPUParticleDispatchFlags_location_forces_rotation = 1 << 24,		//Those locations can have a rotation
 	tfxGPUParticleDispatchFlags_hue = 1 << 25,							//The emitter has a hue graph or an effect hue, so the kernel samples it
+	tfxGPUParticleDispatchFlags_prealign_vector = 1 << 26,				//Fold the emitter-local alignment frame into the instance quaternion
 } tfx_gpu_particle_dispatch_flag_bits;
 
 #define tfxGPU_NOISE_ALGORITHM_SHIFT 19
