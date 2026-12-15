@@ -13593,6 +13593,11 @@ tfxINTERNAL void tfx__do_stage_update(tfx_stage pm, double step_length, tfxU32 s
 	//Drain the previous frame's update before reading or writing any stage state that the
 	//update thread touches (pm->flags, manager_work, spawn locations, global forces, trails).
 	tfx__wait_for_stage_update_locked(pm);
+	if (pm->recording_sprites) {
+		//A recording thread claimed the stage while we waited for the previous update to drain
+		tfx__sync_unlock(&pm->update_thread_mutex);
+		return;
+	}
 	pm->manager_work.elapsed_time = step_length;
 	pm->manager_work.step_count = step_count;
 	pm->manager_work.write_step_count = write_step_count;
