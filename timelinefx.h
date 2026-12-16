@@ -214,7 +214,7 @@ typedef struct tfx_instance_s {		//48 bytes
 	tfx_int16x2_t size;						//Width and height scaled by 32767/64: multiply by 64/32767 to unpack, or call tfx_GetSpriteScale
 	tfx_float8x4_t alignment;				//Normalised alignment vector as snorm8 in xyz, and the hue in w as snorm8 where 1 is 180 degrees
 	tfx_int16x2_t intensity_gradient_map;	//Intensity in x and gradient map in y, scaled by 32767/128: multiply by 128/32767 to unpack
-	tfx_float8x4_t curved_alpha_life;		//Sharpness and dissolve amount value for fading the image plus the age of the particle value packed into 3 bit unorms. The w byte holds the lerp offset in baked sprite data
+	tfx_float8x4_t curved_alpha_life;		//Sharpness and dissolve amount value for fading the image plus the age of the particle value packed into 3 byte unorms. The w byte holds 1 - opacity on live instances (0 is full opacity) and the lerp offset in baked sprite data
 	tfxU32 indexes;							//GPU property index << 16 | capture flag << 15 | animation frame in the low 13 bits (max 8191), which the shader adds to the emitter's start_frame_index. Bits 13 and 14 are unused. The property index is into tfx_GetGlobalParticlePropertiesBuffer on a stage with global_library_indexes, otherwise into the effect's library
 	tfxU32 captured_index;					//Only meaningful when the capture flag in indexes is set: mask with 0x0FFFFFFF for this instance's index in the previous instance buffer. Bit 30 is which buffer, bit 31 is internal. Without the capture flag the instance is a spawn from this update or a particle that died but still holds its slot, and the reference shaders draw it at zero size that frame
 } tfx_instance_t;
@@ -230,7 +230,7 @@ typedef struct tfx_ribbon_vertex_s {
 typedef struct tfx_gpu_particle_properties_s {
 	tfx_float32x2_t image_handle;			
 	tfxU32 color_ramp_indexes;			//Color ramp layer << 8 | row. The layer is a global layer in tfx_GetGlobalParticlePropertiesBuffer
-	tfxU32 flags;						//Bits 0..1: tfx_billboarding_option, bit 2: tfxGPUParticlePropertyFlags_prealigned_vector
+	tfxU32 flags;						//Bits 0..1: tfx_billboarding_option, bit 2: tfxGPUParticlePropertyFlags_prealigned_vector, bit 3: tfxGPUParticlePropertyFlags_reverse_animation (baked), bits 8..15: camera_fade_near unorm8, bits 16..31: camera_fade_distance fp16
 	tfxU32 start_frame_index;			//First shape frame, an index into tfx_GetGlobalGPUShapes in tfx_GetGlobalParticlePropertiesBuffer
 	float animation_frames;
 	float alpha_threshold;				//Pixels below this alpha are discarded on a layer that writes depth
@@ -598,7 +598,16 @@ typedef enum {
 	tfxGPUParticlePropertyFlags_none                            = 0,
 	tfxGPUParticlePropertyFlags_billboard_mask                  = 0x3,          //tfx_billboarding_option in bits 0..1
 	tfxGPUParticlePropertyFlags_prealigned_vector               = 1 << 2,       //Align to Vector with emission/emitter frame folded into sprite->quaternion
+	tfxGPUParticlePropertyFlags_reverse_animation               = 1 << 3,       //Baked sprite playback only: shape animation plays in reverse
 } tfx_gpu_particle_property_flag_bits;
+
+//Near-camera fade packed into the upper 24 bits of tfx_gpu_particle_properties_t::flags
+#define tfxCAMERA_FADE_NEAR_SHIFT     8
+#define tfxCAMERA_FADE_NEAR_MASK      (0xFFu << tfxCAMERA_FADE_NEAR_SHIFT)
+#define tfxCAMERA_FADE_DISTANCE_SHIFT 16
+#define tfxCAMERA_FADE_DISTANCE_MASK  (0xFFFFu << tfxCAMERA_FADE_DISTANCE_SHIFT)
+#define tfxCAMERA_FADE_MASK           (tfxCAMERA_FADE_NEAR_MASK | tfxCAMERA_FADE_DISTANCE_MASK)
+#define tfxCAMERA_FADE_MAX_DISTANCE   65504.f
 
 //These values must stay the same
 typedef enum {
@@ -978,13 +987,14 @@ typedef struct tfx_gpu_particle_tick_s {	//64 bytes
 	float acceleration_scale_variation;
 	tfxU32 force_offset;					//Row of this tick's first emitter force in the same array as the ticks, see tfx_gpu_particle_frame_t force_rows
 	tfxU32 force_count;						//[15:0] emitter force rows, [31:16] shared stage global force rows (a fluctuating vortex counts twice)
-	tfxU32 flags;							//[0] tfxGPUParticleTickFlags_generated, [7:1] reserved, [31:8] shared stage global force row offset in ticks
+	tfxU32 flags;							//[0] tfxGPUParticleTickFlags_generated, [1] tfxGPUParticleTickFlags_wrap_box, [7:2] reserved, [31:8] shared stage global force row offset in ticks
 	float location_age_offset;				//Milliseconds the ticks after this one in the fetch added to an unpaused location's age
 } tfx_gpu_particle_tick_t;
 
 typedef enum {
 	tfxGPUParticleTickFlags_none = 0,
 	tfxGPUParticleTickFlags_generated = 1 << 0,							//upload_offset is the row of this tick's tfx_gpu_spawn_block_t in the same array as the ticks, not spawn rows
+	tfxGPUParticleTickFlags_wrap_box = 1 << 1,							//One wrap-box row sits at force_offset + emitter_force_count (not counted in force_count)
 } tfx_gpu_particle_tick_flag_bits;
 
 typedef tfxU32 tfxGPUParticleTickFlags;			//tfx_gpu_particle_tick_flag_bits
@@ -1067,6 +1077,7 @@ typedef enum {
 	tfxGPUParticleDispatchFlags_location_forces_rotation = 1 << 24,		//Those locations can have a rotation
 	tfxGPUParticleDispatchFlags_hue = 1 << 25,							//The emitter has a hue graph or an effect hue, so the kernel samples it
 	tfxGPUParticleDispatchFlags_prealign_vector = 1 << 26,				//Fold the emitter-local alignment frame into the instance quaternion
+	tfxGPUParticleDispatchFlags_wrap_to_area = 1 << 27,					//Non-relative Area emitter wraps particles toroidally around its box
 } tfx_gpu_particle_dispatch_flag_bits;
 
 #define tfxGPU_NOISE_ALGORITHM_SHIFT 19
@@ -1076,6 +1087,7 @@ typedef tfxU32 tfxGPUParticleDispatchFlags;      //tfx_gpu_particle_dispatch_fla
 typedef enum {
 	tfxGPUParticleFlags_none = 0,
 	tfxGPUParticleFlags_remove = 1 << 0,								//Expired, drawn with zero size until the ring head passes it
+	tfxGPUParticleFlags_skip_capture = 1 << 1,							//Suppresses interpolation on the next instance write (for wraps and teleports), then clears itself
 } tfx_gpu_particle_flag_bits;
 
 //Bits 16 to 31 of a GPU particle's flags belong to the host's kernel hooks. The library zeroes them at spawn and never reads them
@@ -2969,7 +2981,9 @@ entry point in a Slang file of your own. Shaders/readme.md has a worked example 
      once the particle has moved, before its instance is written. hot.position is in the ring's space: build the
      transform with context.ring_transform(cold) and use to_world/to_ring, and direction_to_world/direction_to_ring
      for velocities, forces and normals. Set tfx_particle_remove in hot.flags to kill a particle. It keeps its slot,
-     drawn with no size, until its batch expires, and neither method runs for it again.
+     drawn with no size, until its batch expires, and neither method runs for it again. Set tfx_particle_skip_capture
+     in hot.flags after teleporting or wrapping a particle to suppress interpolation on its next instance write; the
+     kernel clears it automatically after writing.
      To place the particles of User emitters yourself, also declare a struct that implements ITfxParticleSpawn.
      after_spawn gets each particle the kernel builds as a Point at its location, to change as you like, usually its
      position. context.user_data is the location's tfx_SetSpawnLocationUserData. Positions are world space, or local to
@@ -2977,7 +2991,8 @@ entry point in a Slang file of your own. Shaders/readme.md has a worked example 
      tfx_SetStageSpawnCallback instead, so register one too for the same look everywhere.
      To change how particles are drawn, declare a struct that implements ITfxParticleWrite. before_write gets each live
      particle's tfx_particle_draw on the last tick of the fetch, after its world transform and before it's packed:
-     world position, stretch, rotation, alignment, size, intensity, color ramp position, alpha and image frame.
+     world position, stretch, rotation, alignment, size, intensity, color ramp position, alpha, hue, opacity,
+     skip_capture and image frame.
      Per particle state for your hooks: bits 16 to 31 of hot.flags (tfxGPU_PARTICLE_USER_FLAGS_MASK) are yours, zero at
      spawn and kept every tick, and cold.user_value holds the spawn location's tfx_SetSpawnLocationUserData. after_spawn
      can set both on the spawns the kernel generates (spawn.user_flags, spawn.user_value).
@@ -5446,8 +5461,9 @@ added after the call, while shared property structs and paths are mutated in pla
 on the next tick. Never call while a stage running effects from this template is updating; call before tfx_UpdateStage or
 after tfx_CompleteStageWork.
 Setting a GPU particle property ("billboard_option", "alpha_threshold", "lighting_roundness", "lighting_wrap",
-"image_handle_x", "image_handle_y") unshares the emitter's GPU property entry and bumps tfx_GetParticlePropertiesVersion;
-setting "color_interpolation_mode" also unshares and replots its color ramp and bumps tfx_GetColorRampsVersion.
+"camera_fade_distance", "camera_fade_near", "image_handle_x", "image_handle_y") unshares the emitter's GPU property entry
+and bumps tfx_GetParticlePropertiesVersion; setting "color_interpolation_mode" also unshares and replots its color ramp
+and bumps tfx_GetColorRampsVersion.
 Integer properties (tfxSInt and tfxUInt) accept either tfxSInt or tfxUInt values when in range.
 Read-only, editor-only and structural properties ("name", "version", "hidden", "image_hash", "image_end_frame", "spawn_map_*",
 "paired_emitter_hash", "path_node_count", "run_on_gpu", "emission_type", "static_ribbon", "preview_*" and "sprite_data_*") are

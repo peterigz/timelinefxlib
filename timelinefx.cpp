@@ -5435,6 +5435,7 @@ typedef enum {
 	tfxCustomProperty_sprite_data_flags,
 	tfxCustomProperty_preview_camera_isometric_scale,
 	tfxCustomProperty_spawn_rate_over_distance,
+	tfxCustomProperty_camera_fade_distance,
 } tfx_custom_property;
 
 typedef enum {
@@ -5564,6 +5565,7 @@ static const tfx_property_descriptor_t tfx__property_descriptors[] = {
 	TFX_PROPERTY_FLAG("use_path_as_trajectory", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, state_properties.property_flags, tfxEmitterPropertyFlags_use_path_as_trajectory, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template | tfxPropertyFlag_gpu_unsupported | tfxPropertyFlag_on_emitter, nullptr),
 	TFX_PROPERTY_FLAG("orient_to_camera", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, state_properties.property_flags, tfxEmitterPropertyFlags_orient_to_camera, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template | tfxPropertyFlag_on_emitter_or_ribbon, nullptr),
 	TFX_PROPERTY_FLAG("enable_global_forces", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, state_properties.property_flags, tfxEmitterPropertyFlags_enable_global_forces, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template | tfxPropertyFlag_on_emitter, nullptr),
+	TFX_PROPERTY_FLAG("wrap_to_area", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, state_properties.property_flags, tfxEmitterPropertyFlags_wrap_to_area, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template | tfxPropertyFlag_on_emitter, nullptr),
 
 	//Ribbon flags
 	TFX_PROPERTY_CUSTOM("static_ribbon", tfxBool, tfxPropertyOwner_descriptor, tfxCustomProperty_static_ribbon, offsetof(tfx_effect_descriptor_t, ribbon_flags), tfxRibbonPropertyFlags_static, 0, tfxPropertyFlag_on_ribbon, nullptr),
@@ -5617,6 +5619,7 @@ static const tfx_property_descriptor_t tfx__property_descriptors[] = {
 	TFX_PROPERTY_FIELD("spawn_impulse_variation", tfxFloat, tfxPropertyOwner_emitter, tfx_particle_emitter_properties_t, spawn_impulse_variation, 0, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template),
 	TFX_PROPERTY_FIELD("spawn_distance_spacing", tfxFloat, tfxPropertyOwner_emitter, tfx_particle_emitter_properties_t, spawn_distance_spacing, 0, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template | tfxPropertyFlag_clamp_min_zero),
 	TFX_PROPERTY_FIELD("spawn_distance_max_rate", tfxFloat, tfxPropertyOwner_emitter, tfx_particle_emitter_properties_t, spawn_distance_max_rate, 0, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template | tfxPropertyFlag_clamp_min_zero),
+	TFX_PROPERTY_FIELD("wrap_fade", tfxFloat, tfxPropertyOwner_emitter, tfx_particle_emitter_properties_t, wrap_fade, 0, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template | tfxPropertyFlag_clamp_zero_to_one),
 	TFX_PROPERTY_FIELD("drag_variation", tfxFloat, tfxPropertyOwner_emitter, tfx_particle_emitter_properties_t, drag_variation, 0, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template | tfxPropertyFlag_clamp_min_zero_template),
 	TFX_PROPERTY_FIELD("emission_jitter", tfxFloat, tfxPropertyOwner_emitter, tfx_particle_emitter_properties_t, emission_steps.jitter, 0, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template | tfxPropertyFlag_clamp_zero_to_one),
 	TFX_PROPERTY_FIELD("roll_jitter", tfxFloat, tfxPropertyOwner_emitter, tfx_particle_emitter_properties_t, roll_steps.jitter, 0, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template | tfxPropertyFlag_clamp_zero_to_one),
@@ -5632,6 +5635,8 @@ static const tfx_property_descriptor_t tfx__property_descriptors[] = {
 	TFX_PROPERTY_FIELD("alpha_threshold", tfxFloat, tfxPropertyOwner_gpu, tfx_gpu_particle_properties_t, alpha_threshold, 0, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template | tfxPropertyFlag_gpu_unshare | tfxPropertyFlag_clamp_zero_to_one),
 	TFX_PROPERTY_LIGHTING("lighting_roundness", tfxPropertyOwner_gpu, tfx_gpu_particle_properties_t, lighting, tfxLIGHTING_ROUNDNESS_SHIFT, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template | tfxPropertyFlag_gpu_unshare),
 	TFX_PROPERTY_LIGHTING("lighting_wrap", tfxPropertyOwner_gpu, tfx_gpu_particle_properties_t, lighting, tfxLIGHTING_WRAP_SHIFT, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template | tfxPropertyFlag_gpu_unshare),
+	TFX_PROPERTY_CUSTOM("camera_fade_distance", tfxFloat, tfxPropertyOwner_gpu, tfxCustomProperty_camera_fade_distance, offsetof(tfx_gpu_particle_properties_t, flags), 0, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template | tfxPropertyFlag_gpu_unshare, nullptr),
+	TFX_PROPERTY_LIGHTING("camera_fade_near", tfxPropertyOwner_gpu, tfx_gpu_particle_properties_t, flags, tfxCAMERA_FADE_NEAR_SHIFT, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template | tfxPropertyFlag_gpu_unshare),
 	TFX_PROPERTY_FIELD("image_handle_x", tfxFloat, tfxPropertyOwner_gpu, tfx_gpu_particle_properties_t, image_handle.x, 0, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template | tfxPropertyFlag_gpu_unshare),
 	TFX_PROPERTY_FIELD("image_handle_y", tfxFloat, tfxPropertyOwner_gpu, tfx_gpu_particle_properties_t, image_handle.y, 0, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template | tfxPropertyFlag_gpu_unshare),
 
@@ -5749,7 +5754,7 @@ static const tfx_property_descriptor_t tfx__property_descriptors[] = {
 #undef TFX_PROPERTY_CUSTOM
 
 static const tfxU32 tfx__property_descriptor_count = (tfxU32)(sizeof(tfx__property_descriptors) / sizeof(tfx__property_descriptors[0]));
-static_assert(tfx__property_descriptor_count == 215, "Expected 215 descriptor properties");
+static_assert(tfx__property_descriptor_count == 219, "Expected 219 descriptor properties");
 static_assert(sizeof(int) == sizeof(tfxU32), "Property table reads 32-bit int and uint fields interchangeably");
 static_assert(sizeof(tfx_color_interpolation_mode) == sizeof(int), "Enum size must match int");
 static_assert(sizeof(tfx_emission_type) == sizeof(int), "Enum size must match int");
@@ -6493,6 +6498,12 @@ tfxINTERNAL bool tfx__read_descriptor_property(tfx_effect_descriptor effect, con
 				out_value->uint_value = bits & 0x3u;
 				return true;
 			}
+			case tfxCustomProperty_camera_fade_distance: {
+				tfxU32 bits;
+				memcpy(&bits, field, sizeof(bits));
+				out_value->float_value = tfx__camera_fade_distance(bits);
+				return true;
+			}
 			case tfxCustomProperty_ribbon_normal: {
 				tfxU32 bits;
 				memcpy(&bits, field, sizeof(bits));
@@ -6776,6 +6787,11 @@ tfxINTERNAL void tfx__write_property_field(tfx_effect_descriptor effect, const t
 				}
 				tfx_gpu_particle_properties_t *gpu = (tfx_gpu_particle_properties_t *)base;
 				gpu->flags = (gpu->flags & ~0x3u) | (option & 0x3u);
+				break;
+			}
+			case tfxCustomProperty_camera_fade_distance: {
+				tfx_gpu_particle_properties_t *gpu = (tfx_gpu_particle_properties_t *)base;
+				gpu->flags = tfx__set_camera_fade_distance(gpu->flags, value->float_value);
 				break;
 			}
 			case tfxCustomProperty_ribbon_normal: {
@@ -10355,7 +10371,9 @@ void tfx__add_effect_emitter_properties(tfx_animation_manager animation_manager,
 	TFX_ASSERT_HANDLE(animation_manager);		//Not a valid animation manager handle!
 	if (effect->type == tfxEmitterType) {
 		tfx_gpu_particle_properties_t properties = effect->library->particle_gpu_properties[effect->state_properties.gpu_property_index];
-		properties.flags |= effect->state_properties.property_flags;
+		if (effect->state_properties.shared_flags & tfxSharedEmitterPropertyFlags_reverse_animation) {
+			properties.flags |= tfxGPUParticlePropertyFlags_reverse_animation;
+		}
 		tfx__resolve_animation_shape_info(animation_manager, effect, &properties.animation_frames, &properties.start_frame_index, has_animated_shape);
 		tfxU32 index = animation_manager->emitter_properties.current_size;
 		emitter_property_map[effect->state_properties.property_index] = index;
@@ -12557,6 +12575,9 @@ void tfx__update_emitter_control_profile(tfx_effect_descriptor emitter) {
 	}
 	if (emitter->state_properties.property_flags & tfxEmitterPropertyFlags_use_path_as_trajectory && (shared_properties->emission_type == tfxPath || shared_properties->emission_type == tfxLine)) {
 		emitter->state_properties.control_profile |= tfxEmitterControlProfile_trajectory;
+	}
+	if ((emitter->state_properties.property_flags & tfxEmitterPropertyFlags_wrap_to_area) && shared_properties->emission_type == tfxArea && !(emitter->state_properties.shared_flags & tfxSharedEmitterPropertyFlags_relative_position)) {
+		emitter->state_properties.control_profile |= tfxEmitterControlProfile_wrap_to_area;
 	}
 	bool spin_3d = (gpu_properties->flags & 0x3) == tfxBillboarding_free_align || ((gpu_properties->flags & 0x3) == tfxBillboarding_align_to_vector);
 	if (spin_3d) {
@@ -14790,6 +14811,148 @@ tfxINTERNAL void tfx__control_particle_line_behaviour(tfx_control_work_entry_t *
 	}
 }
 
+//Resolves the world-axis-aligned toroidal wrap box shared by CPU wrap, CPU wrap fade, and GPU wrap row packing.
+//For user-spawn-location emitters, out_offset is added to each live location's position; otherwise out_offset is the full box center.
+tfxINTERNAL inline void tfx__resolve_wrap_box(const tfx_stage_t &stage, const tfx_particle_emitter_state_t &emitter, float overall_scale, tfx_vec3_t *out_offset, tfx_vec3_t *out_size, tfx_vec3_t *out_half_size, tfx_vec3_t *out_inv_size, tfx_vec3_t *out_inv_half_size, tfxU32 *out_active_axes) {
+	const tfx_vec3_t size = emitter.emitter_size * overall_scale;
+	const tfx_vec3_t half_size = size * 0.5f;
+	tfx_vec3_t inv_size = { 0.f, 0.f, 0.f };
+	tfx_vec3_t inv_half_size = { 0.f, 0.f, 0.f };
+	tfxU32 active_axes = 0u;
+	if (size.x > 1e-5f) {
+		active_axes |= 1u << 0;
+		inv_size.x = 1.f / size.x;
+		inv_half_size.x = 1.f / half_size.x;
+	}
+	if (size.y > 1e-5f) {
+		active_axes |= 1u << 1;
+		inv_size.y = 1.f / size.y;
+		inv_half_size.y = 1.f / half_size.y;
+	}
+	if (size.z > 1e-5f) {
+		active_axes |= 1u << 2;
+		inv_size.z = 1.f / size.z;
+		inv_half_size.z = 1.f / half_size.z;
+	}
+	tfx_quaternion_t rotation = emitter.rotation;
+	const tfx_vec3_t handle_world = tfx__rotate_vector_quaternion(&rotation, emitter.handle) * overall_scale;
+	const tfx_effect_state_t &effect = stage.effects[emitter.parent_index];
+	const bool at_locations = (effect.state_flags & tfxEffectStateFlags_user_spawn_locations) != 0 && effect.user_spawn_locations != nullptr;
+	const tfx_vec3_t offset = (at_locations ? emitter.user_spawn_offset : emitter.world_position) + handle_world;
+
+	*out_offset = offset;
+	*out_size = size;
+	*out_half_size = half_size;
+	*out_inv_size = inv_size;
+	*out_inv_half_size = inv_half_size;
+	*out_active_axes = active_axes;
+}
+
+//Wraps non-relative Area particles toroidally onto the opposite face of the world-axis-aligned emitter box and
+//flags wrapped lanes with tfxParticleFlags_capture_after_transform so the next instance write does not streak across the box.
+tfxINTERNAL void tfx__control_particle_wrap(tfx_control_work_entry_t *work_entry) {
+	tfxPROFILE;
+	if (work_entry->start_index == work_entry->wide_end_index) {
+		return;
+	}
+	tfx_stage_t &stage = *work_entry->pm;
+	tfx_particle_emitter_state_t &emitter = stage.emitters[work_entry->emitter_index];
+
+	tfx_vec3_t offset, size, half_size, inv_size, inv_half_size;
+	tfxU32 active_axes = 0u;
+	tfx__resolve_wrap_box(stage, emitter, work_entry->overall_scale, &offset, &size, &half_size, &inv_size, &inv_half_size, &active_axes);
+	if (active_axes == 0u) {
+		return;
+	}
+
+	const tfx_effect_state_t &effect = stage.effects[emitter.parent_index];
+	const tfx_user_spawn_locations_t *location_list = (effect.state_flags & tfxEffectStateFlags_user_spawn_locations) ? effect.user_spawn_locations : nullptr;
+
+	const tfxWideFloat offset_x = tfxWideSetSingle(offset.x);
+	const tfxWideFloat offset_y = tfxWideSetSingle(offset.y);
+	const tfxWideFloat offset_z = tfxWideSetSingle(offset.z);
+	const tfxWideFloat size_x = tfxWideSetSingle(size.x);
+	const tfxWideFloat size_y = tfxWideSetSingle(size.y);
+	const tfxWideFloat size_z = tfxWideSetSingle(size.z);
+	const tfxWideFloat half_x = tfxWideSetSingle(half_size.x);
+	const tfxWideFloat half_y = tfxWideSetSingle(half_size.y);
+	const tfxWideFloat half_z = tfxWideSetSingle(half_size.z);
+	const tfxWideFloat inv_size_x = tfxWideSetSingle(inv_size.x);
+	const tfxWideFloat inv_size_y = tfxWideSetSingle(inv_size.y);
+	const tfxWideFloat inv_size_z = tfxWideSetSingle(inv_size.z);
+	const tfxWideFloat half = tfxWIDEHALF.m;
+	const tfxWideFloat neg_half = tfxWideSetSingle(-0.5f);
+	const tfxWideInt capture_flag = tfxWideSetSinglei(tfxParticleFlags_capture_after_transform);
+
+	tfx_particle_soa_t &bank = stage.particle_arrays[emitter.particles_index];
+	tfx_soa_buffer_t *particle_buffer = &stage.particle_array_buffers[emitter.particles_index];
+	const tfxU32 capacity = particle_buffer->capacity;
+	tfxU32 index = tfx__get_circular_index(particle_buffer, work_entry->start_index) & ~(tfxDataWidth - 1u);
+	for (tfxU32 i = work_entry->start_index; i != work_entry->wide_end_index; i += tfxDataWidth) {
+		tfxWideFloat center_x = offset_x;
+		tfxWideFloat center_y = offset_y;
+		tfxWideFloat center_z = offset_z;
+		tfxWideFloat alive_mask = tfxWideCast(tfxWideSetSinglei(-1));
+		if (location_list) {
+			tfx_gathered_locations_t gathered;
+			if (!tfx__wide_gather_spawn_locations<false>(location_list, &bank.spawn_location[index], true, false, false, gathered)) {
+				index += tfxDataWidth;
+				if (index >= capacity) {
+					index = 0;
+				}
+				continue;
+			}
+			center_x = tfxWideAdd(gathered.position_x, offset_x);
+			center_y = tfxWideAdd(gathered.position_y, offset_y);
+			center_z = tfxWideAdd(gathered.position_z, offset_z);
+			alive_mask = gathered.alive_mask;
+		}
+
+		tfxWideFloat wrapped = tfxWideSetZero;
+		if (active_axes & (1u << 0)) {
+			tfxWideFloat position = tfxWideLoad(&bank.position_x[index]);
+			tfxWideFloat shift = tfxWideFloor(tfxWideMul(tfxWideAdd(tfxWideSub(position, center_x), half_x), inv_size_x));
+			if (location_list) {
+				shift = tfxWideAnd(shift, alive_mask);
+			}
+			position = tfxWideSub(position, tfxWideMul(shift, size_x));
+			tfxWideStore(&bank.position_x[index], position);
+			wrapped = tfxWideOr(wrapped, tfxWideOr(tfxWideLess(half, shift), tfxWideLess(shift, neg_half)));
+		}
+		if (active_axes & (1u << 1)) {
+			tfxWideFloat position = tfxWideLoad(&bank.position_y[index]);
+			tfxWideFloat shift = tfxWideFloor(tfxWideMul(tfxWideAdd(tfxWideSub(position, center_y), half_y), inv_size_y));
+			if (location_list) {
+				shift = tfxWideAnd(shift, alive_mask);
+			}
+			position = tfxWideSub(position, tfxWideMul(shift, size_y));
+			tfxWideStore(&bank.position_y[index], position);
+			wrapped = tfxWideOr(wrapped, tfxWideOr(tfxWideLess(half, shift), tfxWideLess(shift, neg_half)));
+		}
+		if (active_axes & (1u << 2)) {
+			tfxWideFloat position = tfxWideLoad(&bank.position_z[index]);
+			tfxWideFloat shift = tfxWideFloor(tfxWideMul(tfxWideAdd(tfxWideSub(position, center_z), half_z), inv_size_z));
+			if (location_list) {
+				shift = tfxWideAnd(shift, alive_mask);
+			}
+			position = tfxWideSub(position, tfxWideMul(shift, size_z));
+			tfxWideStore(&bank.position_z[index], position);
+			wrapped = tfxWideOr(wrapped, tfxWideOr(tfxWideLess(half, shift), tfxWideLess(shift, neg_half)));
+		}
+
+		if (tfxWideMoveMask(wrapped) != 0) {
+			tfxWideInt flags = tfxWideLoadi((tfxWideIntLoader *)&bank.flags_single_loop_count[index]);
+			flags = tfxWideOri(flags, tfxWideAndi(capture_flag, tfxWideCasti(wrapped)));
+			tfxWideStorei((tfxWideIntLoader *)&bank.flags_single_loop_count[index], flags);
+		}
+
+		index += tfxDataWidth;
+		if (index >= capacity) {
+			index = 0;
+		}
+	}
+}
+
 //--------------------------------------------------------------------------------------------------
 //The fused instance pass. transform, spin, size, color, hide and image_frame used to be six separate
 //loops over the particle bank, each writing one field of the 48 byte tfx_instance_t. Past L2 that meant
@@ -14972,9 +15135,20 @@ typedef struct tfx_instance_pass_s {
 	tfxWideFloat effect_hue;
 	tfxWideInt effect_hue_bits;
 	bool has_hue_graph;
+
+	//----Wrap edge fade. Last so passes without wrap fade keep their offsets
+	const tfx_user_spawn_locations_t *wrap_user_spawn_locations;
+	tfxWideFloat wrap_offset_x;
+	tfxWideFloat wrap_offset_y;
+	tfxWideFloat wrap_offset_z;
+	tfxWideFloat wrap_inv_half_x;
+	tfxWideFloat wrap_inv_half_y;
+	tfxWideFloat wrap_inv_half_z;
+	tfxWideFloat wrap_inv_fade;
+	tfxU32 wrap_active_axes;
 } tfx_instance_pass_t;
 
-tfxINTERNAL void tfx__setup_instance_pass(tfx_control_work_entry_t *work_entry, tfx_instance_pass_t *pass, bool has_hue_graph) {
+tfxINTERNAL void tfx__setup_instance_pass(tfx_control_work_entry_t *work_entry, tfx_instance_pass_t *pass, bool has_hue_graph, bool has_wrap_fade) {
 	tfx_stage_t &pm = *work_entry->pm;
 	tfx_particle_emitter_state_t &emitter = pm.emitters[work_entry->emitter_index];
 	tfx_library library = emitter.library;
@@ -15105,6 +15279,24 @@ tfxINTERNAL void tfx__setup_instance_pass(tfx_control_work_entry_t *work_entry, 
 		pass->hue_sampler = tfx__make_wide_graph_sampler(work_entry->graphs, tfxEmitter_overtime_hue_index);
 	} else if (work_entry->effect_hue != 0.f) {
 		pass->effect_hue_bits = tfx__wide_pack_hue8(tfxWideSetSingle(work_entry->effect_hue));
+	}
+
+	//----Wrap edge fade
+	if (has_wrap_fade) {
+		tfx_vec3_t wrap_offset, wrap_size, wrap_half_size, wrap_inv_size, wrap_inv_half_size;
+		tfx__resolve_wrap_box(pm, emitter, work_entry->overall_scale, &wrap_offset, &wrap_size, &wrap_half_size, &wrap_inv_size, &wrap_inv_half_size, &pass->wrap_active_axes);
+		const tfx_effect_state_t &effect = pm.effects[emitter.parent_index];
+		pass->wrap_user_spawn_locations = (effect.state_flags & tfxEffectStateFlags_user_spawn_locations) ? effect.user_spawn_locations : nullptr;
+		pass->wrap_offset_x = tfxWideSetSingle(wrap_offset.x);
+		pass->wrap_offset_y = tfxWideSetSingle(wrap_offset.y);
+		pass->wrap_offset_z = tfxWideSetSingle(wrap_offset.z);
+		pass->wrap_inv_half_x = tfxWideSetSingle(wrap_inv_half_size.x);
+		pass->wrap_inv_half_y = tfxWideSetSingle(wrap_inv_half_size.y);
+		pass->wrap_inv_half_z = tfxWideSetSingle(wrap_inv_half_size.z);
+		pass->wrap_inv_fade = tfxWideSetSingle(work_entry->properties->wrap_fade > 0.f ? 1.f / work_entry->properties->wrap_fade : 0.f);
+	} else {
+		pass->wrap_user_spawn_locations = nullptr;
+		pass->wrap_active_axes = 0u;
 	}
 
 	//----Image frame
@@ -15535,6 +15727,57 @@ tfxINTERNAL tfxFORCE_INLINE void tfx__block_particle_hue(const tfx_instance_pass
 	}
 }
 
+//Packs 1 - wrap_fade into byte 3 of packed_curved_alpha_life, which tfx__block_particle_color left at 0.
+//Only instantiated when wrap_to_area is active with wrap_fade > 0; forced inline so block positions stay in registers.
+tfxINTERNAL tfxFORCE_INLINE void tfx__block_particle_wrap_fade(const tfx_instance_pass_t *pass, tfxU32 index, tfx_instance_block_t *block) {
+	if (pass->wrap_active_axes == 0u) {
+		return;
+	}
+	tfxWideFloat center_x = pass->wrap_offset_x;
+	tfxWideFloat center_y = pass->wrap_offset_y;
+	tfxWideFloat center_z = pass->wrap_offset_z;
+	tfxWideFloat alive_mask = tfxWideCast(tfxWideSetSinglei(-1));
+	if (pass->wrap_user_spawn_locations) {
+		tfx_gathered_locations_t gathered;
+		if (!tfx__wide_gather_spawn_locations<false>(pass->wrap_user_spawn_locations, &pass->bank->spawn_location[index], true, false, false, gathered)) {
+			return;
+		}
+		center_x = tfxWideAdd(gathered.position_x, pass->wrap_offset_x);
+		center_y = tfxWideAdd(gathered.position_y, pass->wrap_offset_y);
+		center_z = tfxWideAdd(gathered.position_z, pass->wrap_offset_z);
+		alive_mask = gathered.alive_mask;
+	}
+
+	const tfxWideFloat zero = tfxWideSetZero;
+	const tfxWideFloat one = tfxWIDEONE.m;
+	tfxWideFloat max_norm = zero;
+	if (pass->wrap_active_axes & (1u << 0)) {
+		const tfxWideFloat rel = tfxWideSub(block->position_x.m, center_x);
+		const tfxWideFloat abs_rel = tfxWideMax(rel, tfxWideSub(zero, rel));
+		max_norm = tfxWideMax(max_norm, tfxWideMul(abs_rel, pass->wrap_inv_half_x));
+	}
+	if (pass->wrap_active_axes & (1u << 1)) {
+		const tfxWideFloat rel = tfxWideSub(block->position_y.m, center_y);
+		const tfxWideFloat abs_rel = tfxWideMax(rel, tfxWideSub(zero, rel));
+		max_norm = tfxWideMax(max_norm, tfxWideMul(abs_rel, pass->wrap_inv_half_y));
+	}
+	if (pass->wrap_active_axes & (1u << 2)) {
+		const tfxWideFloat rel = tfxWideSub(block->position_z.m, center_z);
+		const tfxWideFloat abs_rel = tfxWideMax(rel, tfxWideSub(zero, rel));
+		max_norm = tfxWideMax(max_norm, tfxWideMul(abs_rel, pass->wrap_inv_half_z));
+	}
+
+	tfxWideFloat t = tfxWideMul(tfxWideSub(one, max_norm), pass->wrap_inv_fade);
+	t = tfxWideMin(one, tfxWideMax(zero, t));
+	tfxWideFloat fade = tfxWideMul(tfxWideMul(t, t), tfxWideSub(tfxWideSetSingle(3.f), tfxWideMul(tfxWideSetSingle(2.f), t)));
+	if (pass->wrap_user_spawn_locations) {
+		fade = tfxWideBlendv(one, fade, alive_mask);
+	}
+	const tfxWideFloat inv_opacity = tfxWideSub(one, fade);
+	const tfxWideInt inv_byte = tfxWideAndi(tfxWideConverti(tfxWideAdd(tfxWideMul(inv_opacity, tfxWideSetSingle(255.f)), tfxWIDEHALF.m)), tfxWideSetSinglei(0xFF));
+	block->packed_curved_alpha_life.m = tfxWideOri(block->packed_curved_alpha_life.m, tfxWideShiftLeft(inv_byte, 24));
+}
+
 //Advances the animation frame in the bank and builds the packed image index. Also snapshots the capture
 //flags, which the write helpers turn into the sprite's capture bit and captured_index. Forced inline to keep image_indexes in registers.
 tfxINTERNAL tfxFORCE_INLINE void tfx__block_particle_image_frame(const tfx_instance_pass_t *pass, tfxU32 index, tfx_instance_block_t *block, const tfx_instance_location_block_t *location_block) {
@@ -15675,14 +15918,14 @@ tfxINTERNAL tfxFORCE_INLINE void tfx__write_instance_block_unordered_wide(const 
 //flags_single_loop_count before the write helpers clear tfxParticleFlags_capture_after_transform, and the
 //image frame block reads image_frame before storing the advanced frame back. Everything else each block
 //touches is local to that block, so no cross-block hazard exists.
-//Instantiated with and without hue, so the emitters without any keep the loop they had before hue existed
-template<bool has_hue>
+//Instantiated with and without hue and wrap fade, so emitters without either keep the loop they had before
+template<bool has_hue, bool has_wrap_fade>
 tfxINTERNAL void tfx__particle_instance_blocks(tfx_control_work_entry_t *work_entry, bool has_hue_graph) {
 	if (work_entry->start_index == work_entry->wide_end_index) {
 		return;
 	}
 	tfx_instance_pass_t pass;
-	tfx__setup_instance_pass(work_entry, &pass, has_hue_graph);
+	tfx__setup_instance_pass(work_entry, &pass, has_hue_graph, has_wrap_fade);
 
 	tfx_particle_soa_t &bank = *pass.bank;
 	tfx_soa_buffer_t *particle_buffer = &pass.pm->particle_array_buffers[pass.emitter->particles_index];
@@ -15702,6 +15945,9 @@ tfxINTERNAL void tfx__particle_instance_blocks(tfx_control_work_entry_t *work_en
 		tfx__block_particle_spin(&pass, index, life, &block, &location_block);
 		tfx__block_particle_size(&pass, index, life, &block, &location_block);
 		tfx__block_particle_color(&pass, index, life, &block);
+		if (has_wrap_fade) {
+			tfx__block_particle_wrap_fade(&pass, index, &block);
+		}
 		if (has_hue) {
 			tfx__block_particle_hue(&pass, life, &block);
 		}
@@ -15732,11 +15978,20 @@ tfxINTERNAL void tfx__particle_instance_blocks(tfx_control_work_entry_t *work_en
 void tfx__control_particle_instances(tfx_work_queue_t *queue, void *data) {
 	tfxPROFILE;
 	tfx_control_work_entry_t *work_entry = static_cast<tfx_control_work_entry_t *>(data);
+	const tfx_particle_emitter_state_t &emitter = work_entry->pm->emitters[work_entry->emitter_index];
 	const bool has_hue_graph = !tfx__graph_is_zero(&work_entry->graphs->graphs[tfxEmitter_overtime_hue_index]);
-	if (work_entry->effect_hue != 0.f || has_hue_graph) {
-		tfx__particle_instance_blocks<true>(work_entry, has_hue_graph);
+	const bool has_hue = work_entry->effect_hue != 0.f || has_hue_graph;
+	const bool has_wrap_fade = (emitter.state_properties.control_profile & tfxEmitterControlProfile_wrap_to_area) != 0 && work_entry->properties->wrap_fade > 0.f;
+	if (has_hue) {
+		if (has_wrap_fade) {
+			tfx__particle_instance_blocks<true, true>(work_entry, has_hue_graph);
+		} else {
+			tfx__particle_instance_blocks<true, false>(work_entry, has_hue_graph);
+		}
+	} else if (has_wrap_fade) {
+		tfx__particle_instance_blocks<false, true>(work_entry, false);
 	} else {
-		tfx__particle_instance_blocks<false>(work_entry, false);
+		tfx__particle_instance_blocks<false, false>(work_entry, false);
 	}
 }
 
@@ -23515,6 +23770,37 @@ tfxINTERNAL void tfx__pack_gpu_global_force_rows(tfx_stage stage, tfxU32 *out_of
 	*out_count = stage->gpu_force_rows.current_size - *out_offset;
 }
 
+//Appends one wrap-box row at tick->force_offset + emitter_force_count without incrementing tick->force_count.
+//type_flags holds active_axes in bits 0..2 plus tfxGPUForceFlags_at_location when offset is relative to each live spawn location.
+tfxINTERNAL void tfx__pack_gpu_wrap_row(tfx_stage stage, const tfx_particle_emitter_state_t &emitter, const tfx_particle_emitter_properties_t *properties, float overall_scale, tfx_gpu_particle_tick_t *tick) {
+	tfx_vec3_t offset, size, half_size, inv_size, inv_half_size;
+	tfxU32 active_axes = 0u;
+	tfx__resolve_wrap_box(*stage, emitter, overall_scale, &offset, &size, &half_size, &inv_size, &inv_half_size, &active_axes);
+	if (active_axes == 0u) {
+		return;
+	}
+	const tfx_effect_state_t &effect = stage->effects[emitter.parent_index];
+	const bool at_locations = (effect.state_flags & tfxEffectStateFlags_user_spawn_locations) != 0 && effect.user_spawn_locations != nullptr;
+	tfx_gpu_particle_force_t *row = tfx__push_gpu_force_row(stage);
+	row->type_flags = active_axes | (at_locations ? tfxGPUForceFlags_at_location : 0u);
+	row->strength = properties->wrap_fade > 0.f ? 1.f / properties->wrap_fade : 0.f;
+	row->falloff_scale = inv_half_size.x;
+	row->front = inv_half_size.y;
+	row->origin.x = half_size.x;
+	row->origin.y = half_size.y;
+	row->origin.z = half_size.z;
+	row->radial_ratio = inv_half_size.z;
+	row->axis.x = offset.x;
+	row->axis.y = offset.y;
+	row->axis.z = offset.z;
+	row->axial_ratio = 0.f;
+	row->profile.x = inv_size.x;
+	row->profile.y = inv_size.y;
+	row->profile.z = inv_size.z;
+	row->profile.w = properties->wrap_fade;
+	tick->flags |= tfxGPUParticleTickFlags_wrap_box;
+}
+
 //Serial over the rings once spawning has finished: reserves this tick's rows and slots and records the tick. The packing
 //itself runs in parallel afterwards. Normal ticks only, a warming emitter is simulated on the CPU and its ring stays empty.
 void tfx__record_gpu_groups(tfx_stage pm) {
@@ -23614,6 +23900,9 @@ void tfx__record_gpu_groups(tfx_stage pm) {
 		tick.location_age_offset = 0.f;
 		if (emitter.state_properties.control_profile & tfxEmitterControlProfile_forces) {
 			tfx__pack_gpu_force_rows(pm, emitter, properties, &tick);
+		}
+		if (emitter.state_properties.control_profile & tfxEmitterControlProfile_wrap_to_area) {
+			tfx__pack_gpu_wrap_row(pm, emitter, properties, tick.overall_scale, &tick);
 		}
 		if (stage_has_global_forces && tfx__emitter_uses_global_forces(pm->effects[emitter.parent_index], emitter)) {
 			if (!packed_global_forces) {
@@ -23817,6 +24106,7 @@ tfxINTERNAL tfxGPUParticleDispatchFlags tfx__gpu_dispatch_flags(tfx_particle_emi
 	const tfxU32 gpu_flags = emitter.library->particle_gpu_properties[emitter.state_properties.gpu_property_index].flags;
 	flags |= properties->vector_align_type == tfxVectorAlignType_emission && shared_flags & tfxSharedEmitterPropertyFlags_relative_position ? tfxGPUParticleDispatchFlags_align_rotated_emission : 0;
 	flags |= (gpu_flags & tfxGPUParticlePropertyFlags_prealigned_vector) ? tfxGPUParticleDispatchFlags_prealign_vector : 0;
+	flags |= control_profile & tfxEmitterControlProfile_wrap_to_area ? tfxGPUParticleDispatchFlags_wrap_to_area : 0;
 	return flags;
 }
 
@@ -23991,6 +24281,13 @@ bool tfx_GetGPUParticleFrame(tfx_stage pm, tfx_gpu_particle_frame_t *frame) {
 				dispatch.flags |= force_locations->flags & tfxUserSpawnLocationListFlags_has_rotation ? tfxGPUParticleDispatchFlags_location_forces_rotation : 0;
 				dispatch.location_offset = force_locations->gpu_frame_offset;
 				dispatch.location_count = force_locations->locations.current_size;
+			}
+		} else if (dispatch.flags & tfxGPUParticleDispatchFlags_wrap_to_area) {
+			tfx_user_spawn_locations_t *wrap_locations = (effect.state_flags & tfxEffectStateFlags_user_spawn_locations) ? effect.user_spawn_locations : nullptr;
+			if (wrap_locations) {
+				tfx__pack_gpu_spawn_locations(pm, wrap_locations);
+				dispatch.location_offset = wrap_locations->gpu_frame_offset;
+				dispatch.location_count = wrap_locations->locations.current_size;
 			}
 		}
 		dispatch.location_delay = emitter.state_properties.delay_spawning;
@@ -25386,6 +25683,9 @@ void tfx__control_particles(tfx_work_queue_t *queue, void *data) {
 				tfx__control_particle_line_behaviour<true>(work_entry);
 			}
 		}
+		if (emitter.state_properties.control_profile & tfxEmitterControlProfile_wrap_to_area) {
+			tfx__control_particle_wrap(work_entry);
+		}
 		if (!(pm->flags & tfxStageFlags_skip_instance_writes)) {
 			//There's no need to call controll functions in warm up if they don't write back to the particle bank.
 			//Transform, spin, size, color, hide and image frame are all fused into this one pass so that each
@@ -26001,6 +26301,7 @@ void tfx__init_emitter_properties(tfx_particle_emitter_properties_t *properties)
 	properties->end_behaviour = tfx_line_traversal_end_behaviour::tfxLoop;
 	properties->angle_settings = tfxAngleSettingFlags_random_roll | tfxAngleSettingFlags_specify_pitch | tfxAngleSettingFlags_specify_yaw;
 	properties->spawn_distance_max_rate = tfxDEFAULT_SPAWN_DISTANCE_MAX_RATE;
+	properties->wrap_fade = 0.2f;
 	for (int i = 0; i != tfxMAX_FORCES; ++i) {
 		tfx__init_emitter_force(&properties->forces[i]);
 	}

@@ -1767,9 +1767,7 @@ tfxAPI tfxKey tfx_Hash(tfx_hasher_t *hasher, const void *input, tfxU64 length, t
 #endif
 #endif
 
-#if !defined(tfxF16C) && defined(tfxX86)
-//Software float <-> half conversion, used when the compiler hasn't been told that F16C is available.
-//Round to nearest even, matching what _mm_cvtps_ph with _MM_FROUND_TO_NEAREST_INT does.
+//Portable IEEE 754 float <-> half conversion, round to nearest even, matching _mm_cvtps_ph with _MM_FROUND_TO_NEAREST_INT.
 tfxINTERNAL inline tfxU16 tfx__float_to_half_scalar(float value) {
 	union { float f; tfxU32 u; } input;
 	input.f = value;
@@ -1808,7 +1806,30 @@ tfxINTERNAL inline tfxU16 tfx__float_to_half_scalar(float value) {
 	return (tfxU16)(sign | (rounded >> 13));
 }
 
+//Portable IEEE 754 half -> float conversion, exact for finite values including subnormals even under DAZ/FTZ.
+tfxINTERNAL inline float tfx__half_to_float_scalar(tfxU16 half_value) {
+	const tfxU32 sign_bits = ((tfxU32)half_value & 0x8000u) << 16;
+	const tfxU32 exponent = ((tfxU32)half_value >> 10) & 0x1Fu;
+	const tfxU32 mantissa = (tfxU32)half_value & 0x03FFu;
+	union { float f; tfxU32 u; } result;
+	if (exponent == 0u) {
+		if (mantissa == 0u) {
+			result.u = sign_bits;
+			return result.f;
+		}
+		result.f = (float)mantissa * (1.f / 16777216.f);
+		result.u |= sign_bits;
+		return result.f;
+	}
+	if (exponent == 31u) {
+		result.u = sign_bits | 0x7F800000u | (mantissa << 13);
+		return result.f;
+	}
+	result.u = sign_bits | ((exponent + 112u) << 23) | (mantissa << 13);
+	return result.f;
+}
 
+#if !defined(tfxF16C) && defined(tfxX86)
 tfxINTERNAL inline __m128i tfx__cvtps_ph_scalar(__m128 floats) {
 	float unpacked[4];
 	tfxU16 halves[8] = { 0 };
@@ -2788,6 +2809,7 @@ typedef enum {
 	tfxEmitterControlProfile_rotated_line                       = 1 << 15,
 	tfxEmitterControlProfile_value_noise                        = 1 << 16,
 	tfxEmitterControlProfile_forces                             = 1 << 17,
+	tfxEmitterControlProfile_wrap_to_area                       = 1 << 18,
 	tfxEmitterControlProfile_has_simplex_noise_type				= tfxEmitterControlProfile_simplex_noise | tfxEmitterControlProfile_curl_noise | tfxEmitterControlProfile_value_noise,
 	tfxEmitterControlProfile_has_any_noise						= tfxEmitterControlProfile_simplex_noise | tfxEmitterControlProfile_curl_noise | tfxEmitterControlProfile_value_noise | tfxEmitterControlProfile_motion_randomness,
 	tfxEmitterControlProfile_has_rotated_path_or_line			= tfxEmitterControlProfile_rotated_path | tfxEmitterControlProfile_trajectory | tfxEmitterControlProfile_rotated_line,
@@ -2901,6 +2923,7 @@ typedef enum {
 	tfxEmitterPropertyFlags_use_path_as_trajectory				= 1 << 15,		//When using path emission type, all particles will be spawned at the start of the path only and travel along the path. Only available when traverse edge is active
 	tfxEmitterPropertyFlags_orient_to_camera					= 1 << 16,		//Turn the emitter to face the stage camera once when it's created. It does not keep tracking the camera after that
 	tfxEmitterPropertyFlags_enable_global_forces				= 1 << 17,		//Emitter is affected by stage global forces (off by default)
+	tfxEmitterPropertyFlags_wrap_to_area						= 1 << 18,		//Non-relative Area emitters wrap particles toroidally around the area box
 } tfx_particle_emitter_flag_bits;
 
 typedef enum {
@@ -3026,6 +3049,16 @@ tfxINTERNAL inline float tfx__lighting_unorm8(tfxU32 lighting, tfxU32 shift) {
 tfxINTERNAL inline tfxU32 tfx__set_lighting_unorm8(tfxU32 lighting, tfxU32 shift, float value) {
 	const float clamped = value < 0.f ? 0.f : (value > 1.f ? 1.f : value);
 	return (lighting & ~(0xFFu << shift)) | ((tfxU32)(clamped * 255.f + 0.5f) << shift);
+}
+
+tfxINTERNAL inline float tfx__camera_fade_distance(tfxU32 flags) {
+	return tfx__half_to_float_scalar((tfxU16)((flags >> tfxCAMERA_FADE_DISTANCE_SHIFT) & 0xFFFFu));
+}
+
+tfxINTERNAL inline tfxU32 tfx__set_camera_fade_distance(tfxU32 flags, float distance) {
+	const float clamped = !(distance > 0.f) ? 0.f : (distance > tfxCAMERA_FADE_MAX_DISTANCE ? tfxCAMERA_FADE_MAX_DISTANCE : distance);
+	const tfxU32 half_bits = (tfxU32)tfx__float_to_half_scalar(clamped);
+	return (flags & ~tfxCAMERA_FADE_DISTANCE_MASK) | (half_bits << tfxCAMERA_FADE_DISTANCE_SHIFT);
 }
 
 typedef enum {
@@ -5463,6 +5496,8 @@ typedef struct tfx_particle_emitter_properties_s {
 	tfx_angle_steps_t emission_steps;
 	//Steps the random roll range of camera facing particles instead of picking a random angle
 	tfx_angle_steps_t roll_steps;
+	//Fraction of the area half-extent over which wrapped particles fade smoothly to 0 at the box faces (0 disables fade)
+	float wrap_fade;
 	//Maximum of 8 forces per emitter. The list is an unordered set - every force is a velocity field summed
 	//into one accumulator, so entry order cannot change the result and there is no reordering to author.
 	tfx_force_t forces[tfxMAX_FORCES];

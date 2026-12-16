@@ -107,7 +107,7 @@ The two vertex inputs are vertex buffers:
 | Billboards | `tfx_instance_t`, instance rate | 0 `position` r32g32b32a32_sfloat, 1 `quaternion` r16g16b16a16_snorm, 2 `size` r16g16_sint, 3 `alignment` r8g8b8a8_snorm (the alignment in xyz, the hue in w where 1 is 180 degrees), 4 `intensity_gradient_map` r16g16_sint, 5 `curved_alpha_life` r8g8b8a8_unorm, 6 `indexes` r32_uint, 7 `captured_index` r32_uint |
 | Ribbons | `tfx_ribbon_vertex_t`, vertex rate | 0 `position` r32g32b32_sfloat, 1 `segment_index` r32_uint, 2 `uv_offset_scale` r32g32_sfloat, 3 `ribbon_index` r32_uint, and for `tfx_ribbon_lit_vertex` only, 4 `normal` r32_uint |
 
-These formats exist on every API. `size` and `intensity_gradient_map` are signed 16-bit integers the shader converts to float, because D3D, Metal and WebGPU have no scaled formats, and `alignment` and `curved_alpha_life` read four bytes because D3D and WebGPU have no three byte formats. The fourth byte of `alignment` is the hue (snorm8, 1 is 180 degrees), and the fourth byte of `curved_alpha_life` holds the lerp offset in baked sprite data.
+These formats exist on every API. `size` and `intensity_gradient_map` are signed 16-bit integers the shader converts to float, because D3D, Metal and WebGPU have no scaled formats, and `alignment` and `curved_alpha_life` read four bytes because D3D and WebGPU have no three byte formats. The fourth byte of `alignment` is the hue (snorm8, 1 is 180 degrees). On live instances the fourth byte of `curved_alpha_life` holds `1 - opacity` (0 is full opacity, 255 is fully faded, written by Wrap to Area and `draw.opacity` in custom GPU write hooks); in baked sprite data source records it holds the lerp offset (cleared to 0 by `tfx_sprite_playback` when writing billboard instances).
 
 #### Bindless on Vulkan
 
@@ -279,8 +279,8 @@ The render passes use the fixed bindings with `-D TFX_METAL_SLOTS`, the Metal li
 ## Billboard particles
 
 Draw 6 vertices per instance with no index buffer: `tfx_billboard_vertex` makes the quad's corners from `SV_VertexID`. Each layer's instances from `tfx_GetInstanceBufferByLayer` (or the key ranges from `tfx_GetNextInstanceKeyRange`) are one instanced draw. Besides the instance, the vertex shader reads:
-* the previous update's instance buffer, so that it can interpolate the position, size and rotation of each sprite using its `captured_index`. A sprite without the capture flag set (the first frame of a particle, or one that has just looped back to the start of a path) isn't drawn that frame.
-* the emitter properties buffer from `tfx_GetParticlePropertiesBuffer` for the image handle, the billboard alignment, the color ramp row, the start frame of the emitter's image and its alpha threshold.
+* the previous update's instance buffer, so that it can interpolate the position, size and rotation of each sprite using its `captured_index`. A sprite without the capture flag set (the first frame of a particle, or one that has just looped back to the start of a path, wrapped across an Area box, or set `tfx_particle_skip_capture` / `draw.skip_capture`) isn't drawn that frame.
+* the emitter properties buffer from `tfx_GetParticlePropertiesBuffer` for the image handle, the billboard alignment, the color ramp row, the start frame of the emitter's image, its alpha threshold, and its near-camera fade distance and near cutoff (packed into `flags[31:16]` as fp16 and `flags[15:8]` as unorm8).
 * the image data buffer for the uvs and the image index.
 * the view, with `timer_lerp`, how far the current frame is between the previous update and the current one. Get it from `tfx_GetStageInterpolation`, not straight from your timer.
 
@@ -290,7 +290,7 @@ It's an all-in-one shader that handles every billboard alignment mode (camera fa
 
 `tfx_billboard_cutout_fragment` shades the same way, but treats the shape as a mask: a pixel whose final alpha is below the emitter's `alpha_threshold` is discarded, and what's left is written opaque. Use it for the layers whose `tfx_GetLayerFlags` has `tfxLayerFlags_writes_depth`, which always includes layer 1, Depth. Give its pipeline blending off and depth test and write on, and draw those layers first, in index order, then the other layers with `tfx_billboard_fragment`, so the blended particles behind them are hidden. Draw both against your scene's depth buffer. The flags belong to the library, and a refresh can change them, so read them when you draw. It takes the same vertex shaders, push constants and slots as `tfx_billboard_fragment`. Both read their varyings through `tfx_shade_billboard_parts`, which a fragment shader of your own can call too, see [Your own fragment shaders](#your-own-fragment-shaders).
 
-The alpha threshold reaches the fragment in bits 16 to 23 of the `indexes.y` varying, as an 8 bit unorm, so read the color ramp layer as `(indexes.y >> 8) & 0xFF` in a fragment shader of your own.
+The alpha threshold reaches the fragment in bits 16 to 23 of the `indexes.y` varying, and `1 - fade` (combining per-particle `curved_alpha_life.w` opacity with near-camera fade, 0 = full opacity) in bits 24 to 31, both as 8 bit unorms. Read the color ramp layer as `(indexes.y >> 8) & 0xFF` and the alpha threshold as `(indexes.y >> 16) & 0xFF` in a fragment shader of your own; `tfx_shade_billboard_parts` already applies the fade to `coverage` and `alpha`.
 
 ## Ribbons
 
@@ -375,7 +375,7 @@ Compile it with your target's line from the compile table, adding `-I` with this
   | `tfx_lit_ribbon_output` | `tfx_ribbon_lit_vertex` | `tfx_shade_ribbon_parts(input)`, then `tfx_light_particle(tfx_lit_ribbon_view(), shade.color, tfx_safe_normalize(input.normal), input.lighting)`, times the fade | `tfx_ribbon_lit_fragment` |
 
   The lit billboard varyings also carry the quad's world space `tangent`, `bitangent` and `normal`, the frame a normal map needs.
-- **`tfx_particle_shade`** has `color`, the image times the ramp and intensity, which can pass 1, `coverage`, the image's alpha faded by curved alpha, and `alpha`, the coverage times the ramp's alpha. `tfx_premultiply` gives what the built-in fragments write. On a layer that writes depth, discard below the alpha threshold as the cutouts do: `float(input.indexes.y >> 16) / 255.0` for billboards and `float(input.texture_indexes.z) / 255.0` for ribbons.
+- **`tfx_particle_shade`** has `color`, the image times the ramp and intensity, which can pass 1, `coverage`, the image's alpha faded by curved alpha and the billboard's wrap/camera fade, and `alpha`, the coverage times the ramp's alpha. `tfx_premultiply` gives what the built-in fragments write. On a layer that writes depth, discard below the alpha threshold as the cutouts do: `float((input.indexes.y >> 16) & 0xFFu) / 255.0` for billboards (masking off the fade byte in bits 24 to 31) and `float(input.texture_indexes.z) / 255.0` for ribbons.
 - **WGSL:** pass a varyings struct only to `[ForceInline]` functions, see the WGSL notes under the fixed bindings. The helpers above that take varyings are inlined.
 - **Your own resources** need bindings the library's don't use:
   - Fixed bindings on D3D11, Metal and SDL_gpu: `TFX_FIXED_DECLARE(Texture2D, my_mask, FRAGMENT_TEXTURE, t, 2);` takes the fragment texture slot after the library's two, and follows the class's `-D` overrides.
@@ -400,9 +400,9 @@ You can add custom forces, collision, spawn placement or changes to how particle
 
 | Interface | What it lets you do |
 | --- | --- |
-| `ITfxParticleUpdate` | `acceleration` adds to the particle's acceleration every tick like the built-in forces, and `after_move` runs once the particle has moved, where you can also kill it |
+| `ITfxParticleUpdate` | `acceleration` adds to the particle's acceleration every tick like the built-in forces, and `after_move` runs once the particle has moved, where you can also kill it (`tfx_particle_remove`) or suppress interpolation on that tick (`tfx_particle_skip_capture`, cleared automatically before the next tick) |
 | `ITfxParticleSpawn` | `after_spawn` places the particles of User emitters that the kernel generates, the GPU side of `tfx_SetStageSpawnCallback` |
-| `ITfxParticleWrite` | `before_write` changes a live particle's position, rotation, size, color ramp position, alpha or image frame just before its instance is written |
+| `ITfxParticleWrite` | `before_write` changes a live particle's position, rotation, size, color ramp position, alpha, `opacity`, `skip_capture`, or image frame just before its instance is written |
 
 Then write your own `[numthreads(tfx_group_size, 1, 1)]` entry point that calls `tfx_simulate` with your hooks. `tfx_simulate(thread_index, push, update)` takes an update hook, and a fourth and fifth argument add a spawn hook and a write hook, with `tfx_no_particle_update`, `tfx_no_particle_spawn` and `tfx_no_particle_write` for the ones you don't need. The GPU particle simulation section of timelinefx.h walks through each hook's arguments. Your hooks only run on the GPU, so emitters that fall back to the CPU (during warmup, for example) simulate without them. This one bounces particles off a floor whose height and bounce come from its own push constants:
 
@@ -459,6 +459,72 @@ void my_simulate_particles(uint3 thread_id : SV_DispatchThreadID) {
 - **The push constants are declared twice**, as `simulate_particles`' are: the push constant block, and `TFX_UNIFORM_PUSH`'s uniform twin at the kernel's uniform slot for WGSL and the fixed bindings, with `__target_switch` picking between them. `tfx_gpu_particle_push` comes first, so your own members start at offset 64 on every target.
 - **`TFX_BINDLESS_REGISTER(b0, space0)`** gives the block the register `simulate_particles`' has on D3D12, `b0`, and its slot on Metal, buffer 0, with the buffer table still at 1. Without it Slang gives your block the next free ones, `b7` and buffer 12.
 - **Dispatch it as you dispatch `simulate_particles`**, with the same buffers and slots. Only the block's size changes: on D3D12 its root constants, and where it's a uniform buffer, each dispatch's block.
+
+For custom ambient volumes or occlusion (for example toroidal wrapping around a custom volume plus fading particles under a roof height), combine `tfx_particle_skip_capture` in `ITfxParticleUpdate` with `draw.opacity` in `ITfxParticleWrite` (`draw.opacity` is initialized from any built-in Wrap to Area edge fade, so multiply into it):
+
+```slang
+#include "timelinefx.slang"
+
+struct my_weather_push {
+	tfx_gpu_particle_push tfx;
+	float3 box_center;
+	float roof_height;
+	float3 box_half_size;
+	float roof_fade_margin;
+};
+
+[[vk::push_constant]] ConstantBuffer<my_weather_push> my_weather_push_constants TFX_BINDLESS_REGISTER(b0, space0);
+TFX_UNIFORM_PUSH(my_weather_push, my_weather_uniform_push);
+
+my_weather_push my_weather_entry_push() {
+	__target_switch {
+	TFX_UNIFORM_PUSH_CASES return my_weather_uniform_push;
+	default: return my_weather_push_constants;
+	}
+}
+
+//Assumes a non-relative emitter (use context.ring_transform(cold) if relative)
+struct my_weather_update : ITfxParticleUpdate {
+	float3 box_center;
+	float3 box_half_size;
+	float3 acceleration(tfx_gpu_particle_hot hot, tfx_gpu_particle_cold cold, tfx_particle_context context) {
+		return float3(0.0, 0.0, 0.0);
+	}
+	void after_move(inout tfx_gpu_particle_hot hot, tfx_gpu_particle_cold cold, tfx_particle_context context) {
+		const float3 full = box_half_size * 2.0;
+		const float3 offset = hot.position - box_center;
+		const float3 wrapped = offset - full * floor((offset + box_half_size) / full);
+		if (any(abs(offset) > box_half_size)) {
+			hot.position = box_center + wrapped;
+			//Drop interpolation on the wrap tick so the particle doesn't streak across the box
+			hot.flags |= tfx_particle_skip_capture;
+		}
+	}
+};
+
+struct my_weather_write : ITfxParticleWrite {
+	float roof_height;
+	float roof_fade_margin;
+	void before_write(inout tfx_particle_draw draw, tfx_gpu_particle_hot hot, tfx_gpu_particle_cold cold, tfx_particle_context context) {
+		//Combine custom occlusion fade with any built-in Wrap to Area edge fade
+		const float clearance = draw.position.y - roof_height;
+		draw.opacity *= saturate(clearance / max(roof_fade_margin, 1e-4));
+	}
+};
+
+[shader("compute")]
+[numthreads(tfx_group_size, 1, 1)]
+void my_weather_simulate(uint3 thread_id : SV_DispatchThreadID) {
+	const my_weather_push push = my_weather_entry_push();
+	my_weather_update update;
+	update.box_center = push.box_center;
+	update.box_half_size = push.box_half_size;
+	my_weather_write write_hook;
+	write_hook.roof_height = push.roof_height;
+	write_hook.roof_fade_margin = push.roof_fade_margin;
+	tfx_simulate(thread_id.x, push.tfx, update, tfx_no_particle_spawn(), write_hook);
+}
+```
 
 ## Pre-baked effects
 

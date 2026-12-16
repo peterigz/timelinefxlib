@@ -411,7 +411,7 @@ struct tfx_image_data {
 struct tfx_emitter_properties {
 	float2 image_handle;
 	uint color_ramp_indexes;			//[color ramp layer << 8 | color ramp row]
-	uint flags;							//The billboard alignment in the lowest 2 bits
+	uint flags;							//Bits 0..1: billboard alignment, bit 2: prealigned vector, bit 3: reverse animation (baked), bits 8..15: camera fade near unorm8, bits 16..31: camera fade distance fp16
 	uint start_frame_index;
 	float animation_frames;
 	float alpha_threshold;
@@ -1388,7 +1388,7 @@ struct tfx_billboard_input {
 	int2 size;								//r16g16_sint, because D3D, Metal and WebGPU have no sscaled formats
 	float4 alignment_hue;					//r8g8b8a8_snorm, the alignment in xyz and the hue in w, where 1 is 180 degrees
 	int2 intensity_gradient_map;			//r16g16_sint
-	float3 curved_alpha_life;				//r8g8b8a8_unorm
+	float4 curved_alpha_life;				//r8g8b8a8_unorm, w is 1 - opacity on live instances (0 is full opacity)
 	uint indexes;							//[gpu property index << 16 | capture flag << 15 | image frame in the low 13 bits]
 	uint captured_index;
 #else
@@ -1397,7 +1397,7 @@ struct tfx_billboard_input {
 	[[vk::location(2)]] int2 size : SIZE;									//r16g16_sint, because D3D, Metal and WebGPU have no sscaled formats
 	[[vk::location(3)]] float4 alignment_hue : ALIGNMENT;					//r8g8b8a8_snorm, the alignment in xyz and the hue in w, where 1 is 180 degrees
 	[[vk::location(4)]] int2 intensity_gradient_map : INTENSITY;			//r16g16_sint
-	[[vk::location(5)]] float3 curved_alpha_life : CURVED_ALPHA;			//r8g8b8a8_unorm
+	[[vk::location(5)]] float4 curved_alpha_life : CURVED_ALPHA;			//r8g8b8a8_unorm, w is 1 - opacity on live instances (0 is full opacity)
 	[[vk::location(6)]] uint indexes : INDEXES;								//[gpu property index << 16 | capture flag << 15 | image frame in the low 13 bits]
 	[[vk::location(7)]] uint captured_index : CAPTURED_INDEX;
 #endif
@@ -1407,7 +1407,7 @@ struct tfx_billboard_input {
 struct tfx_billboard_output {
 	float4 position : SV_Position;
 	[[vk::location(0)]] float2 uv : TEXCOORD0;
-	[[vk::location(1)]] nointerpolation uint2 indexes : TEXCOORD1;						//.x = [bindless image << 16 | image layer], .y = [alpha threshold unorm8 << 16 | color ramp layer << 8 | color ramp row]
+	[[vk::location(1)]] nointerpolation uint2 indexes : TEXCOORD1;						//.x = [bindless image << 16 | image layer], .y = [(1 - fade) unorm8 << 24 | alpha threshold unorm8 << 16 | color ramp layer << 8 | color ramp row]
 	[[vk::location(2)]] nointerpolation float4 intensity_curved_alpha_map : TEXCOORD2;	//Intensity, curved alpha, sharpness, gradient map
 	[[vk::location(3)]] nointerpolation float2 hue_coefficients : TEXCOORD3;			//tfx_hue_coefficients
 };
@@ -1455,18 +1455,33 @@ tfx_billboard_output tfx_pack_billboard_output(tfx_billboard_vertex_data data) {
 }
 
 //Everything but the position, which the live and baked billboards share
-tfx_billboard_vertex_data tfx_billboard_varyings_data(float4 clip_position, uint corner, tfx_image_data image, tfx_emitter_properties properties, float2 intensity_gradient_map, float3 curved_alpha_life, float hue) {
+tfx_billboard_vertex_data tfx_billboard_varyings_data(float4 clip_position, uint corner, tfx_image_data image, tfx_emitter_properties properties, float2 intensity_gradient_map, float3 curved_alpha_life, float hue, float fade) {
 	tfx_billboard_vertex_data output;
 	output.position = clip_position;
 	output.uv = float2((corner & 1u) != 0 ? image.uv.z : image.uv.x, (corner >> 1) != 0 ? image.uv.w : image.uv.y);
-	output.indexes = uint2(image.texture_array_index, (properties.color_ramp_indexes & 0xFFFFu) | (uint(saturate(properties.alpha_threshold) * 255.0 + 0.5) << 16));
+	const uint inv_fade = uint(saturate(1.0 - fade) * 255.0 + 0.5);
+	output.indexes = uint2(image.texture_array_index, (properties.color_ramp_indexes & 0xFFFFu) | (uint(saturate(properties.alpha_threshold) * 255.0 + 0.5) << 16) | (inv_fade << 24));
 	output.intensity_curved_alpha_map = float4(intensity_gradient_map.x * tfx_color_unpack_scale, curved_alpha_life.x, curved_alpha_life.y, intensity_gradient_map.y * tfx_color_unpack_scale);
 	output.hue_coefficients = tfx_hue_coefficients(hue * 3.14159265, output.intensity_curved_alpha_map.x);
 	return output;
 }
 
-tfx_billboard_output tfx_billboard_varyings(float4 clip_position, uint corner, tfx_image_data image, tfx_emitter_properties properties, float2 intensity_gradient_map, float3 curved_alpha_life, float hue) {
-	return tfx_pack_billboard_output(tfx_billboard_varyings_data(clip_position, corner, image, properties, intensity_gradient_map, curved_alpha_life, hue));
+tfx_billboard_output tfx_billboard_varyings(float4 clip_position, uint corner, tfx_image_data image, tfx_emitter_properties properties, float2 intensity_gradient_map, float3 curved_alpha_life, float hue, float fade) {
+	return tfx_pack_billboard_output(tfx_billboard_varyings_data(clip_position, corner, image, properties, intensity_gradient_map, curved_alpha_life, hue, fade));
+}
+
+float tfx_camera_fade(uint property_flags, float3 view_position) {
+	const uint distance_half = property_flags >> 16;
+	if (distance_half == 0u) {
+		return 1.0;
+	}
+	const float fade_outer = tfx_half_to_float(distance_half);
+	const float fade_inner = fade_outer * (float((property_flags >> 8) & 0xFFu) * (1.0 / 255.0));
+	const float camera_distance = length(view_position);
+	if (fade_outer <= fade_inner) {
+		return step(fade_outer, camera_distance);
+	}
+	return smoothstep(fade_inner, fade_outer, camera_distance);
 }
 
 //The live billboard draw. Each instance is interpolated from its captured self in the previous buffer by the uniform buffer's timer_lerp
@@ -1520,7 +1535,8 @@ tfx_billboard_vertex_data tfx_live_billboard_data(tfx_billboard_push push, tfx_b
 
 	//A camera facing quad's corners are offsets in view space, the rest are rotated by the view with the centre
 	const float4 view_position = mul(camera.view, float4(lerped_position, 1.0));
-	const float3 view_offset = billboarding ? mul(view_rotation, position) : position;
+	const float fade = (1.0 - lerp(tfx_unpack_unorm8x4(previous.curved_alpha_life).w, input.curved_alpha_life.w, camera.timer_lerp)) * tfx_camera_fade(properties.flags, view_position.xyz);
+	const float3 view_offset = fade > 0.0 ? (billboarding ? mul(view_rotation, position) : position) : float3(0.0, 0.0, 0.0);
 	const float4 clip_position = mul(camera.projection, float4(view_position.xyz + view_offset, view_position.w));
 
 	placement.rotation = rotation;
@@ -1531,7 +1547,7 @@ tfx_billboard_vertex_data tfx_live_billboard_data(tfx_billboard_push push, tfx_b
 
 	//The sprite holds the animation frame only, the emitter's properties hold where its image starts
 	const tfx_image_data image = tfx_load_image_data(push.image_data_index, properties.start_frame_index + (input.indexes & 0x00001FFFu));
-	return tfx_billboard_varyings_data(clip_position, corner, image, properties, float2(input.intensity_gradient_map), input.curved_alpha_life, input.alignment_hue.w);
+	return tfx_billboard_varyings_data(clip_position, corner, image, properties, float2(input.intensity_gradient_map), input.curved_alpha_life.xyz, input.alignment_hue.w, fade);
 }
 
 tfx_billboard_output tfx_live_billboard(tfx_billboard_push push, tfx_billboard_input input, uint corner, out tfx_billboard_placement placement) {
@@ -1552,7 +1568,7 @@ tfx_billboard_input tfx_unpack_billboard_input(tfx_instance instance) {
 	input.size = tfx_unpack_sint16x2(instance.size);
 	input.alignment_hue = tfx_unpack_snorm8x4(instance.alignment);
 	input.intensity_gradient_map = tfx_unpack_sint16x2(instance.intensity_gradient_map);
-	input.curved_alpha_life = tfx_unpack_unorm8x4(instance.curved_alpha_life).xyz;
+	input.curved_alpha_life = tfx_unpack_unorm8x4(instance.curved_alpha_life);
 	input.indexes = instance.indexes;
 	input.captured_index = instance.captured_index;
 	return input;
@@ -1579,7 +1595,8 @@ tfx_billboard_vertex_data tfx_baked_billboard_data(tfx_baked_billboard_push push
 	position += input.position.w > 0.00001 ? stretch_direction * sign(dot(position, stretch_direction)) * 0.5 * input.position.w : float3(0.0, 0.0, 0.0);
 
 	const float4 view_position = mul(camera.view, float4(input.position.xyz, 1.0));
-	const float3 view_offset = billboarding ? mul(view_rotation, position) : position;
+	const float fade = (1.0 - input.curved_alpha_life.w) * tfx_camera_fade(properties.flags, view_position.xyz);
+	const float3 view_offset = fade > 0.0 ? (billboarding ? mul(view_rotation, position) : position) : float3(0.0, 0.0, 0.0);
 	float4 clip_position = mul(camera.projection, float4(view_position.xyz + view_offset, view_position.w));
 	clip_position.xy += float2(push.ndc_offset_x, push.ndc_offset_y) * clip_position.w;
 
@@ -1590,7 +1607,7 @@ tfx_billboard_vertex_data tfx_baked_billboard_data(tfx_baked_billboard_push push
 	placement.lighting = properties.lighting;
 
 	const tfx_image_data image = tfx_load_image_data(push.image_data_index, input.indexes & 0x00001FFFu);
-	return tfx_billboard_varyings_data(clip_position, corner, image, properties, float2(input.intensity_gradient_map), input.curved_alpha_life, input.alignment_hue.w);
+	return tfx_billboard_varyings_data(clip_position, corner, image, properties, float2(input.intensity_gradient_map), input.curved_alpha_life.xyz, input.alignment_hue.w, fade);
 }
 
 tfx_billboard_output tfx_baked_billboard(tfx_baked_billboard_push push, tfx_billboard_input input, uint corner, out tfx_billboard_placement placement) {
@@ -1962,13 +1979,17 @@ float4 tfx_shade_particle(float3 tex_coord, int3 texture_indexes, float4 intensi
 tfx_particle_shade tfx_shade_billboard_fields(float2 uv, uint2 indexes, float4 intensity_curved_alpha_map, float2 hue_coefficients) {
 	const float3 tex_coord = float3(uv, float(indexes.x & 0xFFFFu));
 	const int3 texture_indexes = int3(int(indexes.y & 0xFFu), int((indexes.y >> 8) & 0xFFu), 0);
+	const float fade = 1.0 - float(indexes.y >> 24) * (1.0 / 255.0);
 	//The fixed bindings have no indexes to read, and the draw constants they'd come with are the vertex shader's
 #if defined(TFX_FIXED_BINDINGS)
-	return tfx_shade_particle_parts(tex_coord, texture_indexes, intensity_curved_alpha_map, hue_coefficients, 0, 0, 0);
+	tfx_particle_shade shade = tfx_shade_particle_parts(tex_coord, texture_indexes, intensity_curved_alpha_map, hue_coefficients, 0, 0, 0);
 #else
 	const tfx_billboard_push push = tfx_billboard_entry_push();
-	return tfx_shade_particle_parts(tex_coord, texture_indexes, intensity_curved_alpha_map, hue_coefficients, indexes.x >> 16, push.color_ramp_texture_index, push.sampler_index);
+	tfx_particle_shade shade = tfx_shade_particle_parts(tex_coord, texture_indexes, intensity_curved_alpha_map, hue_coefficients, indexes.x >> 16, push.color_ramp_texture_index, push.sampler_index);
 #endif
+	shade.coverage *= fade;
+	shade.alpha *= fade;
+	return shade;
 }
 
 //A billboard pixel from its varyings, for tfx_billboard_fragment, tfx_billboard_cutout_fragment and a host's own billboard fragments
@@ -3535,6 +3556,7 @@ static const uint tfx_dispatch_location_forces = 1 << 23;
 static const uint tfx_dispatch_location_forces_rotation = 1 << 24;
 static const uint tfx_dispatch_hue = 1 << 25;
 static const uint tfx_dispatch_prealign_vector = 1 << 26;
+static const uint tfx_dispatch_wrap_to_area = 1 << 27;
 
 //The noise algorithm bits, tfx_noise_type - tfxWhiteNoise
 static const uint tfx_noise_white = 0;
@@ -3544,12 +3566,14 @@ static const uint tfx_noise_value = 3;
 
 //tfx_gpu_particle_flag_bits
 static const uint tfx_particle_remove = 1 << 0;
+static const uint tfx_particle_skip_capture = 1 << 1;
 //tfxGPU_PARTICLE_USER_FLAGS_SHIFT and _MASK: the host's own per particle state, which the library never reads
 static const uint tfx_particle_user_flags_shift = 16;
 static const uint tfx_particle_user_flags_mask = 0xFFFF0000u;
 
 //tfx_gpu_particle_tick_flag_bits and packed global force fields on tick.force_count / tick.flags
 static const uint tfx_tick_generated = 1 << 0;
+static const uint tfx_tick_wrap_box = 1 << 1;
 static const uint tfx_tick_emitter_force_count_mask = 0xFFFFu;
 static const uint tfx_tick_global_force_count_shift = 16;
 static const uint tfx_tick_global_force_offset_shift = 8;
@@ -4174,6 +4198,8 @@ struct tfx_particle_draw {
 	float alpha_sharpness;
 	float hue;							//Turns, the emitter's hue graph plus the effect's, wrapped when packed. A write hook can set it
 	uint image_frame;					//Must stay below the emitter's frame count
+	float opacity;						//0..1 opacity multiplier packed as 1 - opacity in curved_alpha_life.w
+	bool skip_capture;					//Suppresses interpolation on this write (defaults from tfx_particle_skip_capture)
 };
 
 //Changes how a live particle is drawn after its world transform, on the last tick of the fetch only. hot is in ring space
@@ -4219,6 +4245,87 @@ void tfx_control_particle<TUpdate : ITfxParticleUpdate>(tfx_particle_context con
 	hot.velocity = (1.0 - drag_alpha) * hot.velocity + acceleration_scale * acceleration;
 
 	hot.position += hot.velocity * tick.update_time * tick.velocity_adjuster * age_fraction * tick.overall_scale;
+}
+
+//Loads cold.spawn_location into cached_location once for non-relative wrap-to-area, returning whether the location is live
+bool tfx_resolve_wrap_center(tfx_particle_context context, tfx_gpu_particle_force wrap_row, tfx_gpu_particle_cold cold, inout tfx_cached_location cached_location, out float3 center) {
+	if ((wrap_row.type_flags & tfx_force_at_location) == 0u) {
+		center = wrap_row.axis;
+		return true;
+	}
+	if (!cached_location.loaded) {
+		const uint slot = cold.spawn_location & tfx_spawn_location_slot_mask;
+		if (slot < context.dispatch.location_count) {
+			const tfx_gpu_spawn_location location = tfx_load_location(context.push, context.dispatch.location_offset + slot);
+			cached_location.position = location.position;
+			cached_location.local_id = location.local_id;
+		}
+		cached_location.loaded = true;
+	}
+	if (cached_location.local_id != cold.spawn_location) {
+		center = float3(0.0, 0.0, 0.0);
+		return false;
+	}
+	center = cached_location.position + wrap_row.axis;
+	return true;
+}
+
+//tfx__control_particle_wrap: wraps non-relative Area particles toroidally around the world-axis-aligned emitter box
+void tfx_wrap_particle_to_area(tfx_particle_context context, tfx_gpu_particle_force wrap_row, inout tfx_gpu_particle_hot hot, tfx_gpu_particle_cold cold, inout tfx_cached_location cached_location) {
+	float3 center;
+	if (!tfx_resolve_wrap_center(context, wrap_row, cold, cached_location, center)) {
+		return;
+	}
+	const uint active_axes = wrap_row.type_flags & 0x7u;
+	const float3 half_size = wrap_row.origin;
+	const float3 inv_size = wrap_row.profile.xyz;
+	const float3 box_size = half_size * 2.0;
+	const float3 rel = hot.position - center;
+	float3 shift = float3(0.0, 0.0, 0.0);
+	if ((active_axes & 1u) != 0u) {
+		shift.x = floor((rel.x + half_size.x) * inv_size.x);
+	}
+	if ((active_axes & 2u) != 0u) {
+		shift.y = floor((rel.y + half_size.y) * inv_size.y);
+	}
+	if ((active_axes & 4u) != 0u) {
+		shift.z = floor((rel.z + half_size.z) * inv_size.z);
+	}
+	if (shift.x != 0.0 || shift.y != 0.0 || shift.z != 0.0) {
+		hot.position -= shift * box_size;
+		hot.flags |= tfx_particle_skip_capture;
+	}
+}
+
+//tfx__block_particle_wrap_fade: cubic smoothstep edge fade in [0, 1] matching the CPU instance pass
+float tfx_wrap_particle_fade(tfx_gpu_particle_force wrap_row, float3 position, tfx_gpu_particle_cold cold, tfx_cached_location cached_location) {
+	const float inv_wrap_fade = wrap_row.strength;
+	if (inv_wrap_fade <= 0.0) {
+		return 1.0;
+	}
+	float3 center;
+	if ((wrap_row.type_flags & tfx_force_at_location) == 0u) {
+		center = wrap_row.axis;
+	} else {
+		if (cached_location.local_id != cold.spawn_location) {
+			return 1.0;
+		}
+		center = cached_location.position + wrap_row.axis;
+	}
+	const uint active_axes = wrap_row.type_flags & 0x7u;
+	const float3 abs_rel = abs(position - center);
+	float max_norm = 0.0;
+	if ((active_axes & 1u) != 0u) {
+		max_norm = max(max_norm, abs_rel.x * wrap_row.falloff_scale);
+	}
+	if ((active_axes & 2u) != 0u) {
+		max_norm = max(max_norm, abs_rel.y * wrap_row.front);
+	}
+	if ((active_axes & 4u) != 0u) {
+		max_norm = max(max_norm, abs_rel.z * wrap_row.radial_ratio);
+	}
+	const float t = saturate((1.0 - max_norm) * inv_wrap_fade);
+	return t * t * (3.0 - 2.0 * t);
 }
 
 //tfx__control_particle_age for a particle that isn't single
@@ -4390,7 +4497,7 @@ void tfx_write_empty_instance(tfx_gpu_particle_push push, tfx_gpu_particle_dispa
 }
 
 //tfx__control_particle_instances for one particle, at the context's ring position on the last tick
-void tfx_write_particle_instance<TWrite : ITfxParticleWrite>(tfx_particle_context context, tfx_gpu_particle_hot hot, tfx_gpu_particle_cold cold, uint pool_slot, float3 position, float4 location_rotation, TWrite write_hook) {
+void tfx_write_particle_instance<TWrite : ITfxParticleWrite>(tfx_particle_context context, tfx_gpu_particle_hot hot, tfx_gpu_particle_cold cold, uint pool_slot, float3 position, float4 location_rotation, float wrap_fade, TWrite write_hook) {
 	const tfx_gpu_particle_push push = context.push;
 	const tfx_gpu_particle_dispatch dispatch = context.dispatch;
 	const tfx_gpu_particle_tick tick = context.tick;
@@ -4459,20 +4566,23 @@ void tfx_write_particle_instance<TWrite : ITfxParticleWrite>(tfx_particle_contex
 	}
 	draw.hue = (flags & tfx_dispatch_hue) != 0 ? tfx_sample_graph(tfx_graph(push, graph_offset, tfx_graph_hue), life) * (1.0 / 360.0) + tfx_dispatch_effect_hue(dispatch.property_index) : 0.0;
 	draw.image_frame = tfx_particle_image_frame(push, dispatch, pool_slot, hot, tick);
+	draw.opacity = wrap_fade;
+	draw.skip_capture = (hot.flags & tfx_particle_skip_capture) != 0u;
 
 	write_hook.before_write(draw, hot, cold, context);
 
+	const uint inv_opacity = uint(saturate(1.0 - draw.opacity) * 255.0 + 0.5);
 	tfx_instance instance;
 	instance.position = float4(draw.position, draw.stretch);
 	instance.quaternion = tfx_pack16bit_quaternion(draw.rotation);
 	instance.size = tfx_pack16bit_2sscaled(draw.size.x, draw.size.y, tfx_size_packed_scale);
 	instance.alignment = tfx_pack8bit_xyz(draw.alignment) | tfx_pack_hue8(draw.hue);
 	instance.intensity_gradient_map = tfx_pack16bit_2sscaled(draw.intensity, draw.gradient_map, tfx_color_packed_scale);
-	instance.curved_alpha_life = tfx_pack8bitunorm_xyz(float3(draw.curved_alpha, draw.alpha_sharpness, life));
+	instance.curved_alpha_life = tfx_pack8bitunorm_xyz(float3(draw.curved_alpha, draw.alpha_sharpness, life)) | (inv_opacity << 24);
 
 	//----Image frame and interpolation. Only particles that were in the ring at the previous write have somewhere to come from
 	const uint instance_index = dispatch.instance_start + ring_position;
-	const bool capture = (flags & tfx_dispatch_capture) != 0 && ring_position + dispatch.spawned_since_write < tick.count;
+	const bool capture = !draw.skip_capture && (flags & tfx_dispatch_capture) != 0 && ring_position + dispatch.spawned_since_write < tick.count;
 	//The low 16 bits of property_index are the effect hue
 	instance.indexes = (dispatch.property_index & 0xFFFF0000u) | draw.image_frame | (capture ? tfx_capture_bit : 0);
 	instance.captured_index = capture ? dispatch.previous_instance_start + ring_position + dispatch.bumped_since_write : instance_index;
@@ -4634,15 +4744,23 @@ void tfx_simulate<TUpdate : ITfxParticleUpdate, TSpawn : ITfxParticleSpawn, TWri
 		context.ring_position = ring_position;
 		context.last_tick = last_tick;
 		tfx_cached_location cached_location = { float3(0.0, 0.0, 0.0), float4(0.0, 0.0, 0.0, 1.0), tfx_invalid_index, false };
+		const bool has_wrap_box = (tick.flags & tfx_tick_wrap_box) != 0u;
+		tfx_gpu_particle_force wrap_row = {};
 		//An expired or killed particle holds its slot until its batch expires, and is written with no size
 		if ((hot.flags & tfx_particle_remove) == 0) {
 			tfx_control_particle(context, hot, cold, velocity_graph, weight_graph, drag_variation, cached_location, update);
+			if (has_wrap_box) {
+				wrap_row = tfx_load_force(push, tick.force_offset + (tick.force_count & tfx_tick_emitter_force_count_mask));
+				tfx_wrap_particle_to_area(context, wrap_row, hot, cold, cached_location);
+			}
 			update.after_move(hot, cold, context);
 		}
 		if (last_tick) {
 			float4 location_rotation;
 			const float3 position = tfx_particle_world_position(push, dispatch, tick, hot, cold, cached_location, location_rotation);
-			tfx_write_particle_instance(context, hot, cold, pool_slot, position, location_rotation, write_hook);
+			const float wrap_fade = (has_wrap_box && (hot.flags & tfx_particle_remove) == 0) ? tfx_wrap_particle_fade(wrap_row, position, cold, cached_location) : 1.0;
+			tfx_write_particle_instance(context, hot, cold, pool_slot, position, location_rotation, wrap_fade, write_hook);
+			hot.flags &= ~tfx_particle_skip_capture;
 		}
 		tfx_age_particle(hot, cold, tick);
 	}
@@ -5680,8 +5798,8 @@ void tfx_trail_compute(uint3 thread_id : SV_DispatchThreadID) {
 //        Billboard_Baked_Playback
 //----------------------------------------------------------------------------------------------------------------------------------
 
-//tfxReverseAnimationFlag in the emitter properties flags
-static const uint tfx_reverse_animation_flag = 8192;
+//tfxGPUParticlePropertyFlags_reverse_animation in the baked emitter properties flags
+static const uint tfx_reverse_animation_flag = 1u << 3;
 static const uint tfx_animation_instance_bookends_flag = 64u;
 static const uint tfx_bookend_captured_index_mask = 0x0FFFFFFFu;
 static const uint tfx_bookend_pass_shift = 28u;
@@ -5747,7 +5865,7 @@ void tfx_sprite_playback(uint3 thread_id : SV_DispatchThreadID) {
 	uint indexes;
 	if (push.animated_shapes != 0) {
 		//The same for every thread, so it never diverges. Interpolates the shape's frame, allowing for it wrapping round at the end
-		const float reverse_direction = float((properties.flags & tfx_reverse_animation_flag) > 1);
+		const float reverse_direction = float((properties.flags & tfx_reverse_animation_flag) != 0u);
 		const float current_frame = float(current.indexes & 0x00001FFFu);
 		const float previous_frame = float(captured.indexes & 0x00001FFFu);
 		const float frames = properties.animation_frames;
@@ -6144,7 +6262,7 @@ float4 tfx_billboard_fragment(tfx_billboard_output input) : SV_Target {
 [shader("fragment")]
 float4 tfx_billboard_cutout_fragment(tfx_billboard_output input) : SV_Target {
 	const tfx_particle_shade shade = tfx_shade_billboard_parts(input);
-	if (shade.alpha < float(input.indexes.y >> 16) * (1.0 / 255.0)) discard;
+	if (shade.alpha < float((input.indexes.y >> 16) & 0xFFu) * (1.0 / 255.0)) discard;
 	return float4(shade.color, 1.0);
 }
 
@@ -6166,7 +6284,7 @@ float4 tfx_billboard_lit_fragment(tfx_lit_billboard_output input) : SV_Target {
 [shader("fragment")]
 float4 tfx_billboard_lit_cutout_fragment(tfx_lit_billboard_output input) : SV_Target {
 	const tfx_particle_shade shade = tfx_shade_billboard_parts(input);
-	if (shade.alpha < float(input.indexes.y >> 16) * (1.0 / 255.0)) discard;
+	if (shade.alpha < float((input.indexes.y >> 16) & 0xFFu) * (1.0 / 255.0)) discard;
 	return float4(tfx_light_particle(tfx_lit_billboard_view(), shade.color, tfx_lit_billboard_normal(input), input.lighting), 1.0);
 }
 
