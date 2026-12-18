@@ -682,13 +682,13 @@ void tfx_impl_FreeAtlasPixels(tfx_impl_atlas_t *atlas) {
 	atlas->pixels = NULL;
 }
 
-void tfx_impl_GetUV(void *pointer, tfx_gpu_image_data_t *image_data, int offset) {
+void tfx_impl_GetUV(void *pointer, tfx_gpu_image_data_t *image_data, tfxU32 offset) {
 	tfx_impl_shape_t *shape = (tfx_impl_shape_t *)pointer;
 	//The library also calls this while it loads, before the atlas exists
 	if (!shape->regions) {
 		return;
 	}
-	tfxU32 frame = (tfxU32)offset < shape->frame_count ? (tfxU32)offset : shape->frame_count - 1;
+	tfxU32 frame = offset < shape->frame_count ? offset : shape->frame_count - 1;
 	const tfx_impl_atlas_region_t *region = &shape->regions[frame];
 	tfx_SetGPUImageTextureInfo(image_data, region->uv[0], region->uv[1], region->uv[2], region->uv[3], 0, region->layer);
 }

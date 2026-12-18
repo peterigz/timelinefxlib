@@ -1472,7 +1472,7 @@ typedef struct tfx_gpu_graph_data_s {
 //tfx_GetImageMapType(image_data) != tfxShapeMapType_base and tfx_GetImageParentPointer(image_data) pointing at the parent shape's ptr.
 typedef void(*tfx_shape_loader)(const char *filename, tfx_image_data_t *image_data, void *raw_image_data, int image_size, void *user_data);
 typedef void(*tfx_shape_remover)(tfx_image_data_t *image_data, void *user_data);
-typedef void(*tfx_uv_lookup)(void *ptr, tfx_gpu_image_data_t *image_data, int offset);
+typedef void(*tfx_uv_lookup)(void *ptr, tfx_gpu_image_data_t *image_data, tfxU32 offset);
 typedef bool(*tfx_maybe_render_instance_callback)(tfx_animation_manager animation_manager, tfx_float32x3_t position, float radius, void *user_data);
 typedef void(*tfx_print_callback)(const char *message, void *user_data);
 
@@ -1734,7 +1734,7 @@ tfxAPI int tfx_ValidateEffectPackage(const char *filename);
 *                         Auxiliary maps (normal, emissive, specular, custom) arrive here too with tfx_GetImageMapType(image_data) != tfxShapeMapType_base
 *                         and tfx_GetImageParentPointer(image_data) set to the parent shape's ptr. Return early to ignore maps you don't use.
 * @param uv_lookup        A function that fills in a shape frame's uvs for the GPU, called for every frame of every shape when the GPU shape data is built:
-*                         void uv_lookup(void *ptr, tfx_gpu_image_data_t *image_data, int offset), where ptr is what your shape_loader set with
+*                         void uv_lookup(void *ptr, tfx_gpu_image_data_t *image_data, tfxU32 offset), where ptr is what your shape_loader set with
 *                         tfx_SetImagePointer and offset is the animation frame. Called again by tfx_UpdateLibraryGPUImageData.
 * @param user_data        A pointer to user-defined data that will be passed to the shape_loader function. This parameter is optional and can be set to nullptr if not needed.
 * @return tfx_library	  A handle to a library object

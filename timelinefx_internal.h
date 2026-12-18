@@ -7237,7 +7237,7 @@ typedef struct tfx_library_s {
 	tfx_vector_t<tfx_effect_template> effect_templates;
 	tfx_stream_t library_file_path;
 	tfxU32 uid;
-	void(*uv_lookup)(void *ptr, tfx_gpu_image_data_t *image_data, int offset);
+	tfx_uv_lookup uv_lookup;
 } tfx_library_t;
 #endif
 

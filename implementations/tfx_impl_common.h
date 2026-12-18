@@ -152,7 +152,7 @@ bool tfx_impl_BuildShapeAtlas(tfx_impl_shapes_t *shapes, tfx_impl_atlas_t *atlas
 bool tfx_impl_BuildUnpackedShapeAtlas(tfx_impl_shapes_t *shapes, tfx_impl_atlas_t *atlas, tfxU32 first_layer, tfxU32 layer_size);
 void tfx_impl_FreeAtlasPixels(tfx_impl_atlas_t *atlas);
 //The tfx_uv_lookup callback. The layer goes in texture_array_index, whose upper 16 bits (a bindless image index in the reference shaders) stay 0
-void tfx_impl_GetUV(void *pointer, tfx_gpu_image_data_t *image_data, int offset);
+void tfx_impl_GetUV(void *pointer, tfx_gpu_image_data_t *image_data, tfxU32 offset);
 
 //--- Impl_frame
 
