@@ -230,7 +230,7 @@ typedef struct tfx_ribbon_vertex_s {
 typedef struct tfx_gpu_particle_properties_s {
 	tfx_float32x2_t image_handle;			
 	tfxU32 color_ramp_indexes;			//Color ramp layer << 8 | row. The layer is a global layer in tfx_GetGlobalParticlePropertiesBuffer
-	tfxU32 flags;						//Bits 0..1: tfx_billboarding_option, bit 2: tfxGPUParticlePropertyFlags_prealigned_vector, bit 3: tfxGPUParticlePropertyFlags_reverse_animation (baked), bits 8..15: camera_fade_near unorm8, bits 16..31: camera_fade_distance fp16
+	tfxU32 flags;						//Bits 0..1: tfx_billboarding_option, bit 2: tfxGPUParticlePropertyFlags_prealigned_vector, bit 3: tfxGPUParticlePropertyFlags_reverse_animation (baked), bit 4: tfxGPUParticlePropertyFlags_bookend_intro_only (baked), bits 8..15: camera_fade_near unorm8, bits 16..31: camera_fade_distance fp16
 	tfxU32 start_frame_index;			//First shape frame, an index into tfx_GetGlobalGPUShapes in tfx_GetGlobalParticlePropertiesBuffer
 	float animation_frames;
 	float alpha_threshold;				//Pixels below this alpha are discarded on a layer that writes depth
@@ -599,6 +599,7 @@ typedef enum {
 	tfxGPUParticlePropertyFlags_billboard_mask                  = 0x3,          //tfx_billboarding_option in bits 0..1
 	tfxGPUParticlePropertyFlags_prealigned_vector               = 1 << 2,       //Align to Vector with emission/emitter frame folded into sprite->quaternion
 	tfxGPUParticlePropertyFlags_reverse_animation               = 1 << 3,       //Baked sprite playback only: shape animation plays in reverse
+	tfxGPUParticlePropertyFlags_bookend_intro_only              = 1 << 4,       //Baked sprite playback only: play once during warm-up and hide in loops/outro
 } tfx_gpu_particle_property_flag_bits;
 
 //Near-camera fade packed into the upper 24 bits of tfx_gpu_particle_properties_t::flags

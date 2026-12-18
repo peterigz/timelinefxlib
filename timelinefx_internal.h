@@ -2851,6 +2851,7 @@ typedef enum {
 	tfxStageFlags_library_freed_tip_shown           	= 1 << 5,
 	tfxStageFlags_update_base_values                	= 1 << 6,
 	tfxStageFlags_dynamic_sprite_allocation         	= 1 << 7,
+	tfxStageFlags_animation_bookends                	= 1 << 8,
 	tfxStageFlags_animation_loops                   	= 1 << 9,
 	tfxStageFlags_library_refreshed                 	= 1 << 10,		//tfx_RefreshLibrary or tfx_RefreshShape restarted or expired effects since the last instance write
 	tfxStageFlags_library_refreshed_tip_shown       	= 1 << 11,
@@ -2948,6 +2949,7 @@ typedef enum {
 	tfxSharedEmitterPropertyFlags_hidden						= 1 << 18,		//Flagged when hidden from showing in the editor. This is mainly used in the undo/history system.
 	tfxSharedEmitterPropertyFlags_do_not_render					= 1 << 19,		//particles will be processed but their scale will be set to 0 so that they're not rendered.
 	tfxSharedEmitterPropertyFlags_uniform_distribution			= 1 << 20,		//Place particles with a low discrepancy sequence rather than random sampling so that they spread evenly instead of clumping
+	tfxSharedEmitterPropertyFlags_exclude_from_loop             = 1 << 21,      //Finite emitter plays in bookend warm-up only and is omitted from looping baked animations
 } tfx_shared_emitter_flag_bits;
 
 typedef enum {
@@ -6404,6 +6406,9 @@ typedef struct tfx_sprite_data_s {
 	tfx_vector_t<tfxU32> morph_segment_indexes;
 	tfxU32 total_ribbons;
 	bool has_ribbons;
+	tfxU32 clipped_intro_emitter_count;				//Excluded emitters whose particles outlived bookend warm-up and were clipped at the loop start
+	float clipped_intro_overshoot_ms;				//Longest overshoot past warm-up end across clipped intro emitters, in milliseconds
+	tfx_str64_t clipped_intro_emitter_name;			//First clipped intro emitter's name for editor warnings
 } tfx_sprite_data_t;
 
 
@@ -6689,6 +6694,8 @@ typedef struct tfx_animation_ribbon_properties_s {
 	tfxU32 layer;
 	float alpha_threshold;
 } tfx_animation_ribbon_properties_t;
+
+#define tfxANIMATION_RIBBON_PROPERTY_FLAG_BOOKEND_INTRO_ONLY (1u << 31)
 
 //tfx_animation_ribbon_properties in timelinefx.slang has to agree with this byte for byte
 tfx__static_assert(sizeof(tfx_animation_ribbon_properties_t) == 76);
@@ -7914,6 +7921,9 @@ tfxAPI_EDITOR void tfx__enable_all_emitters(tfx_effect_descriptor effect);
 tfxAPI_EDITOR void tfx__disable_all_emitters(tfx_effect_descriptor effect);
 tfxAPI_EDITOR bool tfx__is_descriptor_hidden(tfx_effect_descriptor descriptor);
 tfxAPI_EDITOR bool tfx__is_finite_effect(tfx_effect_descriptor effect);
+tfxAPI_EDITOR bool tfx__is_finite_emitter(tfx_effect_descriptor emitter);
+tfxAPI_EDITOR bool tfx__is_emitter_excluded_from_loop(tfx_effect_descriptor emitter);
+tfxAPI_EDITOR tfx_effect_descriptor tfx__get_excluded_loop_source(tfx_effect_descriptor emitter);
 tfxAPI_EDITOR float tfx__get_effect_lifetime(tfx_effect_descriptor effect, float step_size);
 tfxAPI_EDITOR bool tfx__is_emitter_type(tfx_effect_descriptor emitter);
 tfxINTERNAL bool tfx__has_emission_range(tfx_effect_descriptor emitter);
@@ -10084,7 +10094,7 @@ tfxAPI_EDITOR void tfx__record_library_shape_file(tfx_library library, tfxKey im
 tfxINTERNAL tfxAnimationID tfx__allocate_animation_instance(tfx_animation_manager animation_manager);
 tfxINTERNAL void tfx__free_animation_instance(tfx_animation_manager animation_manager, tfxU32 index);
 tfxINTERNAL void tfx__rebuild_animation_ribbon_buckets(tfx_animation_manager animation_manager);
-tfxINTERNAL void tfx__add_effect_emitter_properties(tfx_animation_manager animation_manager, tfx_effect_descriptor effect, tfx_vector_t<tfxU32> &emitter_property_map, tfx_vector_t<tfxU32> &ribbon_property_map, bool *has_animated_shape);
+tfxINTERNAL void tfx__add_effect_emitter_properties(tfx_animation_manager animation_manager, tfx_effect_descriptor effect, tfx_vector_t<tfxU32> &emitter_property_map, tfx_vector_t<tfxU32> &ribbon_property_map, tfx_vector_t<tfxU8> &emitter_excluded_map, tfx_vector_t<tfxU8> &ribbon_excluded_map, bool *has_animated_shape, bool loops);
 tfxINTERNAL tfx_animation_manager tfx__create_animation_manager(tfxU32 max_instances);
 
 //--------------------------------

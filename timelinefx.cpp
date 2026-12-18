@@ -1854,30 +1854,99 @@ tfxINTERNAL bool tfx__path_budget_ends(tfx_effect_descriptor emitter, const tfx_
 	return tfx__path_spawns_in_order(emitter->state_properties.shared_flags) || path->settings.rotation_cycle_length > 0.f;
 }
 
+tfxINTERNAL bool tfx__is_finite_emitter_internal(tfx_effect_descriptor emitter, bool require_paired_source) {
+	if (!emitter || !tfx__is_emitter_type(emitter) || tfx__is_descriptor_hidden(emitter)) {
+		return false;
+	}
+	const tfxU32 max_hops = emitter->parent ? emitter->parent->children.current_size + 1u : 1u;
+	tfx_effect_descriptor current = emitter;
+	for (tfxU32 hop = 0; hop != max_hops; ++hop) {
+		tfx_shared_properties_t *shared_properties = tfx__get_shared_emitter_properties(current);
+		const bool is_ribbon = current->type == tfxRibbonType;
+		const bool is_single = (current->state_properties.shared_flags & tfxSharedEmitterPropertyFlags_single) != 0;
+		const bool spawns_from_paired_source = shared_properties->emission_type == tfxOtherEmitter || shared_properties->emission_type == tfxSpawnOnRibbon;
+		if (current->state_properties.path_attributes != tfxINVALID && shared_properties->emission_type == tfxPath) {
+			if (tfx__path_budget_ends(current, tfx_GetEmitterPath(current))) {
+				return true;
+			}
+		}
+		if (is_single && shared_properties->single_shot_limit == 0 && shared_properties->emission_type != tfxOtherEmitter) {
+			return false;
+		}
+		if (spawns_from_paired_source) {
+			tfx_effect_descriptor source = tfx__get_paired_emitter(current);
+			const tfx_effect_descriptor_type expected_type = shared_properties->emission_type == tfxOtherEmitter ? tfxEmitterType : tfxRibbonType;
+			if (!source || source->type != expected_type) {
+				return !require_paired_source;
+			}
+			current = source;
+			continue;
+		}
+		if (is_single) {
+			return true;
+		}
+		//Ribbon descriptors have their own graph list layout so the emitter amount indexes would read
+		//completely unrelated graphs (variation amount and heat response) from a ribbon's graph list.
+		const tfxU32 base_amount_index = is_ribbon ? (tfxU32)tfxRibbon_base_amount_index : (tfxU32)tfxEmitter_base_amount_index;
+		const tfxU32 variation_amount_index = is_ribbon ? (tfxU32)tfxRibbon_variation_amount_index : (tfxU32)tfxEmitter_variation_amount_index;
+		tfx_graph_t *base_amount_graph = tfx__get_descriptor_graph(current, base_amount_index);
+		tfx_graph_t *variation_amount_graph = tfx__get_descriptor_graph(current, variation_amount_index);
+		const float quantity = tfx__get_graph_last_value(base_amount_graph) + tfx__get_graph_last_value(variation_amount_graph);
+		if (quantity > 0.f) {
+			return false;
+		}
+		//An emitter that loops its own age restarts any positive amount curve forever
+		if (current->state_properties.loop_length > 0.f && (tfx__get_graph_max_value(base_amount_graph) + tfx__get_graph_max_value(variation_amount_graph)) > 0.f) {
+			return false;
+		}
+		return true;
+	}
+	return !require_paired_source;
+}
+
+bool tfx__is_finite_emitter(tfx_effect_descriptor emitter) {
+	return tfx__is_finite_emitter_internal(emitter, true);
+}
+
+tfx_effect_descriptor tfx__get_excluded_loop_source(tfx_effect_descriptor emitter) {
+	if (!emitter || !tfx__is_emitter_type(emitter) || tfx__is_descriptor_hidden(emitter)) {
+		return nullptr;
+	}
+	const tfxU32 max_hops = emitter->parent ? emitter->parent->children.current_size : 0u;
+	tfx_effect_descriptor current = emitter;
+	for (tfxU32 hop = 0; hop != max_hops; ++hop) {
+		tfx_shared_properties_t *shared_properties = tfx__get_shared_emitter_properties(current);
+		if (shared_properties->emission_type != tfxOtherEmitter && shared_properties->emission_type != tfxSpawnOnRibbon) {
+			return nullptr;
+		}
+		tfx_effect_descriptor source = tfx__get_paired_emitter(current);
+		const tfx_effect_descriptor_type expected_type = shared_properties->emission_type == tfxOtherEmitter ? tfxEmitterType : tfxRibbonType;
+		if (!source || source->type != expected_type) {
+			return nullptr;
+		}
+		if ((source->state_properties.shared_flags & tfxSharedEmitterPropertyFlags_exclude_from_loop) && tfx__is_finite_emitter(source)) {
+			return source;
+		}
+		current = source;
+	}
+	return nullptr;
+}
+
+bool tfx__is_emitter_excluded_from_loop(tfx_effect_descriptor emitter) {
+	if (!tfx__is_finite_emitter(emitter)) {
+		return false;
+	}
+	if (emitter->state_properties.shared_flags & tfxSharedEmitterPropertyFlags_exclude_from_loop) {
+		return true;
+	}
+	return tfx__get_excluded_loop_source(emitter) != nullptr;
+}
+
 bool tfx__is_finite_effect(tfx_effect_descriptor effect) {
 	TFX_ASSERT(effect->type == tfxEffectType);
 	for (tfx_effect_descriptor child : effect->children) {
 		if (tfx__is_descriptor_hidden(child)) continue;
-		tfx_shared_properties_t *shared_properties = tfx__get_shared_emitter_properties(child);
-		bool is_ribbon = child->type == tfxRibbonType;
-		//Ribbon descriptors have their own graph list layout so the emitter amount indexes would read
-		//completely unrelated graphs (variation amount and heat response) from a ribbon's graph list.
-		tfxU32 base_amount_index = is_ribbon ? (tfxU32)tfxRibbon_base_amount_index : (tfxU32)tfxEmitter_base_amount_index;
-		tfxU32 variation_amount_index = is_ribbon ? (tfxU32)tfxRibbon_variation_amount_index : (tfxU32)tfxEmitter_variation_amount_index;
-		float qty = tfx__get_graph_last_value(tfx__get_descriptor_graph(child, base_amount_index)) + tfx__get_graph_last_value(tfx__get_descriptor_graph(child, variation_amount_index));
-		//If the emitter is tfxOtherEmitter or tfxSpawnOnRibbon then how finite it is depends on the source emitter/ribbon.
-		//A spawn on ribbon single can still loop forever though, so the single shot limit check below still applies to it.
-		//An other emitter's singles never loop.
-		bool spawns_from_paired_source = shared_properties->emission_type == tfxOtherEmitter || shared_properties->emission_type == tfxSpawnOnRibbon;
-		if (child->state_properties.path_attributes != tfxINVALID && shared_properties->emission_type == tfxPath) {
-			if (tfx__path_budget_ends(child, tfx_GetEmitterPath(child))) {
-				continue;
-			}
-		}
-		if (!(child->state_properties.shared_flags & tfxSharedEmitterPropertyFlags_single) && qty > 0 && !spawns_from_paired_source) {
-			return false;
-		}
-		else if (child->state_properties.shared_flags & tfxSharedEmitterPropertyFlags_single && shared_properties->single_shot_limit == 0 && shared_properties->emission_type != tfxOtherEmitter) {
+		if (!tfx__is_finite_emitter_internal(child, false)) {
 			return false;
 		}
 	}
@@ -5548,6 +5617,7 @@ static const tfx_property_descriptor_t tfx__property_descriptors[] = {
 	TFX_PROPERTY_FLAG("image_random_start_frame", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, state_properties.shared_flags, tfxSharedEmitterPropertyFlags_random_start_frame, tfxTemplatePropertyTarget_emitter_or_ribbon, tfxPropertyFlag_template | tfxPropertyFlag_on_emitter_ribbon_trail, nullptr),
 	TFX_PROPERTY_FLAG("spawn_location_source", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, state_properties.shared_flags, tfxSharedEmitterPropertyFlags_spawn_location_source, tfxTemplatePropertyTarget_emitter_or_ribbon, tfxPropertyFlag_template | tfxPropertyFlag_on_emitter_or_ribbon, nullptr),
 	TFX_PROPERTY_FLAG("use_color_hint", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, state_properties.shared_flags, tfxSharedEmitterPropertyFlags_use_color_hint, tfxTemplatePropertyTarget_emitter_or_ribbon, tfxPropertyFlag_template | tfxPropertyFlag_on_emitter_or_ribbon, nullptr),
+	TFX_PROPERTY_FLAG("exclude_from_loop", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, state_properties.shared_flags, tfxSharedEmitterPropertyFlags_exclude_from_loop, 0, tfxPropertyFlag_on_emitter_or_ribbon, nullptr),
 
 	//Emitter property flags
 	TFX_PROPERTY_FLAG("run_on_gpu", tfxPropertyOwner_descriptor, tfx_effect_descriptor_t, state_properties.property_flags, tfxEmitterPropertyFlags_run_on_gpu, 0, tfxPropertyFlag_on_emitter, nullptr),
@@ -5754,7 +5824,7 @@ static const tfx_property_descriptor_t tfx__property_descriptors[] = {
 #undef TFX_PROPERTY_CUSTOM
 
 static const tfxU32 tfx__property_descriptor_count = (tfxU32)(sizeof(tfx__property_descriptors) / sizeof(tfx__property_descriptors[0]));
-static_assert(tfx__property_descriptor_count == 219, "Expected 219 descriptor properties");
+static_assert(tfx__property_descriptor_count == 220, "Expected 220 descriptor properties");
 static_assert(sizeof(int) == sizeof(tfxU32), "Property table reads 32-bit int and uint fields interchangeably");
 static_assert(sizeof(tfx_color_interpolation_mode) == sizeof(int), "Enum size must match int");
 static_assert(sizeof(tfx_emission_type) == sizeof(int), "Enum size must match int");
@@ -10367,13 +10437,18 @@ tfxINTERNAL void tfx__resolve_animation_shape_info(tfx_animation_manager animati
 	}
 }
 
-void tfx__add_effect_emitter_properties(tfx_animation_manager animation_manager, tfx_effect_descriptor effect, tfx_vector_t<tfxU32> &emitter_property_map, tfx_vector_t<tfxU32> &ribbon_property_map, bool *has_animated_shape) {
+void tfx__add_effect_emitter_properties(tfx_animation_manager animation_manager, tfx_effect_descriptor effect, tfx_vector_t<tfxU32> &emitter_property_map, tfx_vector_t<tfxU32> &ribbon_property_map, tfx_vector_t<tfxU8> &emitter_excluded_map, tfx_vector_t<tfxU8> &ribbon_excluded_map, bool *has_animated_shape, bool loops) {
 	TFX_ASSERT_HANDLE(animation_manager);		//Not a valid animation manager handle!
 	if (effect->type == tfxEmitterType) {
 		tfx_gpu_particle_properties_t properties = effect->library->particle_gpu_properties[effect->state_properties.gpu_property_index];
 		if (effect->state_properties.shared_flags & tfxSharedEmitterPropertyFlags_reverse_animation) {
 			properties.flags |= tfxGPUParticlePropertyFlags_reverse_animation;
 		}
+		const bool excluded = loops && tfx__is_emitter_excluded_from_loop(effect);
+		if (excluded) {
+			properties.flags |= tfxGPUParticlePropertyFlags_bookend_intro_only;
+		}
+		emitter_excluded_map[effect->state_properties.property_index] = excluded ? 1u : 0u;
 		tfx__resolve_animation_shape_info(animation_manager, effect, &properties.animation_frames, &properties.start_frame_index, has_animated_shape);
 		tfxU32 index = animation_manager->emitter_properties.current_size;
 		emitter_property_map[effect->state_properties.property_index] = index;
@@ -10401,7 +10476,9 @@ void tfx__add_effect_emitter_properties(tfx_animation_manager animation_manager,
 		properties.shader_type = tfx__ribbon_gpu_angle_type(effect->library, properties.layer, &ribbon_properties);
 		properties.alpha_threshold = ribbon_properties.alpha_threshold;
 		properties.tessellation = tfx__ribbon_effective_tessellation(&ribbon_properties);
-		properties.flags = effect->state_properties.property_flags;
+		const bool excluded = loops && tfx__is_emitter_excluded_from_loop(effect);
+		properties.flags = effect->state_properties.property_flags | (excluded ? tfxANIMATION_RIBBON_PROPERTY_FLAG_BOOKEND_INTRO_ONLY : 0u);
+		ribbon_excluded_map[effect->state_properties.property_index] = excluded ? 1u : 0u;
 		//Sprite data can be played without the library, so the manager keeps its own copy of the rows in the same order as the global table
 		properties.graph_lookup_offset = animation_manager->ribbon_graph_data.current_size;
 		for (tfx_graph_t &graph : effect->library->graphs[effect->state_properties.graph_list_index].graphs) {
@@ -10418,7 +10495,7 @@ void tfx__add_effect_emitter_properties(tfx_animation_manager animation_manager,
 		tfx__copy_ribbon_color_ramp_to_animation_manager(animation_manager, index, &graph_list);
 	} else {
 		for (tfx_effect_descriptor sub : effect->children) {
-			tfx__add_effect_emitter_properties(animation_manager, sub, emitter_property_map, ribbon_property_map, has_animated_shape);
+			tfx__add_effect_emitter_properties(animation_manager, sub, emitter_property_map, ribbon_property_map, emitter_excluded_map, ribbon_excluded_map, has_animated_shape, loops);
 		}
 	}
 }
@@ -10449,9 +10526,15 @@ void tfx_AddSpriteData(tfx_animation_manager animation_manager, tfx_effect_descr
 	//editor) independent of whether the effect has been baked into an animation manager.
 	tfx_vector_t<tfxU32> emitter_property_map;
 	tfx_vector_t<tfxU32> ribbon_property_map;
+	tfx_vector_t<tfxU8> emitter_excluded_map;
+	tfx_vector_t<tfxU8> ribbon_excluded_map;
 	emitter_property_map.resize(effect->library->emitter_properties.current_size, tfxINVALID);
 	ribbon_property_map.resize(effect->library->ribbon_properties.current_size, tfxINVALID);
-	tfx__add_effect_emitter_properties(animation_manager, effect, emitter_property_map, ribbon_property_map, &has_animated_shape);
+	emitter_excluded_map.resize(effect->library->emitter_properties.current_size, 0u);
+	ribbon_excluded_map.resize(effect->library->ribbon_properties.current_size, 0u);
+	const tfxAnimationFlags source_animation_flags = !external_sprite_data ? settings.animation_flags : external_sprite_data->compressed.animation_flags;
+	const bool loops = (source_animation_flags & tfxAnimationFlags_loop) != 0;
+	tfx__add_effect_emitter_properties(animation_manager, effect, emitter_property_map, ribbon_property_map, emitter_excluded_map, ribbon_excluded_map, &has_animated_shape, loops);
 
 	tfx_sprite_data_t &sprite_data = !external_sprite_data ? effect->library->pre_recorded_effects.At(effect->path_hash) : *external_sprite_data;
 	animation_manager->effect_animation_info.Insert(effect->path_hash, sprite_data.compressed);
@@ -10499,17 +10582,24 @@ void tfx_AddSpriteData(tfx_animation_manager animation_manager, tfx_effect_descr
 	}
 	for (tfxU32 sprite_index = 0; sprite_index != metrics.total_sprites; ++sprite_index) {
 		tfx_instance_t sprite = sprites.billboard_instance[sprite_index];
+		const tfxU32 library_property_index = sprites.uid[sprite_index].property_index;
 		if (sprite.captured_index != tfxINVALID) {
-			sprite.captured_index += metrics.start_offset;
 			if (bookends) {
-				TFX_ASSERT((sprite.captured_index & ~tfxBOOKEND_CAPTURED_INDEX_MASK) == 0);	//Sprite data exceeds 268M sprites
 				TFX_ASSERT(sprites.wrap_pass);	//Bookends recording requires wrap_pass SoA lane
 				const tfxU32 wrap_pass = sprites.wrap_pass ? tfx__Min((tfxU32)sprites.wrap_pass[sprite_index], tfxBOOKEND_MAX_WRAP_PASS) : 0u;
-				sprite.captured_index = (sprite.captured_index & tfxBOOKEND_CAPTURED_INDEX_MASK) | (wrap_pass << tfxBOOKEND_PASS_SHIFT);
+				if (emitter_excluded_map[library_property_index] && wrap_pass >= metrics.max_wrap_pass) {
+					sprite.captured_index = tfxINVALID;
+				} else {
+					sprite.captured_index += metrics.start_offset;
+					TFX_ASSERT((sprite.captured_index & ~tfxBOOKEND_CAPTURED_INDEX_MASK) == 0);	//Sprite data exceeds 268M sprites
+					sprite.captured_index = (sprite.captured_index & tfxBOOKEND_CAPTURED_INDEX_MASK) | (wrap_pass << tfxBOOKEND_PASS_SHIFT);
+				}
+			} else {
+				sprite.captured_index += metrics.start_offset;
 			}
 		}
 		sprite.curved_alpha_life.w = tfxU32(sprites.lerp_offset[sprite_index] * 255.f);
-		tfxU32 animation_property_index = emitter_property_map[sprites.uid[sprite_index].property_index];
+		tfxU32 animation_property_index = emitter_property_map[library_property_index];
 		sprite.indexes &= 0x0000FFFF;
 		sprite.indexes |= animation_property_index << 16;
 		animation_manager->sprite_data.push_back_copy(sprite);
@@ -10554,15 +10644,24 @@ void tfx_AddSpriteData(tfx_animation_manager animation_manager, tfx_effect_descr
 		}
 		for (tfxU32 ribbon_index = 0; ribbon_index != metrics.total_ribbons; ++ribbon_index) {
 			tfx_ribbon_instance_data_t ribbon = ribbons.ribbon_instance[ribbon_index];
-			ribbon.captured_index += ribbon.captured_index == tfxINVALID ? 0 : metrics.ribbon_start_offset;
+			const tfxU32 library_property_index = ribbons.uid[ribbon_index].property_index;
 			ribbon.start_index += ribbon.start_index == tfxINVALID ? 0 : metrics.ribbon_segment_start_offset;
 			if (bookends) {
 				TFX_ASSERT(ribbons.wrap_pass);	//Bookends recording requires wrap_pass SoA lane
 				const tfxU32 wrap_pass = ribbons.wrap_pass ? tfx__Min((tfxU32)ribbons.wrap_pass[ribbon_index], tfxBOOKEND_MAX_WRAP_PASS) : 0u;
-				ribbon.flags = (ribbon.flags & ~(tfxRIBBON_BOOKEND_PASS_MASK << tfxRIBBON_BOOKEND_PASS_SHIFT)) | (wrap_pass << tfxRIBBON_BOOKEND_PASS_SHIFT);
+				const bool clipped_intro_ribbon = ribbon_excluded_map[library_property_index] && wrap_pass >= metrics.max_wrap_pass;
+				const tfxU32 packed_wrap_pass = clipped_intro_ribbon ? 0u : wrap_pass;
+				if (clipped_intro_ribbon) {
+					ribbon.captured_index = tfxINVALID;
+				} else if (ribbon.captured_index != tfxINVALID) {
+					ribbon.captured_index += metrics.ribbon_start_offset;
+				}
+				ribbon.flags = (ribbon.flags & ~(tfxRIBBON_BOOKEND_PASS_MASK << tfxRIBBON_BOOKEND_PASS_SHIFT)) | (packed_wrap_pass << tfxRIBBON_BOOKEND_PASS_SHIFT);
+			} else if (ribbon.captured_index != tfxINVALID) {
+				ribbon.captured_index += metrics.ribbon_start_offset;
 			}
 			ribbon.additional = tfxU32(ribbons.lerp_offset[ribbon_index] * 65535.f);
-			tfxU32 animation_property_index = ribbon_property_map[ribbons.uid[ribbon_index].property_index];
+			tfxU32 animation_property_index = ribbon_property_map[library_property_index];
 			TFX_ASSERT(animation_property_index != tfxINVALID);	//A ribbon was recorded for an emitter that never had its properties added
 			ribbon.additional |= (animation_property_index << 16);
 			ribbon.texture_indexes &= 0x0000FFFF;
@@ -10616,6 +10715,8 @@ void tfx_AddSpriteData(tfx_animation_manager animation_manager, tfx_effect_descr
 
 	emitter_property_map.free();
 	ribbon_property_map.free();
+	emitter_excluded_map.free();
+	ribbon_excluded_map.free();
 }
 
 void tfx_SetAnimationManagerInstanceCallback(tfx_animation_manager animation_manager, tfx_maybe_render_instance_callback maybe_render_instance_callback) {
@@ -12181,8 +12282,12 @@ tfxINTERNAL void tfx__build_stage_effect_emitters(tfx_stage pm, tfxEffectID effe
 	tfx_effect_instance_data_t &instance_data = effect_state.instance_data;
 	instance_data.layer_mask = 0;
 
+	const bool plain_loop_recording = (pm->flags & (tfxStageFlags_animation_loops | tfxStageFlags_animation_bookends)) == tfxStageFlags_animation_loops;
 	for (tfx_effect_descriptor child : effect->children) {
 		if (child->state_properties.shared_flags & tfxSharedEmitterPropertyFlags_enabled && !(child->state_properties.shared_flags & tfxSharedEmitterPropertyFlags_hidden)) {
+			if (plain_loop_recording && tfx__is_emitter_excluded_from_loop(child)) {
+				continue;
+			}
 			tfxU32 index = tfxINVALID;
 			if (child->type == tfxEmitterType) {
 				index = tfx__get_emitter_slot(pm);
@@ -17245,8 +17350,12 @@ tfxU32 tfx__get_ribbon_slot(tfx_stage pm) {
 bool tfx__effect_emitters_fit(tfx_stage pm, tfx_effect_descriptor effect) {
 	tfxU32 particle_emitters_needed = 0;
 	tfxU32 ribbon_emitters_needed = 0;
+	const bool plain_loop_recording = (pm->flags & (tfxStageFlags_animation_loops | tfxStageFlags_animation_bookends)) == tfxStageFlags_animation_loops;
 	for (tfx_effect_descriptor child : effect->children) {
 		if (child->state_properties.shared_flags & tfxSharedEmitterPropertyFlags_enabled && !(child->state_properties.shared_flags & tfxSharedEmitterPropertyFlags_hidden)) {
+			if (plain_loop_recording && tfx__is_emitter_excluded_from_loop(child)) {
+				continue;
+			}
 			particle_emitters_needed += child->type == tfxEmitterType ? 1 : 0;
 			ribbon_emitters_needed += child->type == tfxRibbonType ? 1 : 0;
 		}
@@ -26443,6 +26552,9 @@ void tfx__free_sprite_data(tfx_sprite_data_t *sprite_data) {
 	sprite_data->compressed_ribbons = tfx_ribbon_data_soa_t{};
 	sprite_data->total_ribbons = 0;
 	sprite_data->has_ribbons = false;
+	sprite_data->clipped_intro_emitter_count = 0;
+	sprite_data->clipped_intro_overshoot_ms = 0.f;
+	sprite_data->clipped_intro_emitter_name.Clear();
 }
 
 tfx_stage_info_t tfx_CreateStageInfo(tfx_stage_setup setup) {

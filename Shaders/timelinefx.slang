@@ -5800,17 +5800,19 @@ void tfx_trail_compute(uint3 thread_id : SV_DispatchThreadID) {
 
 //tfxGPUParticlePropertyFlags_reverse_animation in the baked emitter properties flags
 static const uint tfx_reverse_animation_flag = 1u << 3;
+static const uint tfx_bookend_intro_only_flag = 1u << 4;
+static const uint tfx_ribbon_bookend_intro_only_flag = 1u << 31;
 static const uint tfx_animation_instance_bookends_flag = 64u;
 static const uint tfx_bookend_captured_index_mask = 0x0FFFFFFFu;
 static const uint tfx_bookend_pass_shift = 28u;
 static const uint tfx_ribbon_bookend_pass_shift = 8u;
 static const uint tfx_ribbon_bookend_pass_mask = 0xFFu;
 
-bool tfx_bookend_pass_visible(tfx_animation_instance animation, uint wrap_pass) {
-	if ((animation.flags & tfx_animation_instance_bookends_flag) == 0u) return true;
+bool tfx_bookend_pass_visible(tfx_animation_instance animation, uint wrap_pass, bool intro_only) {
+	if ((animation.flags & tfx_animation_instance_bookends_flag) == 0u) return !intro_only;
 	const uint min_pass = animation.bookend_passes & 0xFFu;
 	const uint max_pass = (animation.bookend_passes >> 8) & 0xFFu;
-	return wrap_pass >= min_pass && wrap_pass <= max_pass;
+	return intro_only ? (wrap_pass == max_pass) : (wrap_pass >= min_pass && wrap_pass <= max_pass);
 }
 
 [shader("compute")]
@@ -5834,11 +5836,13 @@ void tfx_sprite_playback(uint3 thread_id : SV_DispatchThreadID) {
 	const tfx_instance captured = tfx_load_instance_row(push.sprite_data_index, captured_index);
 
 	const uint property_index = (current.indexes & 0xFFFF0000u) >> 16;
+	const tfx_emitter_properties properties = tfx_load_emitter_properties(push.emitter_properties_index, property_index);
 	const float4 curved_alpha_life = tfx_unpack_unorm8x4(current.curved_alpha_life);
 	//lerp_offset is how far into the frame the sprite spawns, held on the spawn record, which is the captured sprite of the frame after.
 	//Until then it has no size
 	const float lerp_offset = tfx_unpack_unorm8x4(captured.curved_alpha_life).w;
-	const bool pass_visible = tfx_bookend_pass_visible(animation, wrap_pass);
+	const bool intro_only = (properties.flags & tfx_bookend_intro_only_flag) != 0u;
+	const bool pass_visible = tfx_bookend_pass_visible(animation, wrap_pass, intro_only);
 	const float spawn_scale = (lerp_offset >= 1.0 - lerp_amount && has_captured && pass_visible) ? 1.0 : 0.0;
 	//The captured state is the sprite at its spawn time, so interpolate from the spawn point rather than the start of the frame
 	lerp_amount = saturate((lerp_amount - (1.0 - lerp_offset)) / max(lerp_offset, 1.0 / 255.0));
@@ -5860,7 +5864,6 @@ void tfx_sprite_playback(uint3 thread_id : SV_DispatchThreadID) {
 	const float2 lerped_intensity_gradient_map = lerp(tfx_unpack_uscaled16x2(captured.intensity_gradient_map), tfx_unpack_uscaled16x2(current.intensity_gradient_map), lerp_amount) * tfx_color_unpack_scale;
 	const float3 lerped_curved_alpha_life = lerp(tfx_unpack_unorm8x4(captured.curved_alpha_life).xyz, curved_alpha_life.xyz, lerp_amount);
 
-	const tfx_emitter_properties properties = tfx_load_emitter_properties(push.emitter_properties_index, property_index);
 	uint lerped_frame = properties.start_frame_index;
 	uint indexes;
 	if (push.animated_shapes != 0) {
@@ -5913,10 +5916,13 @@ void tfx_ribbon_playback(uint3 thread_id : SV_DispatchThreadID) {
 	const uint captured_index = current.captured_index == tfx_invalid_index ? ribbon_record_index : current.captured_index;
 	const tfx_ribbon_instance_data captured = tfx_load_baked_ribbon(push.ribbon_data_index, captured_index);
 
+	const uint property_index = (current.additional & 0xFFFF0000u) >> 16;
+	const tfx_animation_ribbon_properties properties = tfx_load_ribbon_properties(push.ribbon_properties_index, property_index);
 	//The spawn record holds the lerp_offset, and it's the captured ribbon of the frame after, the first one that interpolates from it
 	const float lerp_offset = float(captured.additional & 0xFFFFu) * (1.0 / 65535.0);
 	const uint wrap_pass = (current.flags >> tfx_ribbon_bookend_pass_shift) & tfx_ribbon_bookend_pass_mask;
-	const bool pass_visible = tfx_bookend_pass_visible(animation, wrap_pass);
+	const bool intro_only = (properties.flags & tfx_ribbon_bookend_intro_only_flag) != 0u;
+	const bool pass_visible = tfx_bookend_pass_visible(animation, wrap_pass, intro_only);
 	const float spawn_scale = (lerp_offset >= 1.0 - lerp_amount && captured_index != ribbon_record_index && pass_visible) ? 1.0 : 0.0;
 	//The captured state is the ribbon at its spawn time, so interpolate from the spawn point rather than the start of the frame
 	lerp_amount = saturate((lerp_amount - (1.0 - lerp_offset)) / max(lerp_offset, 1.0 / 65535.0));
@@ -5931,7 +5937,6 @@ void tfx_ribbon_playback(uint3 thread_id : SV_DispatchThreadID) {
 	const float2 lerped_intensity_gradient_map = lerp(tfx_unpack_uscaled16x2(captured.intensity_gradient_map), tfx_unpack_uscaled16x2(current.intensity_gradient_map), lerp_amount) * tfx_color_unpack_scale;
 	//Packed as live ribbons pack it, sscaled, and lerped in whole steps so a ribbon that doesn't change comes out bit for bit
 	const float2 lerped_curved_alpha = round(lerp(tfx_unpack_sscaled16x2(captured.curved_alpha), tfx_unpack_sscaled16x2(current.curved_alpha), lerp_amount));
-	const uint property_index = (current.additional & 0xFFFF0000u) >> 16;
 
 	tfx_ribbon ribbon;
 	ribbon.position = lerp(captured.position.xyz, current.position.xyz, lerp_amount) * animation.scale + animation.position;
@@ -5940,7 +5945,7 @@ void tfx_ribbon_playback(uint3 thread_id : SV_DispatchThreadID) {
 	ribbon.start_index_flags = (current.start_index & tfx_ribbon_start_index_mask) | ((current.flags & 0xFFu) << tfx_ribbon_flags_shift);
 	//The baked emitter buffer has one row per ribbon property, so the property index is the emitter index. The seed is a per ribbon constant
 	ribbon.emitter_index_phase_seed = (property_index & 0xFFFFu) | (current.phase_seed << 16);
-	ribbon.texture_indexes = (current.texture_indexes & 0xFFFFE000u) | tfx_load_ribbon_properties(push.ribbon_properties_index, property_index).start_frame_index;
+	ribbon.texture_indexes = (current.texture_indexes & 0xFFFFE000u) | properties.start_frame_index;
 	ribbon.intensity_gradient_map = (uint(lerped_intensity_gradient_map.y * tfx_color_packed_scale) << 16) + uint(lerped_intensity_gradient_map.x * tfx_color_packed_scale);
 	ribbon.curved_alpha = (uint(int(lerped_curved_alpha.x)) & 0xFFFFu) | (uint(int(lerped_curved_alpha.y)) << 16);
 	//The hue in the high half of flags in turns, interpolated the shortest way round so a loop seam doesn't sweep a whole turn
