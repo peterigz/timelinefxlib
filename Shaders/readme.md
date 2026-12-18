@@ -98,7 +98,7 @@ The default. Every resource is indexed out of a descriptor array in set 0 by an 
 | 5 | Storage buffers |
 | 7 | Uniform buffers: the view, with `view`, `projection` (both 4x4), `screen_size`, `milliseconds`, `timer_lerp` and `update_time`, which the lit fragments read with the light after it (see [Lit layers](#lit-layers)) |
 
-The image data from `tfx_GetLibraryGPUShapes` holds each frame's uv rect and `texture_array_index`, which is the shape's bindless image index in the upper 16 bits and the frame's layer in the lower 16. The image a particle samples can change from one particle to the next within a draw, so it's read with `NonUniformResourceIndex`.
+The image data from `tfx_GetLibraryGPUShapes` holds each frame's uv rect and `texture_array_index`, which `tfx_SetGPUImageTextureInfo` packs with the shape's bindless image index in the upper 16 bits and the frame's layer in the lower 16. The image a particle samples can change from one particle to the next within a draw, so it's read with `NonUniformResourceIndex`.
 
 The two vertex inputs are vertex buffers:
 

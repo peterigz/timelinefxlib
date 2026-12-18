@@ -1,9 +1,9 @@
 #ifndef TFX_LIBRARY_HEADER
 #define TFX_LIBRARY_HEADER
 
-#define TFX_VERSION_NAME "Alpha"
-#define TFX_VERSION_MAJOR 0
-#define TFX_VERSION_MINOR 41
+#define TFX_VERSION_NAME "Beta"
+#define TFX_VERSION_MAJOR 2
+#define TFX_VERSION_MINOR 0
 #define TFX_VERSION_PATCH 0
 
 #define TFX_STRINGIFY(x) #x
@@ -250,11 +250,11 @@ typedef struct tfx_view_light_s {
 #define tfxVIEW_UNIFORMS_SIZE (tfxVIEW_LIGHT_OFFSET + 64)
 
 typedef struct tfx_gpu_image_data_s {
-	tfx_float32x4_t uv;
-	tfxU64 uv_packed;
-	tfx_float32x2_t image_size;
-	tfxU32 texture_array_index;
-	float animation_frames;
+	tfx_float32x4_t uv;					//Normalized UV rect for this frame: (left, top, right, bottom)
+	tfxU64 uv_packed;					//16-bit snorm packed copy of uv, filled by tfx_SetGPUImageTextureInfo
+	tfx_float32x2_t image_size;			//Single frame size in pixels
+	tfxU32 texture_array_index;			//Bindless image index << 16 | texture array layer (upper 16 bits stay 0 under TFX_FIXED_BINDINGS)
+	float animation_frames;				//Number of animation frames in the shape
 	float padding;	//Was max_radius which isn't used anymore
 }tfx_gpu_image_data_t;
 
@@ -2093,18 +2093,81 @@ Get the number of shapes stored in the library
 tfxAPI tfxU32 tfx_GetLibraryImageCount(tfx_library library);
 
 /*
-Get a particle image from a library by it's index
-* @param tfx_library                A valid pointer to a tfx_library
-* @return image						A tfx_image_data_t object with all the details of the image
+Get a particle image from a library by index (0 .. tfx_GetLibraryImageCount(library) - 1).
+Call only while no stage using the library is updating; the returned pointer stays valid until tfx_RefreshLibrary or tfx_FreeLibrary.
+* @param library                    A valid pointer to a tfx_library
+* @param index                      Index into the library's particle shapes
+* @return tfx_image_data_t*         Pointer to the shape's image data
 */
 tfxAPI tfx_image_data_t *tfx_GetLibraryImage(tfx_library library, tfxU32 index);
 
+/*
+Attach your renderer's texture or shape pointer to a shape or auxiliary shape map, typically inside your tfx_shape_loader callback.
+This pointer is passed as ptr to tfx_uv_lookup when GPU shape data is built, returned by tfx_GetImagePointer (including in
+tfx_shape_remover), and exposed to child auxiliary maps through tfx_GetImageParentPointer. If left NULL on a primary shape,
+loading sets tfxErrorCode_some_images_loaded_without_user_ptr and tfx_uv_lookup is skipped for that shape.
+* @param image                      A valid pointer to a tfx_image_data_t
+* @param pointer                    Host-owned pointer to associate with this image, or NULL to clear it
+*/
 tfxAPI void tfx_SetImagePointer(tfx_image_data_t *image, void *pointer);
+
+/*
+Get the host pointer previously attached to a shape or auxiliary shape map via tfx_SetImagePointer.
+Returns NULL if no pointer was set. Useful in tfx_shape_remover and when freeing renderer textures on library teardown.
+* @param image                      A valid pointer to a tfx_image_data_t
+* @return void*                     The host pointer set with tfx_SetImagePointer, or NULL
+*/
 tfxAPI void *tfx_GetImagePointer(tfx_image_data_t *image);
-tfxAPI void tfx_SetGPUImageTextureInfo(tfx_gpu_image_data_t *image, float x, float y, float z, float w, int array_index);
+
+/*
+Fill in the UV rectangle and texture array index on a GPU shape frame entry, typically inside your tfx_uv_lookup callback.
+Writes uv = (x, y, z, w), packs the same rect into uv_packed as 16-bit snorm values, and packs image_index and array_layer
+into texture_array_index as ((image_index & 0xFFFF) << 16) | (array_layer & 0xFFFF), which is the layout the stock shaders
+(Shaders/timelinefx.slang) read. Both values must fit in 16 bits (0..65535).
+Under bindless bindings (Vulkan, D3D12), image_index is the bindless Texture2DArray descriptor index and array_layer is the
+slice/frame layer in that array. For a single atlas in bindless slot 0 or under TFX_FIXED_BINDINGS, pass 0 for image_index
+and the atlas layer for array_layer.
+* @param image                      A valid pointer to a tfx_gpu_image_data_t
+* @param x                          Left (min U) texture coordinate in [0, 1]
+* @param y                          Top (min V) texture coordinate in [0, 1]
+* @param z                          Right (max U) texture coordinate in [0, 1]
+* @param w                          Bottom (max V) texture coordinate in [0, 1]
+* @param image_index                Bindless Texture2DArray descriptor index (0..65535; pass 0 for a single atlas or TFX_FIXED_BINDINGS)
+* @param array_layer                Texture2DArray slice or animation frame layer (0..65535)
+*/
+tfxAPI void tfx_SetGPUImageTextureInfo(tfx_gpu_image_data_t *image, float x, float y, float z, float w, tfxU32 image_index, tfxU32 array_layer);
+
+/*
+Get the number of animation frames in a shape image (1 for a static shape, greater than 1 for an animated sprite sheet or
+layered KTX2). For PNG sprite sheets, frames are laid out in a grid of cells sized tfx_GetImageWidth by tfx_GetImageHeight;
+for KTX2 shapes, each frame is a texture array layer.
+* @param image                      A valid pointer to a tfx_image_data_t
+* @return int                       Number of animation frames in the shape
+*/
 tfxAPI int tfx_GetImageFrameCount(tfx_image_data_t *image);
+
+/*
+Get the width in pixels of a single animation frame of a shape image. For an animated sprite sheet (tfx_GetImageFrameCount > 1),
+this is the width of one frame cell, not the total sheet width.
+* @param image                      A valid pointer to a tfx_image_data_t
+* @return int                       Single frame width in pixels
+*/
 tfxAPI int tfx_GetImageWidth(tfx_image_data_t *image);
+
+/*
+Get the height in pixels of a single animation frame of a shape image. For an animated sprite sheet (tfx_GetImageFrameCount > 1),
+this is the height of one frame cell, not the total sheet height.
+* @param image                      A valid pointer to a tfx_image_data_t
+* @return int                       Single frame height in pixels
+*/
 tfxAPI int tfx_GetImageHeight(tfx_image_data_t *image);
+
+/*
+Get the encoding and channel layout of a shape or auxiliary map image (PNG, raw RGBA8, or block-compressed KTX2).
+Set by the library before tfx_shape_loader is called so the loader knows how to decode raw_image_data and swizzle channels.
+* @param image                      A valid pointer to a tfx_image_data_t
+* @return tfx_image_format          The image's tfx_image_format value
+*/
 tfxAPI tfx_image_format tfx_GetImageFormat(tfx_image_data_t *image);
 
 /*
@@ -2179,9 +2242,37 @@ Call only while no stage using the library is updating; the returned pointer sta
 * @return tfx_image_data_t*         Pointer to the matching auxiliary map, or NULL if none is attached
 */
 tfxAPI tfx_image_data_t *tfx_FindShapeMap(tfx_library library, tfx_image_data_t *parent_shape, tfx_shape_map_type map_type, const char *custom_tag);
+
+/*
+Get a pointer to the raw pixel buffer of a color ramp bitmap returned by tfx_GetColorRampBitmap,
+tfx_GetAnimationColorRampBitmap, or tfx_GetGlobalColorRampLayer. Pixels are tightly packed row-major and 16-byte aligned;
+color ramps are RGBA16F (8 bytes per pixel). Stays valid until the owning library or animation manager is refreshed or freed
+(re-fetch the tfx_bitmap_t pointer itself whenever tfx_GetColorRampsVersion or tfx_GetGlobalColorRampsVersion changes).
+* @param bitmap                     A valid pointer to a tfx_bitmap_t
+* @return void*                     Pointer to the bitmap's pixel data
+*/
 tfxAPI void* tfx_GetBitmapData(tfx_bitmap_t *bitmap);
+
+/*
+Get the total size in bytes of a bitmap's pixel buffer (width * height * bytes_per_pixel), for uploading tfx_GetBitmapData
+to a GPU texture. Dividing by (width * height) gives bytes per pixel (8 for RGBA16F color ramps).
+* @param bitmap                     A valid pointer to a tfx_bitmap_t
+* @return size_t                    Size of the pixel buffer in bytes
+*/
 tfxAPI size_t tfx_GetBitmapSize(tfx_bitmap_t *bitmap);
+
+/*
+Get the width of a bitmap in pixels (256 for color ramp bitmaps).
+* @param bitmap                     A valid pointer to a tfx_bitmap_t
+* @return int                       Bitmap width in pixels
+*/
 tfxAPI int tfx_GetBitmapWidth(tfx_bitmap_t *bitmap);
+
+/*
+Get the height of a bitmap in pixels (256 rows for color ramp bitmaps, one row per ramp).
+* @param bitmap                     A valid pointer to a tfx_bitmap_t
+* @return int                       Bitmap height in pixels
+*/
 tfxAPI int tfx_GetBitmapHeight(tfx_bitmap_t *bitmap);
 
 /*

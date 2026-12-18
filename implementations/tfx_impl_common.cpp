@@ -690,11 +690,7 @@ void tfx_impl_GetUV(void *pointer, tfx_gpu_image_data_t *image_data, int offset)
 	}
 	tfxU32 frame = (tfxU32)offset < shape->frame_count ? (tfxU32)offset : shape->frame_count - 1;
 	const tfx_impl_atlas_region_t *region = &shape->regions[frame];
-	image_data->uv.x = region->uv[0];
-	image_data->uv.y = region->uv[1];
-	image_data->uv.z = region->uv[2];
-	image_data->uv.w = region->uv[3];
-	image_data->texture_array_index = region->layer;
+	tfx_SetGPUImageTextureInfo(image_data, region->uv[0], region->uv[1], region->uv[2], region->uv[3], 0, region->layer);
 }
 
 //--- Impl_frame

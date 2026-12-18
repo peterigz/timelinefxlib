@@ -3396,13 +3396,15 @@ void *tfx_GetImagePointer(tfx_image_data_t *image) {
 	return image->ptr;
 }
 
-void tfx_SetGPUImageTextureInfo(tfx_gpu_image_data_t *image, float x, float y, float z, float w, int array_index) {
+void tfx_SetGPUImageTextureInfo(tfx_gpu_image_data_t *image, float x, float y, float z, float w, tfxU32 image_index, tfxU32 array_layer) {
 	TFX_ASSERT(image);	//image pointer is NULL, must point to a valid tfx_gpu_image_data_t
+	TFX_ASSERT(image_index <= 0xFFFFu);	//image_index must fit in 16 bits (0..65535)
+	TFX_ASSERT(array_layer <= 0xFFFFu);	//array_layer must fit in 16 bits (0..65535)
 	image->uv.x = x;
 	image->uv.y = y;
 	image->uv.z = z;
 	image->uv.w = w;
-	image->texture_array_index = array_index;
+	image->texture_array_index = ((image_index & 0xFFFFu) << 16) | (array_layer & 0xFFFFu);
 	image->uv_packed = tfx__pack16bit4_snorm(x, y, z, w);
 }
 
@@ -28348,7 +28350,7 @@ tfxINTERNAL tfx_library tfx__ensure_trail_library(void) {
 	white_gpu_shape.image_size.x = 1.f;
 	white_gpu_shape.image_size.y = 1.f;
 	white_gpu_shape.animation_frames = 1.f;
-	tfx_SetGPUImageTextureInfo(&white_gpu_shape, 0.f, 0.f, 1.f, 1.f, 0);
+	tfx_SetGPUImageTextureInfo(&white_gpu_shape, 0.f, 0.f, 1.f, 1.f, 0, 0);
 	library->gpu_shapes->list.push_back_copy(white_gpu_shape);
 	library->gpu_shapes_version++;
 
