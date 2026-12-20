@@ -468,7 +468,7 @@ struct tfx_ribbon_vertex_row {
 	uint normal;						//Octahedral unit normal as two snorm16s, for tfx_ribbon_lit_vertex
 };
 
-//Mirrors tfx_gpu_ribbon_emitter_t, 96 bytes
+//Mirrors tfx_gpu_ribbon_emitter_t, 128 bytes
 struct tfx_ribbon_emitter {
 	uint2 quaternion;
 	uint lookup_offset;
@@ -487,6 +487,12 @@ struct tfx_ribbon_emitter {
 	float lag_time;						//0 when the emitter isn't lagging, and lag_block must not be read
 	uint lag_block;						//The lag ring's header row in the bucket's segments
 	float alpha_threshold;
+	float3 path_origin;					//Authored path start_point (P0)
+	uint chord_axis;					//Octahedral-packed unit chord_axis
+	float effect_scale;					//Parent effect overall_scale (width and axial perpendicular scale)
+	float axial_scale;					//Live L / L0 for relative stretched ribbons
+	float captured_axial_scale;			//Previous tick L / L0 for push.lerp interpolation
+	uint endpoint_mode;					//0 = none, 1 = axial, 2 = uniform
 };
 
 //Mirrors tfx_animation_instance_t
@@ -895,8 +901,9 @@ static const uint tfx_ribbon_row_bytes = 48;
 static const uint tfx_ribbon_segment_row_bytes = 16;
 static const uint tfx_ribbon_segment_frame_offset = 12;
 static const uint tfx_ribbon_vertex_row_bytes = 32;
-static const uint tfx_ribbon_emitter_row_bytes = 96;
+static const uint tfx_ribbon_emitter_row_bytes = 128;
 static const uint tfx_ribbon_alpha_threshold_offset = 92;
+static const uint tfx_ribbon_endpoint_offset = 96;
 static const uint tfx_ribbon_angle_type_offset = 12;
 static const uint tfx_animation_instance_row_bytes = 64;
 static const uint tfx_baked_ribbon_row_bytes = 64;
@@ -1323,9 +1330,23 @@ struct tfx_ribbon_emitter_frame {
 	uint lag_block;
 };
 
+//Bytes 96..127 of tfx_ribbon_emitter, only loaded when tfx_ribbon_stretched is set
+struct tfx_ribbon_endpoint_frame {
+	float3 path_origin;
+	uint chord_axis;
+	float effect_scale;
+	float axial_scale;
+	float captured_axial_scale;
+	uint endpoint_mode;
+};
+
 #if defined(TFX_FIXED_BINDINGS)
 tfx_ribbon_emitter_frame tfx_load_ribbon_emitter_frame(uint buffer_index, uint row) {
 	return tfx_fixed_ribbon_emitters.Load<tfx_ribbon_emitter_frame>(row * tfx_ribbon_emitter_row_bytes);
+}
+
+tfx_ribbon_endpoint_frame tfx_load_ribbon_endpoint_frame(uint buffer_index, uint row) {
+	return tfx_fixed_ribbon_emitters.Load<tfx_ribbon_endpoint_frame>(row * tfx_ribbon_emitter_row_bytes + tfx_ribbon_endpoint_offset);
 }
 
 //What the ribbon vertex shader needs of the emitter: .x = lookup_offset, .y = start_frame_index, .z = alpha_threshold as uint bits
@@ -1357,6 +1378,17 @@ TFX_BINDLESS_ACCESS tfx_ribbon_emitter_frame tfx_load_ribbon_emitter_frame(uint 
 	frame.start_frame_index = TFX_RIBBON_EMITTER_ROW(buffer_index, row).start_frame_index;
 	frame.lag_time = TFX_RIBBON_EMITTER_ROW(buffer_index, row).lag_time;
 	frame.lag_block = TFX_RIBBON_EMITTER_ROW(buffer_index, row).lag_block;
+	return frame;
+}
+
+TFX_BINDLESS_ACCESS tfx_ribbon_endpoint_frame tfx_load_ribbon_endpoint_frame(uint buffer_index, uint row) {
+	tfx_ribbon_endpoint_frame frame;
+	frame.path_origin = TFX_RIBBON_EMITTER_ROW(buffer_index, row).path_origin;
+	frame.chord_axis = TFX_RIBBON_EMITTER_ROW(buffer_index, row).chord_axis;
+	frame.effect_scale = TFX_RIBBON_EMITTER_ROW(buffer_index, row).effect_scale;
+	frame.axial_scale = TFX_RIBBON_EMITTER_ROW(buffer_index, row).axial_scale;
+	frame.captured_axial_scale = TFX_RIBBON_EMITTER_ROW(buffer_index, row).captured_axial_scale;
+	frame.endpoint_mode = TFX_RIBBON_EMITTER_ROW(buffer_index, row).endpoint_mode;
 	return frame;
 }
 
@@ -1677,6 +1709,7 @@ static const uint tfx_ribbon_graph_hue_overlength = 24;
 static const uint tfx_ribbon_active = 1 << 0;
 static const uint tfx_ribbon_relative = 1 << 1;
 static const uint tfx_ribbon_random_morph = 1 << 2;
+static const uint tfx_ribbon_stretched = 1 << 3;
 static const uint tfx_ribbon_flags_shift = 24;
 static const uint tfx_ribbon_start_index_mask = 0x00FFFFFFu;
 
@@ -4927,8 +4960,9 @@ void tfx_build_ribbon_segment(tfx_ribbon_bucket_globals push, uint global_index)
 	const tfx_ribbon ribbon = tfx_load_ribbon(push.ribbons_index, global_ribbon_index);
 	const float ribbon_age = float(ribbon.age_width & 0xFFFFu) * (1.0 / 65535.0);
 	const float ribbon_width = tfx_half_to_float(ribbon.age_width >> 16);
-	const float effect_scale = tfx_half_to_float(ribbon.scale & 0xFFFFu);
+	float effect_scale = tfx_half_to_float(ribbon.scale & 0xFFFFu);
 	const uint ribbon_flags = ribbon.start_index_flags >> tfx_ribbon_flags_shift;
+	const bool stretched = (ribbon_flags & tfx_ribbon_stretched) != 0u;
 	const uint emitter_index = (ribbon.emitter_index_phase_seed & 0xFFFFu) + push.emitter_offset;
 	const tfx_ribbon_emitter_frame emitter = tfx_load_ribbon_emitter_frame(push.emitters_index, emitter_index);
 	const uint lookup_offset = emitter.lookup_offset;
@@ -4978,15 +5012,30 @@ void tfx_build_ribbon_segment(tfx_ribbon_bucket_globals push, uint global_index)
 
 	const uint sample_count = emitter.sample_count_noise & 0xFFFFFFu;
 	const uint noise_packed = emitter.sample_count_noise >> 24;
-	const float3 current_segment_position = tfx_sample_ribbon_shape(push.ribbon_segments_index, int(local_segment_index), push.segment_count, base_segment_index, morph_base_segment_index, sample_count,
+	float3 current_segment_position = tfx_sample_ribbon_shape(push.ribbon_segments_index, int(local_segment_index), push.segment_count, base_segment_index, morph_base_segment_index, sample_count,
 		clip_offset, clip_size, morph_amount, morph_bias_graph, noise_envelope_graph, noise_amplitude, emitter.noise_frequency, noise_sample_offset, noise_packed);
 	//Towards the next segment, or from the previous one at the end
-	const float3 neighbour_segment_position = tfx_sample_ribbon_shape(push.ribbon_segments_index, neighbour_segment_index, push.segment_count, base_segment_index, morph_base_segment_index, sample_count,
+	float3 neighbour_segment_position = tfx_sample_ribbon_shape(push.ribbon_segments_index, neighbour_segment_index, push.segment_count, base_segment_index, morph_base_segment_index, sample_count,
 		clip_offset, clip_size, morph_amount, morph_bias_graph, noise_envelope_graph, noise_amplitude, emitter.noise_frequency, noise_sample_offset, noise_packed);
 
-	const float scale = tfx_ribbon_emitter_graph(push.graphs_index, lookup_offset, tfx_ribbon_graph_scale, ribbon_age) * effect_scale;
-	const float3 current_position = tfx_ribbon_world_position(current_segment_position, scale, ribbon_quaternion, ribbon.position, emitter_quaternion, emitter_position);
-	const float3 neighbour_position = tfx_ribbon_world_position(neighbour_segment_position, scale, ribbon_quaternion, ribbon.position, neighbour_emitter_quaternion, neighbour_emitter_position);
+	float segment_scale = tfx_ribbon_emitter_graph(push.graphs_index, lookup_offset, tfx_ribbon_graph_scale, ribbon_age);
+	if (stretched) {
+		const tfx_ribbon_endpoint_frame endpoint = tfx_load_ribbon_endpoint_frame(push.emitters_index, emitter_index);
+		const float axial = relative ? lerp(endpoint.captured_axial_scale, endpoint.axial_scale, push.lerp) : effect_scale;
+		effect_scale = endpoint.effect_scale;
+		//Endpoints own the axial span from A to B; the ribbon scale graph scales only the perpendicular profile in axial mode
+		const float perpendicular = endpoint.endpoint_mode == 2u ? axial : effect_scale * segment_scale;
+		const float3 chord = tfx_unpack_octahedral_normal(endpoint.chord_axis);
+		const float3 current_local = current_segment_position - endpoint.path_origin;
+		current_segment_position = current_local * perpendicular + chord * (dot(current_local, chord) * (axial - perpendicular));
+		const float3 neighbour_local = neighbour_segment_position - endpoint.path_origin;
+		neighbour_segment_position = neighbour_local * perpendicular + chord * (dot(neighbour_local, chord) * (axial - perpendicular));
+		segment_scale = 1.0;
+	} else {
+		segment_scale *= effect_scale;
+	}
+	const float3 current_position = tfx_ribbon_world_position(current_segment_position, segment_scale, ribbon_quaternion, ribbon.position, emitter_quaternion, emitter_position);
+	const float3 neighbour_position = tfx_ribbon_world_position(neighbour_segment_position, segment_scale, ribbon_quaternion, ribbon.position, neighbour_emitter_quaternion, neighbour_emitter_position);
 	const float3 world_forward = tfx_safe_normalize(has_next ? neighbour_position - current_position : current_position - neighbour_position);
 	float3 right;
 
@@ -5120,7 +5169,7 @@ static const uint tfx_trail_style_tile_uv = 1u << 1;
 static const uint tfx_trail_style_use_library_uv_graphs = 1u << 2;
 static const uint tfx_trail_style_blade = 1u << 3;
 
-//Byte offsets of the trail style fields packed inside a 96-byte tfx_ribbon_emitter row (see tfx__build_gpu_trail_style_row)
+//Byte offsets of the trail style fields packed inside a 128-byte tfx_ribbon_emitter row (see tfx__build_gpu_trail_style_row)
 static const uint tfx_trail_style_lookup_offset = 8;
 static const uint tfx_trail_style_uv_offset_offset = 16;
 static const uint tfx_trail_style_uv_scale_offset = 20;
@@ -5153,7 +5202,7 @@ struct tfx_trail_style_frame {
 };
 
 #if defined(TFX_FIXED_BINDINGS)
-//Load only the used fields by explicit byte offset so WGSL never emits a full 96-byte struct load per member
+//Load only the used fields by explicit byte offset so WGSL never emits a full 128-byte struct load per member
 tfx_trail_style_frame tfx_load_trail_style(uint buffer_index, uint row) {
 	const uint base = row * tfx_ribbon_emitter_row_bytes;
 	tfx_trail_style_frame frame;

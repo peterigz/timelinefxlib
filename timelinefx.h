@@ -586,6 +586,16 @@ typedef enum {
 	tfxLetFree
 } tfx_line_traversal_end_behaviour;
 
+//How an emitter responds when its effect or user spawn location has endpoints set. Append only.
+typedef enum {
+	tfxEndpointMode_auto            = 0,	//Line and open Path/Ribbon stretch axially; closed Path and other shapes pin to Start
+	tfxEndpointMode_stretch_axial   = 1,	//Span start to end, scaling along the chord axis only
+	tfxEndpointMode_stretch_uniform = 2,	//Span start to end, scaling uniformly along all three axes
+	tfxEndpointMode_start           = 3,	//Anchor at the start endpoint (opt out of stretching)
+	tfxEndpointMode_end             = 4,	//Anchor at the end endpoint
+	tfxEndpointMode_max
+} tfx_endpoint_mode;
+
 typedef enum {
 	tfxBillboarding_align_to_camera                             = 0,            //Align to Camera only
 	tfxBillboarding_free_align                                  = 1,            //Free align
@@ -1380,6 +1390,8 @@ typedef struct tfx_ribbon_batch_s {
 
 //Bytes per ribbon the baked ribbon playback writes, for sizing its output buffer from tfx_impl_baked_frame_t ribbon_count
 #define tfxRIBBON_SIZE 48
+//Bytes per ribbon emitter row in tfx_ribbon_bucket_t's emitter buffer (tfx_gpu_ribbon_emitter_t / tfx_ribbon_emitter)
+#define tfxRIBBON_EMITTER_SIZE 128
 
 typedef struct tfx_ribbon_batch_sizes_s {
 	size_t segment_buffer_size_in_bytes;
@@ -3870,8 +3882,9 @@ location only last one update.
 One thing is shared rather than per location: an emitter set to spawn on a grid marches a single grid position for the whole emitter, so the
 locations take it in turns through the grid instead of each getting a grid of their own. Path emitters are the exception: each location gets
 its own rotated paths, rotation cycles, stagger, maximum paths and grid march, as if the effect were playing on its own there.
-Ribbons are always world space here: a ribbon is anchored where its location was when it spawned and stays there for its life, so relative
-position is ignored for a ribbon emitter spawning at user locations, and so is ribbon lag, which needs it.
+Non-relative ribbons are anchored where their location was when they spawned and stay there for their life. Relative ribbons follow their
+spawn location's position, rotation and endpoint stretch live, stop looping on soft expire and are removed when the location is removed.
+Ribbon lag is ignored at user spawn locations.
 The spawn amount of an emitter is per location and is taken from its amount graph at that location's age, so a burst that fades out does so
 at every location in turn. An emitter's delay also counts from when the location was added, and single shot emitters fire once per location.
 Every other graph is sampled at the effect's or emitter's own age as it would be for any effect, so it affects the particles of all the
@@ -3961,6 +3974,70 @@ targets are silent no-ops.
                            unless the effect was authored to fire along a different axis.
 */
 tfxAPI void tfx_PointSpawnLocationAt(tfx_stage stage, tfxSpawnLocationID location_id, float x, float y, float z, tfx_effect_face face);
+
+/*
+Add a spawn location spanning from a start point to an end point in TimelineFX +Y up space. Sets the location's
+position to start, records end as its endpoint, and orients its local +Y axis along end - start so emitters in the
+effect can stretch between the two points or pin to either end according to their tfx_endpoint_mode.
+Takes effect on the next tfx_UpdateStage without tweening from the origin.
+* @param stage             A pointer to a tfx_stage_t where the effect is being managed
+* @param effect_id         The id of the effect, returned when you added it to the stage
+* @param start_x, start_y, start_z   World coordinates of the start point (A)
+* @param end_x, end_y, end_z         World coordinates of the end point (B)
+* @param flags             A combination of tfxSpawnLocationAddFlags, or tfxSpawnLocationAdd_none
+* @returns                 A tfxSpawnLocationID, or tfxINVALID_SPAWN_LOCATION if the effect doesn't spawn at user locations
+*/
+tfxAPI tfxSpawnLocationID tfx_AddSpawnLocationEndpoints(tfx_stage stage, tfxEffectID effect_id, float start_x, float start_y, float start_z, float end_x, float end_y, float end_z, tfxSpawnLocationAddFlags flags);
+
+/*
+Vec3 overload of tfx_AddSpawnLocationEndpoints.
+* @param stage             A pointer to a tfx_stage_t where the effect is being managed
+* @param effect_id         The id of the effect, returned when you added it to the stage
+* @param start             A float[3] array containing the start point (A) in +Y up space
+* @param end               A float[3] array containing the end point (B) in +Y up space
+* @param flags             A combination of tfxSpawnLocationAddFlags, or tfxSpawnLocationAdd_none
+* @returns                 A tfxSpawnLocationID, or tfxINVALID_SPAWN_LOCATION if the effect doesn't spawn at user locations
+*/
+tfxAPI tfxSpawnLocationID tfx_AddSpawnLocationEndpointsVec3(tfx_stage stage, tfxEffectID effect_id, const float start[3], const float end[3], tfxSpawnLocationAddFlags flags);
+
+/*
+Move a spawn location's start and end points, aiming its local +Y axis along end - start. Both endpoints tween
+from their previous tick positions for spawn spacing and interpolation. When |end - start| is near zero, the
+previous orientation is kept and the stretch length becomes 0. Stale location ids are silent no-ops.
+* @param stage             A pointer to a tfx_stage_t where the effect is being managed
+* @param location_id       The id returned by tfx_AddSpawnLocation or tfx_AddSpawnLocationEndpoints
+* @param start_x, start_y, start_z   World coordinates of the start point (A)
+* @param end_x, end_y, end_z         World coordinates of the end point (B)
+*/
+tfxAPI void tfx_SetSpawnLocationEndpoints(tfx_stage stage, tfxSpawnLocationID location_id, float start_x, float start_y, float start_z, float end_x, float end_y, float end_z);
+
+/*
+Vec3 overload of tfx_SetSpawnLocationEndpoints.
+* @param stage             A pointer to a tfx_stage_t where the effect is being managed
+* @param location_id       The id returned by tfx_AddSpawnLocation or tfx_AddSpawnLocationEndpoints
+* @param start             A float[3] array containing the start point (A) in +Y up space
+* @param end               A float[3] array containing the end point (B) in +Y up space
+*/
+tfxAPI void tfx_SetSpawnLocationEndpointsVec3(tfx_stage stage, tfxSpawnLocationID location_id, const float start[3], const float end[3]);
+
+/*
+Move a spawn location's start and end points without tweening, snapping both captured endpoints so nothing is
+spawned along the jump. Use when retargeting a beam to a new pair of points. Stale location ids are silent no-ops.
+* @param stage             A pointer to a tfx_stage_t where the effect is being managed
+* @param location_id       The id returned by tfx_AddSpawnLocation or tfx_AddSpawnLocationEndpoints
+* @param start_x, start_y, start_z   World coordinates of the start point (A)
+* @param end_x, end_y, end_z         World coordinates of the end point (B)
+*/
+tfxAPI void tfx_TeleportSpawnLocationEndpoints(tfx_stage stage, tfxSpawnLocationID location_id, float start_x, float start_y, float start_z, float end_x, float end_y, float end_z);
+
+/*
+Vec3 overload of tfx_TeleportSpawnLocationEndpoints.
+* @param stage             A pointer to a tfx_stage_t where the effect is being managed
+* @param location_id       The id returned by tfx_AddSpawnLocation or tfx_AddSpawnLocationEndpoints
+* @param start             A float[3] array containing the start point (A) in +Y up space
+* @param end               A float[3] array containing the end point (B) in +Y up space
+*/
+tfxAPI void tfx_TeleportSpawnLocationEndpointsVec3(tfx_stage stage, tfxSpawnLocationID location_id, const float start[3], const float end[3]);
 
 /*
 Per location multipliers, the location's own version of the tfx_SetEffect*Multiplier functions, so one effect can drive sources that differ
@@ -4287,6 +4364,57 @@ Use tfx_SetEffectDirection when you already have a direction vector or hit norma
 *                        point into that space first, the same way you convert the effect's position going in.
 */
 tfxAPI void tfx_PointEffectAt(tfx_stage stage, tfxEffectID effect_id, float x, float y, float z, tfx_effect_face face);
+
+/*
+Span an effect between two world points (start -> end) in TimelineFX +Y up space. Places the effect's exact world
+position at start (bypassing authored handle/translation offsets), aims its local +Y axis along end - start while
+preserving tfx_SetEffectRoll, and stretches any Line, Path or Ribbon emitters whose tfx_endpoint_mode stretches.
+Other emitters pin to start or end according to their tfx_endpoint_mode.
+When |end - start| is near zero, the previous rotation is kept and the stretch length becomes 0.
+Call before tfx_UpdateStage, or once the update has completed (see the threading contract).
+* @param stage                       A pointer to a tfx_stage_t where the effect is being managed
+* @param effect_id                   The id of the effect, returned when you added it to the stage
+* @param start_x, start_y, start_z   World coordinates of the start point (A)
+* @param end_x, end_y, end_z         World coordinates of the end point (B)
+*/
+tfxAPI void tfx_SetEffectEndpoints(tfx_stage stage, tfxEffectID effect_id, float start_x, float start_y, float start_z, float end_x, float end_y, float end_z);
+
+/*
+Vec3 overload of tfx_SetEffectEndpoints.
+* @param stage           A pointer to a tfx_stage_t where the effect is being managed
+* @param effect_id       The id of the effect, returned when you added it to the stage
+* @param start           A float[3] array containing the start point (A) in +Y up space
+* @param end             A float[3] array containing the end point (B) in +Y up space
+*/
+tfxAPI void tfx_SetEffectEndpointsVec3(tfx_stage stage, tfxEffectID effect_id, const float start[3], const float end[3]);
+
+/*
+Span an effect between two world points without tweening from its previous endpoints, snapping captured positions
+and stretch length on the next update. Use when retargeting a beam to a new pair of points.
+Call before tfx_UpdateStage, or once the update has completed (see the threading contract).
+* @param stage                       A pointer to a tfx_stage_t where the effect is being managed
+* @param effect_id                   The id of the effect, returned when you added it to the stage
+* @param start_x, start_y, start_z   World coordinates of the start point (A)
+* @param end_x, end_y, end_z         World coordinates of the end point (B)
+*/
+tfxAPI void tfx_TeleportEffectEndpoints(tfx_stage stage, tfxEffectID effect_id, float start_x, float start_y, float start_z, float end_x, float end_y, float end_z);
+
+/*
+Vec3 overload of tfx_TeleportEffectEndpoints.
+* @param stage           A pointer to a tfx_stage_t where the effect is being managed
+* @param effect_id       The id of the effect, returned when you added it to the stage
+* @param start           A float[3] array containing the start point (A) in +Y up space
+* @param end             A float[3] array containing the end point (B) in +Y up space
+*/
+tfxAPI void tfx_TeleportEffectEndpointsVec3(tfx_stage stage, tfxEffectID effect_id, const float start[3], const float end[3]);
+
+/*
+Stop spanning an effect between endpoints, returning its emitters to their authored line/path lengths from the next
+tfx_UpdateStage. Call before tfx_UpdateStage, or once the update has completed (see the threading contract).
+* @param stage           A pointer to a tfx_stage_t where the effect is being managed
+* @param effect_id       The id of the effect, returned when you added it to the stage
+*/
+tfxAPI void tfx_ClearEffectEndpoints(tfx_stage stage, tfxEffectID effect_id);
 
 /*
 Set the emitter width multiplier of an effect. It multiplies the width of every emitter in the effect, an easy way to resize area, line, ellipse
@@ -5526,6 +5654,17 @@ Vec3 overload of tfx_SetTemplateEmitterForceOrigin.
 * @param origin					 XYZ coordinates of the force origin
 */
 tfxAPI void tfx_SetTemplateEmitterForceOriginVec3(tfx_effect_template t, const char *emitter_path, tfxU32 force_index, const float origin[3]);
+
+/*
+Set how a particle or ribbon emitter in an effect template responds when the effect or a user spawn location is
+driven with endpoints (tfx_SetEffectEndpoints / tfx_SetSpawnLocationEndpoints). Convenience wrapper around
+tfx_SetTemplatePropertyU32 for "endpoint_mode"; recorded on the template and replayed across tfx_RefreshLibrary.
+* @param effect_template        Handle to a valid effect template
+* @param emitter_path           "Effect/Emitter", or the emitter's tfx_GetDescriptorPath
+* @param mode                   One of the tfx_endpoint_mode values
+* @returns bool                 True if the mode was applied; false on invalid path or enum value (prints a tip)
+*/
+tfxAPI bool tfx_SetTemplateEmitterEndpointMode(tfx_effect_template effect_template, const char *emitter_path, tfx_endpoint_mode mode);
 
 /*
 Scale all nodes on an emitter graph. Scaling a color graph gives the emitter a color ramp row and particle properties entry of its

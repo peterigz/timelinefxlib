@@ -2991,6 +2991,9 @@ typedef enum {
 
 typedef enum {
 	tfxEmitterStateFlags_none                                   = 0,
+	tfxEmitterStateFlags_endpoint_stretched                     = 1 << 0,       //Line or Path emitter actively stretched between effect or user-spawn-location endpoints
+	tfxEmitterStateFlags_endpoint_uniform                       = 1 << 1,       //Uniform stretch mode (axial and perpendicular both scale by L / L0)
+	tfxEmitterStateFlags_endpoint_pin_end                       = 1 << 2,       //Pinned to endpoint B (world_endpoint_end / tweaks.end_position)
 	tfxEmitterStateFlags_stop_spawning                          = 1 << 3,       //Tells the emitter to stop spawning
 	tfxEmitterStateFlags_remove                                 = 1 << 4,       //Tells the effect/emitter to remove itself from the effect manager immediately
 	tfxEmitterStateFlags_no_tween_this_update                   = 1 << 7,       //Internal flag generally, but you could use it if you want to teleport the effect to another location
@@ -3012,6 +3015,9 @@ typedef enum {
 
 typedef enum {
 	tfxRibbonEmitterStateFlags_none                             = 0,
+	tfxRibbonEmitterStateFlags_endpoint_stretched               = 1 << 0,       //Ribbon emitter actively stretched between effect or user-spawn-location endpoints
+	tfxRibbonEmitterStateFlags_endpoint_pin_end                 = 1 << 1,       //Pinned to endpoint B (world_endpoint_end / tweaks.end_position)
+	tfxRibbonEmitterStateFlags_follows_user_locations           = 1 << 2,       //Relative ribbon emitter on a user-spawn-location effect, live-tracked per ribbon on CPU
 	tfxRibbonEmitterStateFlags_remove                           = 1 << 4,       //Tells the effect/emitter to remove itself from the effect manager immediately
 	tfxRibbonEmitterStateFlags_no_tween_this_update             = 1 << 7,       //Same bit as tfxEffectStateFlags_no_tween_this_update so it can be inherited from the effect
 	tfxRibbonEmitterStateFlags_single_shot_done                 = 1 << 17,
@@ -3023,6 +3029,7 @@ typedef enum {
 	tfxRibbonFlags_active	                                    = 1 << 0,
 	tfxRibbonFlags_relative                                     = 1 << 1,
 	tfxRibbonFlags_random_morph                                 = 1 << 2,
+	tfxRibbonFlags_stretched                                    = 1 << 3,
 } tfx_ribbon_flag_bits;
 
 typedef enum {
@@ -3079,6 +3086,7 @@ typedef enum {
 	tfxEffectStateFlags_hold_age                                = 1 << 15,      //Set by tfx__hold_effect_age: the effect and its emitters take their ages from held_age instead of advancing
 	tfxEffectStateFlags_override_global_forces                  = 1 << 16,      //Set by tfx_SetEffectEnableGlobalForces, overrides per-emitter flags
 	tfxEffectStateFlags_enable_global_forces                    = 1 << 17,      //Value of the effect-level global forces override
+	tfxEffectStateFlags_has_endpoints                           = 1 << 18,      //Set by tfx_SetEffectEndpoints, stretches/pins emitters between local_position and endpoint_end
 	tfxEffectStateFlags_no_tween                                = 1 << 20
 } tfx_effect_state_flag_bits;
 
@@ -5138,6 +5146,7 @@ typedef struct tfx_path_set_s {
 
 //Samples taken per catmull-rom span when building the arc length lookup table
 #define tfxPATH_ARC_LENGTH_SAMPLES_PER_SPAN 16
+#define tfxENDPOINT_MIN_LENGTH 1e-5f
 
 typedef struct tfx_path_buffers_s {
 	tfx_vector_t<tfx_vec3_t> nodes;
@@ -5196,6 +5205,11 @@ typedef struct tfx_path_settings_s {
 	tfx_vec3_t offset;
 	tfx_path_extrusion_type extrusion_type;
 	float total_length;						//Derived from the arc length lut, not serialized
+	tfx_vec3_t start_point;					//Authored spline start (nodes[1] + offset), not serialized
+	tfx_vec3_t end_point;					//Authored spline end (nodes[node_count - 2] + offset), not serialized
+	tfx_vec3_t chord_axis;					//Unit vector from start_point to end_point ({0,1,0} when degenerate), not serialized
+	float chord_length;						//Distance from start_point to end_point (0 when degenerate), not serialized
+	tfx_quaternion_t chord_align_rotation;	//Maps chord_axis onto +Y (identity when degenerate), not serialized
 } tfx_path_settings_t;
 
 typedef struct tfx_emitter_path_s {
@@ -5549,6 +5563,7 @@ typedef struct tfx_shared_emitter_properties_s {
 	tfxU32 spawn_map_resolution;
 	tfxU32 spawn_map_threshold;
 	tfxU32 spawn_map_channel;
+	tfx_endpoint_mode endpoint_mode;
 } tfx_shared_properties_t;
 
 typedef struct tfx_ribbon_bucket_info_s {
@@ -5697,6 +5712,9 @@ typedef struct TFX_ALIGN_AFFIX(16) tfx_particle_emitter_state_s {
 	tfxU32 spawn_counter;
 	float single_decay_age;							//Milliseconds since the single burst, drives the decay tail
 	tfxEmitterStateFlags state_flags;
+	float authored_line_length;						//Cached once on reset for tfxLine emitters (tfx_GetEmitterLineLength), 0 otherwise
+	float endpoint_axial_scale;						//World chord ratio divided by overall_scale, 1 when inactive
+	float endpoint_perpendicular_scale;				//1 in axial mode or inactive, endpoint_axial_scale in uniform mode
 	tfxU32 ribbon_spawn_cursor;						//Spawn on ribbon: the ribbon the next particle spawns on
 	tfxU32 path_slot_count;							//Slots per path set, path_slots holds this many for each set
 	tfx_vector_t<tfx_location_spawn_ordinal_t> location_spawn_ordinals;	//Indexed by user spawn location slot
@@ -5766,6 +5784,13 @@ typedef struct TFX_ALIGN_AFFIX(16) tfx_effect_state_s {
 	float lod_position;					//segment + t across the LoD nodes this tick, negative when LoD is off or the effect spawns at user locations
 	tfxU32 lod_held_emitters;			//Emitters with nothing alive that LoD is holding back this update, which keep the effect from timing out
 
+	//Endpoints driven by tfx_SetEffectEndpoints / tfx_TeleportEffectEndpoints
+	tfx_vec3_t endpoint_end;			//Target end world position set by host
+	tfx_vec3_t world_endpoint_end;		//Current tick/substep world end position
+	tfx_vec3_t captured_endpoint_end;	//Previous tick/substep world end position
+	float endpoint_length;				//Current tick/substep |world_endpoint_end - world_position|
+	float captured_endpoint_length;		//Previous tick/substep length, for relative ribbon interpolation
+
 } tfx_effect_state_t;
 
 tfxINTERNAL inline bool tfx__emitter_uses_global_forces(const tfx_effect_state_t &effect, const tfx_particle_emitter_state_t &emitter) {
@@ -5803,9 +5828,11 @@ typedef struct tfx_ribbon_soa_s {
 	float *max_age;
 	float *random_age;
 	float *image_frame;
-	tfxU32 *path_index;
+	tfxU32 *spawn_location;                 //Packed user spawn location (slot | generation << 20) for location-tracking relative ribbons
 	tfxU32 *single_loop_count;
 	tfxU32 *uid;
+	tfxU64 *local_quaternion;               //Packed R_align * per_path_q for location-tracking relative ribbons
+	tfx_vec3_t *local_offset;               //Local spawn shape + splatter offset for location-tracking relative ribbons
 } tfx_ribbon_soa_t;
 
 //A lag ring is a block in its bucket's segments: a header row, a position row per sample, then a row per two packed quaternions
@@ -5838,12 +5865,20 @@ typedef struct tfx_gpu_ribbon_emitter_s {
 	float lag_time;							//0 when the emitter isn't lagging, which is the only thing the kernel checks before reading lag_block
 	tfxU32 lag_block;						//The lag ring's header row in the bucket's segments, see tfx__update_ribbon_lag_ring
 	float alpha_threshold;
+	//Bytes 96..127 (loaded in timelinefx.slang only when tfxRibbonFlags_stretched is set)
+	tfx_vec3_t path_origin;					//96..107: authored path start_point (P0)
+	tfxU32 chord_axis;						//108..111: octahedral-packed unit chord_axis
+	float effect_scale;						//112..115: parent effect overall_scale (width and axial perpendicular scale)
+	float axial_scale;						//116..119: live L / L0 for relative stretched ribbons
+	float captured_axial_scale;				//120..123: previous tick L / L0 for push.lerp interpolation
+	tfxU32 endpoint_mode;					//124..127: 0 = none, 1 = axial, 2 = uniform
 } tfx_gpu_ribbon_emitter_t;
 
 //Size must agree with the shader struct size
-tfx__static_assert(sizeof(tfx_gpu_ribbon_emitter_t) == 96);
+tfx__static_assert(sizeof(tfx_gpu_ribbon_emitter_t) == 128);
 //The fixed bindings in timelinefx.slang load these by offset
 tfx__static_assert(offsetof(tfx_gpu_ribbon_emitter_t, angle_type) == 12 && offsetof(tfx_gpu_ribbon_emitter_t, fixed_angle_normal) == 64 && offsetof(tfx_gpu_ribbon_emitter_t, alpha_threshold) == 92);
+tfx__static_assert(offsetof(tfx_gpu_ribbon_emitter_t, path_origin) == 96 && offsetof(tfx_gpu_ribbon_emitter_t, chord_axis) == 108 && offsetof(tfx_gpu_ribbon_emitter_t, effect_scale) == 112 && offsetof(tfx_gpu_ribbon_emitter_t, axial_scale) == 116 && offsetof(tfx_gpu_ribbon_emitter_t, captured_axial_scale) == 120 && offsetof(tfx_gpu_ribbon_emitter_t, endpoint_mode) == 124);
 
 //---- GPU compute particle buffer management ----
 
@@ -6007,6 +6042,11 @@ typedef struct TFX_ALIGN_AFFIX(16) tfx_ribbon_emitter_state_s {
 	tfxU32 lag_ring_size_log2;
 	tfxU32 lag_newest;
 	tfxU32 lag_count;
+
+	//Endpoints state resolved each update
+	float endpoint_axial_scale;						//Live L / L0 for effect-level stretched ribbons, 1 when inactive
+	float captured_endpoint_axial_scale;			//Previous tick L / L0 for push.lerp interpolation
+	tfx_endpoint_mode endpoint_mode;				//Resolved endpoint mode for this update
 } tfx_ribbon_emitter_state_t;
 
 enum tfx_bookmark_flag_bits {
@@ -6809,6 +6849,7 @@ typedef enum {
 	tfxUserSpawnLocationFlags_expiring = 1 << 5,		//Soft expired: counting down AND not spawning, so looping singles stop looping
 	tfxUserSpawnLocationFlags_has_shape_scale = 1 << 6,	//An emitter width, height or depth multiplier isn't 1
 	tfxUserSpawnLocationFlags_fresh = 1 << 7,			//Added or restarted, so its first tick sees age 0 and fires single shots at delay 0
+	tfxUserSpawnLocationFlags_has_endpoints = 1 << 8,	//Set by tfx_SetSpawnLocationEndpoints / tfx_AddSpawnLocationEndpoints
 } tfx_user_spawn_location_flag_bits;
 
 typedef enum {
@@ -6820,6 +6861,7 @@ typedef enum {
 	tfxUserSpawnLocationRequestFlags_paused = 1 << 5,
 	tfxUserSpawnLocationRequestFlags_expiring = 1 << 6,			//Never cleared, a soft expire can't be taken back
 	tfxUserSpawnLocationRequestFlags_expire_effect = 1 << 7,
+	tfxUserSpawnLocationRequestFlags_has_endpoints = 1 << 8,	//End position and length are active in requested_tweaks
 } tfx_user_spawn_location_request_flag_bits;
 
 typedef enum {
@@ -6830,6 +6872,7 @@ typedef enum {
 	tfxUserSpawnLocationListFlags_expire_when_empty = 1 << 4,	//A location was added with tfxSpawnLocationAdd_expire_effect, so the effect soft expires when the list empties
 	tfxUserSpawnLocationListFlags_has_had_location = 1 << 5,	//So diagnostics can tell an effect that played out from one that never started
 	tfxUserSpawnLocationListFlags_empty_tip_checked = 1 << 6,	//So the first update with no locations only checks the once-per-effect tip once
+	tfxUserSpawnLocationListFlags_has_endpoints = 1 << 7,		//Rebuilt each update: at least one active location has endpoints
 } tfx_user_spawn_location_list_flag_bits;
 
 //Ordered so everything the per particle gather reads comes first: position and captured_position for the transform, flags and generation
@@ -6853,6 +6896,9 @@ typedef struct tfx_user_spawn_tweaks_s {
 	float largest_life_multiplier;					//At least 1, the longest anything spawned here can live relative to the effect, which countdowns must cover
 	float expire_countdown;							//Milliseconds left before a soft expiring location frees its slot
 	tfxU32 user_data;								//tfx_SetSpawnLocationUserData
+	tfx_vec3_t end_position;						//Current end point (B) when tfxUserSpawnLocationFlags_has_endpoints is set
+	tfx_vec3_t captured_end_position;				//Previous tick end point (B) for tweening and relative Pin to End interpolation
+	float endpoint_length;							//Current |end_position - position|, 0 when degenerate or inactive
 } tfx_user_spawn_tweaks_t;
 
 //What the host last asked for at a slot, written straight by the tfx_*SpawnLocation api and copied into the live location by the
@@ -6869,6 +6915,8 @@ typedef struct tfx_user_spawn_requested_tweaks_s {
 	tfx_user_spawn_multipliers_t multipliers;
 	float expire_time;								//0 means work it out from the effect's longest lived emitter when it's applied
 	tfxU32 user_data;
+	tfx_vec3_t end_position;
+	float endpoint_length;
 } tfx_user_spawn_requested_tweaks_t;
 
 #ifdef __cplusplus
@@ -6891,6 +6939,9 @@ typedef struct tfx_user_spawn_locations_s {
 	//Where this list's table went in the GPU frame, valid while gpu_frame_fetch matches the stage's gpu_fetch_count
 	tfxU32 gpu_frame_offset;
 	tfxU32 gpu_frame_fetch;
+	//Lazily packed Pin to End table in the GPU frame, valid while gpu_end_frame_fetch matches the stage's gpu_fetch_count
+	tfxU32 gpu_end_frame_offset;
+	tfxU32 gpu_end_frame_fetch;
 } tfx_user_spawn_locations_t;
 #endif
 
@@ -7973,6 +8024,49 @@ tfxINTERNAL void tfx__insertion_sort_depth(tfx_work_queue_t *queue, void *work_e
 tfxINTERNAL tfx_vec3_t tfx__normalize_vec3(tfx_vec3_t const *v);
 tfxINTERNAL tfx_vec3_t tfx__cross_product_vec3(tfx_vec3_t a, tfx_vec3_t b);
 tfxINTERNAL float tfx__dot_product_vec3(const tfx_vec3_t *a, const tfx_vec3_t *b) { return (a->x * b->x + a->y * b->y + a->z * b->z); }
+tfxINTERNAL inline tfx_quaternion_t tfx__conjugate_quaternion(const tfx_quaternion_t &quaternion) { return tfx_quaternion_t(quaternion.w, -quaternion.x, -quaternion.y, -quaternion.z); }
+tfxINTERNAL inline tfx_endpoint_mode tfx__resolve_endpoint_mode(tfx_endpoint_mode mode, bool is_ribbon, tfx_emission_type emission_type, const tfx_emitter_path_t *path) {
+	if (!is_ribbon && (emission_type == tfxOtherEmitter || emission_type == tfxSpawnOnRibbon)) {
+		return tfxEndpointMode_start;
+	}
+	if (mode == tfxEndpointMode_start || mode == tfxEndpointMode_end) {
+		return mode;
+	}
+	if (is_ribbon) {
+		if (!path || path->settings.chord_length <= tfxENDPOINT_MIN_LENGTH) {
+			return tfxEndpointMode_start;
+		}
+		return mode == tfxEndpointMode_stretch_uniform ? tfxEndpointMode_stretch_uniform : tfxEndpointMode_stretch_axial;
+	}
+	if (emission_type == tfxLine) {
+		return tfxEndpointMode_stretch_axial;
+	}
+	if (emission_type == tfxPath) {
+		if (!path || path->settings.chord_length <= tfxENDPOINT_MIN_LENGTH) {
+			return tfxEndpointMode_start;
+		}
+		return mode == tfxEndpointMode_stretch_uniform ? tfxEndpointMode_stretch_uniform : tfxEndpointMode_stretch_axial;
+	}
+	return tfxEndpointMode_start;
+}
+tfxINTERNAL inline bool tfx__endpoint_mode_stretches(tfx_endpoint_mode resolved) {
+	return resolved == tfxEndpointMode_stretch_axial || resolved == tfxEndpointMode_stretch_uniform;
+}
+tfxINTERNAL inline tfx_vec3_t tfx__stretch_path_point(const tfx_vec3_t &point, const tfx_vec3_t &path_origin, const tfx_vec3_t &chord_axis, float axial_scale, float perpendicular_scale) {
+	const tfx_vec3_t local = point - path_origin;
+	const float along_chord = tfx__dot_product_vec3(&local, &chord_axis);
+	return local * perpendicular_scale + chord_axis * (along_chord * (axial_scale - perpendicular_scale));
+}
+tfxINTERNAL inline tfx_vec3_t tfx__stretch_path_direction(const tfx_vec3_t &direction, const tfx_vec3_t &chord_axis, float axial_scale, float perpendicular_scale) {
+	const float along_chord = tfx__dot_product_vec3(&direction, &chord_axis);
+	return direction * perpendicular_scale + chord_axis * (along_chord * (axial_scale - perpendicular_scale));
+}
+tfxINTERNAL inline float tfx__endpoint_line_scale(float endpoint_length, float authored_line_length, float overall_scale) {
+	if (overall_scale <= 0.f || authored_line_length <= tfxENDPOINT_MIN_LENGTH) {
+		return 0.f;
+	}
+	return endpoint_length / (authored_line_length * overall_scale);
+}
 tfxINTERNAL inline tfx_vec3_t tfx__normalize_vec3_fast(tfx_vec3_t const *v) { return *v * tfx__quake_sqrt(tfx__dot_product_vec3(v, v)); }
 tfxINTERNAL tfxU32 tfx__pack10bit_unsigned(tfx_vec3_t const *v);
 tfxINTERNAL tfx_vec3_t tfx__unpack10bit_unsigned(tfxU32 in);
@@ -8630,6 +8724,13 @@ struct tfx_position_policy_context {
 	tfx_location_fluctuation_t location_fluctuations[tfxMAX_FORCES];	//Indexed like ctx.forces->resolved_forces
 	tfx_user_spawn_locations_t *global_relative_locations;				//Non-null when a relative bank transforms global forces through user spawn locations
 	tfx_vec3_t global_relative_handle;
+	tfxWideFloat endpoint_path_origin_x, endpoint_path_origin_y, endpoint_path_origin_z;
+	tfxWideFloat endpoint_chord_axis_x, endpoint_chord_axis_y, endpoint_chord_axis_z;
+	tfxWideFloat endpoint_axial_scale, endpoint_perpendicular_scale;
+	tfx_quaternion_t endpoint_chord_align_rotation;
+	tfx_user_spawn_locations_t *endpoint_user_spawn_locations;			//Non-null when stretched path particles take endpoint_length per user spawn location
+	float endpoint_inverse_chord_scale;
+	bool endpoint_uniform;
 };
 
 //Control setup policies
@@ -9040,7 +9141,7 @@ struct tfx_gathered_locations_t {
 
 //Forced inline so the hot loop stays flat without callee-saved vector register spills
 template <bool need_age>
-tfxINTERNAL tfxFORCE_INLINE bool tfx__wide_gather_spawn_locations(const tfx_user_spawn_locations_t *location_list, const tfxU32 *spawn_locations, bool need_position, bool need_rotation, bool read_age, tfx_gathered_locations_t &out) {
+tfxINTERNAL tfxFORCE_INLINE bool tfx__wide_gather_spawn_locations(const tfx_user_spawn_locations_t *location_list, const tfxU32 *spawn_locations, bool need_position, bool need_rotation, bool read_age, tfx_gathered_locations_t &out, bool pin_to_end = false) {
 	out.position_x = tfxWideSetZero;
 	out.position_y = tfxWideSetZero;
 	out.position_z = tfxWideSetZero;
@@ -9071,10 +9172,13 @@ tfxINTERNAL tfxFORCE_INLINE bool tfx__wide_gather_spawn_locations(const tfx_user
 			out.age = tfxWideSetSingle((float)location.age);
 		}
 		if (need_position) {
-			out.shared_position = location.position;
-			out.position_x = tfxWideSetSingle(location.position.x);
-			out.position_y = tfxWideSetSingle(location.position.y);
-			out.position_z = tfxWideSetSingle(location.position.z);
+			const tfx_vec3_t &position = (pin_to_end && (location.flags & tfxUserSpawnLocationFlags_has_endpoints))
+				? location_list->tweaks[slot].end_position
+				: location.position;
+			out.shared_position = position;
+			out.position_x = tfxWideSetSingle(position.x);
+			out.position_y = tfxWideSetSingle(position.y);
+			out.position_z = tfxWideSetSingle(position.z);
 		}
 		if (need_rotation) {
 			out.rotation_xy = tfxWideSetSinglei((int)(tfxU32)(location.packed_rotation & 0xFFFFFFFF));
@@ -9095,7 +9199,9 @@ tfxINTERNAL tfxFORCE_INLINE bool tfx__wide_gather_spawn_locations(const tfx_user
 		if (slot < location_list->locations.current_size) {
 			const tfx_user_spawn_location_t &location = location_list->locations[slot];
 			live = (location.flags & tfxUserSpawnLocationFlags_active) && tfx__spawn_location_local_id(slot, location.generation) == local_id;
-			position = location.position;
+			position = (pin_to_end && (location.flags & tfxUserSpawnLocationFlags_has_endpoints))
+				? location_list->tweaks[slot].end_position
+				: location.position;
 			packed_rotation = location.packed_rotation;
 			if (need_age) {
 				age = location.age;
@@ -9145,7 +9251,8 @@ tfxINTERNAL tfxFORCE_INLINE void tfx__wide_location_frame(tfxU32 index, const tf
 	frame.location_time = tfxWideSetZero;
 
 	tfx_gathered_locations_t gathered;
-	const bool any_alive = tfx__wide_gather_spawn_locations<true>(location_list, &bank.spawn_location[index], !in_place, frame.rotated, timed, gathered);
+	const bool pin_to_end = (ctx.emitter->state_flags & tfxEmitterStateFlags_endpoint_pin_end) != 0;
+	const bool any_alive = tfx__wide_gather_spawn_locations<true>(location_list, &bank.spawn_location[index], !in_place, frame.rotated, timed, gathered, pin_to_end);
 	frame.first_id = gathered.first_id;
 	frame.shared_location = gathered.shared_location;
 	frame.alive_mask = gathered.alive_mask;
@@ -9621,7 +9728,8 @@ struct tfx_apply_global_forces_relative {
 		const bool include_wind = (ctx.flags & tfx_ctx_policy_flag_global_relative_wind) != 0;
 
 		tfx_gathered_locations_t gathered;
-		if (!tfx__wide_gather_spawn_locations<false>(location_list, &bank.spawn_location[index], need_position_forces, has_rotation, false, gathered)) {
+		const bool pin_to_end = (ctx.emitter->state_flags & tfxEmitterStateFlags_endpoint_pin_end) != 0;
+		if (!tfx__wide_gather_spawn_locations<false>(location_list, &bank.spawn_location[index], need_position_forces, has_rotation, false, gathered, pin_to_end)) {
 			return;
 		}
 
@@ -9831,6 +9939,7 @@ tfxINTERNAL tfxFORCE_INLINE void tfx__wide_catmull_rom_spline_3d(tfxWideArrayi *
 	*out_z = tfxWideMul(tfxWideAdd(tfxWideAdd(tfxWideAdd(tfxWideMul(pz0, b0), tfxWideMul(pz1, b1)), tfxWideMul(pz2, b2)), tfxWideMul(pz3, b3)), tfxWideSetSingle(.5f));
 }
 
+template <bool endpoint_stretched>
 struct tfx_apply_path_position {
 	//Forced inline so the path position loop stays flat under AVX without per-block vector spills
 	static tfxFORCE_INLINE void apply(tfxU32 index, tfx_stage pm, tfx_particle_soa_t &bank, tfx_position_policy_context &ctx) {
@@ -9843,6 +9952,53 @@ struct tfx_apply_path_position {
 		tfxWideArray point_x;
 		tfxWideArray point_z;
 		tfx__wide_catmull_rom_spline_3d(&node_index, t.m, ctx.path->buffers.node_soa.x, ctx.path->buffers.node_soa.y, ctx.path->buffers.node_soa.z, &point_x.m, &ctx.position_y.m, &point_z.m);
+		if (endpoint_stretched) {
+			tfxWideFloat local_x = tfxWideSub(point_x.m, ctx.endpoint_path_origin_x);
+			tfxWideFloat local_y = tfxWideSub(ctx.position_y.m, ctx.endpoint_path_origin_y);
+			tfxWideFloat local_z = tfxWideSub(point_z.m, ctx.endpoint_path_origin_z);
+			tfxWideFloat axial = ctx.endpoint_axial_scale;
+			tfxWideFloat perpendicular = ctx.endpoint_perpendicular_scale;
+			tfxWideInt has_endpoint_mask = tfxWideSetSinglei(-1);
+			if (ctx.endpoint_user_spawn_locations) {
+				tfxWideArray gathered_axial;
+				tfxWideArray gathered_perpendicular;
+				tfxWideArrayi gathered_mask;
+				const tfx_user_spawn_locations_t *location_list = ctx.endpoint_user_spawn_locations;
+				const tfxU32 location_count = location_list->locations.current_size;
+				for (tfxU32 lane = 0; lane != tfxDataWidth; ++lane) {
+					const tfxU32 slot = bank.spawn_location[index + lane] & tfxSPAWN_LOCATION_SLOT_MASK;
+					if (slot < location_count && (location_list->locations[slot].flags & tfxUserSpawnLocationFlags_has_endpoints)) {
+						const float lane_axial = location_list->tweaks[slot].endpoint_length * ctx.endpoint_inverse_chord_scale;
+						gathered_axial.a[lane] = lane_axial;
+						gathered_perpendicular.a[lane] = ctx.endpoint_uniform ? lane_axial : 1.f;
+						gathered_mask.a[lane] = -1;
+					} else {
+						gathered_axial.a[lane] = 1.f;
+						gathered_perpendicular.a[lane] = 1.f;
+						gathered_mask.a[lane] = 0;
+					}
+				}
+				axial = gathered_axial.m;
+				perpendicular = gathered_perpendicular.m;
+				has_endpoint_mask = gathered_mask.m;
+			}
+			tfxWideFloat along = tfxWideMulAdd(local_x, ctx.endpoint_chord_axis_x, tfxWideMulAdd(local_y, ctx.endpoint_chord_axis_y, tfxWideMul(local_z, ctx.endpoint_chord_axis_z)));
+			tfxWideFloat delta = tfxWideMul(along, tfxWideSub(axial, perpendicular));
+			tfxWideFloat stretched_x = tfxWideMulAdd(ctx.endpoint_chord_axis_x, delta, tfxWideMul(local_x, perpendicular));
+			tfxWideFloat stretched_y = tfxWideMulAdd(ctx.endpoint_chord_axis_y, delta, tfxWideMul(local_y, perpendicular));
+			tfxWideFloat stretched_z = tfxWideMulAdd(ctx.endpoint_chord_axis_z, delta, tfxWideMul(local_z, perpendicular));
+			tfx__wide_transform_quaternion_vec3(&ctx.endpoint_chord_align_rotation, &stretched_x, &stretched_y, &stretched_z);
+			if (ctx.endpoint_user_spawn_locations) {
+				tfxWideFloat mask_f = tfxWideCast(has_endpoint_mask);
+				point_x.m = tfxWideOr(tfxWideAnd(mask_f, stretched_x), tfxWideAndNot(mask_f, point_x.m));
+				ctx.position_y.m = tfxWideOr(tfxWideAnd(mask_f, stretched_y), tfxWideAndNot(mask_f, ctx.position_y.m));
+				point_z.m = tfxWideOr(tfxWideAnd(mask_f, stretched_z), tfxWideAndNot(mask_f, point_z.m));
+			} else {
+				point_x.m = stretched_x;
+				ctx.position_y.m = stretched_y;
+				point_z.m = stretched_z;
+			}
+		}
 		if (ctx.path->settings.extrusion_type == tfxExtrusionArc) {
 			tfxWideFloat sin_offset, cos_offset;
 			tfxWideSinCos(ctx.path_offset, &sin_offset, &cos_offset);

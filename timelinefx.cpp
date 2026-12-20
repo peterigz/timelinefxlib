@@ -3154,6 +3154,8 @@ tfxU32 tfx__add_emitter_path_attributes(tfx_library library) {
 	return index;
 }
 
+tfxINTERNAL tfx_quaternion_t tfx__quaternion_from_up_to(const tfx_vec3_t &normalised_direction);
+
 void tfx__build_path_nodes(tfx_emitter_path_t *path) {
 	tfxU32 node_count = (tfxU32)path->buffers.nodes.current_size;
 	if (node_count == 0) {
@@ -3193,6 +3195,28 @@ void tfx__build_path_nodes(tfx_emitter_path_t *path) {
 			path->buffers.node_soa.z[j] = nodes[j].z + offset.z;
 			path->buffers.node_soa.length[j] = 0.f;
 		}
+	}
+
+	if (node_count >= 4) {
+		path->settings.start_point = nodes[1] + offset;
+		path->settings.end_point = nodes[node_count - 2] + offset;
+		tfx_vec3_t chord = path->settings.end_point - path->settings.start_point;
+		const float chord_length = tfx__length_vec3(&chord);
+		if (chord_length > tfxENDPOINT_MIN_LENGTH) {
+			path->settings.chord_length = chord_length;
+			path->settings.chord_axis = chord * (1.f / chord_length);
+			path->settings.chord_align_rotation = tfx__conjugate_quaternion(tfx__quaternion_from_up_to(path->settings.chord_axis));
+		} else {
+			path->settings.chord_length = 0.f;
+			path->settings.chord_axis = { 0.f, 1.f, 0.f };
+			path->settings.chord_align_rotation = tfx_quaternion_t(1.f, 0.f, 0.f, 0.f);
+		}
+	} else {
+		path->settings.start_point = offset;
+		path->settings.end_point = offset;
+		path->settings.chord_length = 0.f;
+		path->settings.chord_axis = { 0.f, 1.f, 0.f };
+		path->settings.chord_align_rotation = tfx_quaternion_t(1.f, 0.f, 0.f, 0.f);
 	}
 
 	tfx__build_path_arc_lengths(path);
@@ -5673,6 +5697,7 @@ static const tfx_property_descriptor_t tfx__property_descriptors[] = {
 	TFX_PROPERTY_CLAMPED("spawn_map_threshold", tfxUInt, tfxPropertyOwner_shared, tfx_shared_properties_t, spawn_map_threshold, 1, 255, 0, tfxPropertyFlag_clamp_range | tfxPropertyFlag_on_emitter),
 	TFX_PROPERTY_FIELD("spawn_map_channel", tfxUInt, tfxPropertyOwner_shared, tfx_shared_properties_t, spawn_map_channel, 0, 0, tfxPropertyFlag_on_emitter),
 	TFX_PROPERTY_FIELD("paired_emitter_hash", tfxUInt64, tfxPropertyOwner_shared, tfx_shared_properties_t, paired_emitter_hash, 0, 0, tfxPropertyFlag_on_emitter_or_ribbon),
+	TFX_PROPERTY_FIELD("endpoint_mode", tfxUInt, tfxPropertyOwner_shared, tfx_shared_properties_t, endpoint_mode, tfxEndpointMode_max, tfxTemplatePropertyTarget_emitter_or_ribbon, tfxPropertyFlag_template | tfxPropertyFlag_reset_on_bad_enum | tfxPropertyFlag_on_emitter_or_ribbon),
 
 	//Particle emitter properties
 	TFX_PROPERTY_FIELD("emission_divisions", tfxUInt, tfxPropertyOwner_emitter, tfx_particle_emitter_properties_t, emission_steps.divisions, 0, tfxTemplatePropertyTarget_emitter, tfxPropertyFlag_template | tfxPropertyFlag_clamp_min_one),
@@ -5826,10 +5851,11 @@ static const tfx_property_descriptor_t tfx__property_descriptors[] = {
 #undef TFX_PROPERTY_CUSTOM
 
 static const tfxU32 tfx__property_descriptor_count = (tfxU32)(sizeof(tfx__property_descriptors) / sizeof(tfx__property_descriptors[0]));
-static_assert(tfx__property_descriptor_count == 220, "Expected 220 descriptor properties");
+static_assert(tfx__property_descriptor_count == 221, "Expected 221 descriptor properties");
 static_assert(sizeof(int) == sizeof(tfxU32), "Property table reads 32-bit int and uint fields interchangeably");
 static_assert(sizeof(tfx_color_interpolation_mode) == sizeof(int), "Enum size must match int");
 static_assert(sizeof(tfx_emission_type) == sizeof(int), "Enum size must match int");
+static_assert(sizeof(tfx_endpoint_mode) == sizeof(tfxU32), "Enum size must match tfxU32");
 static_assert(sizeof(tfx_vector_align_type) == sizeof(tfxU32), "Enum size must match tfxU32");
 static_assert(sizeof(tfx_emission_direction) == sizeof(int), "Enum size must match int");
 static_assert(sizeof(tfx_noise_type) == sizeof(int), "Enum size must match int");
@@ -5840,6 +5866,7 @@ static_assert(sizeof(tfx_render_view_mode) == sizeof(int), "Enum size must match
 static_assert(sizeof(tfx_trail_angle_type) == sizeof(tfxU32), "Enum size must match tfxU32");
 static_assert(sizeof(tfx_trail_uv_type) == sizeof(tfxU32), "Enum size must match tfxU32");
 static_assert(tfxVectorAlignType_motion == 0, "tfxPropertyFlag_reset_on_bad_enum assumes default is 0");
+static_assert(tfxEndpointMode_auto == 0, "tfxPropertyFlag_reset_on_bad_enum assumes default is 0");
 static_assert(tfxAngleStepDistribution_random == 0, "tfxPropertyFlag_reset_on_bad_enum assumes default is 0");
 static_assert(tfxTrailAngle_face_camera == 0, "tfxPropertyFlag_reset_on_bad_enum assumes default is 0");
 static_assert(tfxTrailUV_stretch == 0, "tfxPropertyFlag_reset_on_bad_enum assumes default is 0");
@@ -11606,6 +11633,10 @@ bool tfx_SetTemplatePropertyU32(tfx_effect_template t, const char *path, const c
 	return tfx_SetTemplateProperty(t, path, property, property_value);
 }
 
+bool tfx_SetTemplateEmitterEndpointMode(tfx_effect_template effect_template, const char *emitter_path, tfx_endpoint_mode mode) {
+	return tfx_SetTemplatePropertyU32(effect_template, emitter_path, "endpoint_mode", (tfxU32)mode);
+}
+
 bool tfx_SetTemplatePropertyInt(tfx_effect_template t, const char *path, const char *property, int value) {
 	tfx_property_value_t property_value = {};
 	property_value.type = tfxSInt;
@@ -12019,11 +12050,17 @@ tfxINTERNAL void tfx__reset_effect_state(tfx_stage pm, tfxU32 effect_slot, tfx_e
 	effect_state->held_age = 0.f;
 	effect_state->state_flags = tfxEffectStateFlags_no_tween_this_update;
 	effect_state->effect_flags = effect->effect_flags;
+	effect_state->rotation = tfx_quaternion_t(1.f, 0.f, 0.f, 0.f);
 	effect_state->local_position = { 0.f, 0.f, 0.f };
 	effect_state->world_position = { 0.f, 0.f, 0.f };
 	effect_state->captured_position = { 0.f, 0.f, 0.f };
 	effect_state->translation = { 0.f, 0.f, 0.f };
 	effect_state->local_rotations = { 0.f, 0.f, 0.f };
+	effect_state->endpoint_end = { 0.f, 0.f, 0.f };
+	effect_state->world_endpoint_end = { 0.f, 0.f, 0.f };
+	effect_state->captured_endpoint_end = { 0.f, 0.f, 0.f };
+	effect_state->endpoint_length = 0.f;
+	effect_state->captured_endpoint_length = 0.f;
 	effect_state->overall_scale = 1.f;
 	effect_state->timeout = 1000.f;
 	effect_state->timeout_counter = 0;
@@ -12100,6 +12137,9 @@ tfxINTERNAL void tfx__reset_particle_emitter_state(tfx_stage pm, tfxU32 emitter_
 	emitter.seed_index = (*seed_index)++;
 	emitter.spawn_counter = 0;
 	emitter.single_decay_age = 0.f;
+	emitter.authored_line_length = shared_properties->emission_type == tfxLine ? tfx_GetEmitterLineLength(src_emitter) : 0.f;
+	emitter.endpoint_axial_scale = 1.f;
+	emitter.endpoint_perpendicular_scale = 1.f;
 	emitter.location_spawn_ordinals.clear();
 	emitter.path_sets.clear();
 	emitter.path_slots.clear();
@@ -12160,9 +12200,20 @@ tfxINTERNAL void tfx__reset_ribbon_emitter_state(tfx_stage pm, tfxU32 emitter_in
 	ribbon_emitter.state_properties = src_emitter->state_properties;
 	ribbon_emitter.state_properties.image_frame_rate = src_emitter->state_properties.image->animation_frames > 1 && src_emitter->state_properties.shared_flags & tfxSharedEmitterPropertyFlags_animate ? shared_properties->frame_rate : 0.f;
 	ribbon_emitter.state_properties.gpu_property_index = tfx__grab_gpu_ribbon_emitter(pm);
-	pm->gpu_ribbon_emitters[ribbon_emitter.state_properties.gpu_property_index].lookup_offset = src_emitter->gpu_lookup_offset;
-	pm->gpu_ribbon_emitters[ribbon_emitter.state_properties.gpu_property_index].fixed_angle_normal = ribbon_properties->fixed_angle_normal;
-	pm->gpu_ribbon_emitters[ribbon_emitter.state_properties.gpu_property_index].angle_type = tfx__ribbon_gpu_angle_type(src_emitter->library, shared_properties->layer, ribbon_properties);
+	tfx_gpu_ribbon_emitter_t &gpu_emitter = pm->gpu_ribbon_emitters[ribbon_emitter.state_properties.gpu_property_index];
+	gpu_emitter.lookup_offset = src_emitter->gpu_lookup_offset;
+	gpu_emitter.fixed_angle_normal = ribbon_properties->fixed_angle_normal;
+	gpu_emitter.angle_type = tfx__ribbon_gpu_angle_type(src_emitter->library, shared_properties->layer, ribbon_properties);
+	gpu_emitter.path_origin = { 0.f, 0.f, 0.f };
+	gpu_emitter.chord_axis = 0u;
+	gpu_emitter.effect_scale = 0.f;
+	gpu_emitter.axial_scale = 0.f;
+	gpu_emitter.captured_axial_scale = 0.f;
+	gpu_emitter.endpoint_mode = 0u;
+
+	ribbon_emitter.endpoint_axial_scale = 1.f;
+	ribbon_emitter.captured_endpoint_axial_scale = 1.f;
+	ribbon_emitter.endpoint_mode = tfxEndpointMode_auto;
 
 	ribbon_emitter.amount_remainder = 0.f;
 	ribbon_emitter.spawn_ordinal = 0;
@@ -12518,6 +12569,7 @@ void tfx__restart_stage_effect(tfx_stage pm, tfxU32 effect_slot) {
 	//Carry over the relevant info needed to restart the effect in-place
 	tfx_vec3_t local_position = effect.local_position;
 	tfx_vec3_t local_rotations = effect.local_rotations;
+	tfx_vec3_t endpoint_end = effect.endpoint_end;
 	tfx_vec3_t emitter_size = effect.emitter_size;
 	tfx_parent_spawn_controls_t spawn_multipliers = effect.spawn_multipliers;
 	float amount_multiplier = effect.amount_multiplier;
@@ -12531,7 +12583,8 @@ void tfx__restart_stage_effect(tfx_stage pm, tfxU32 effect_slot) {
 	tfxEmitterStateFlags overrides = effect.state_flags & (tfxEffectStateFlags_override_overall_scale
 		| tfxEffectStateFlags_override_orientiation | tfxEffectStateFlags_override_width_multiplier
 		| tfxEffectStateFlags_override_height_multiplier | tfxEffectStateFlags_override_depth_multiplier
-		| tfxEffectStateFlags_override_global_forces | tfxEffectStateFlags_enable_global_forces);
+		| tfxEffectStateFlags_override_global_forces | tfxEffectStateFlags_enable_global_forces
+		| tfxEffectStateFlags_has_endpoints);
 
 	tfx__release_stage_effect_emitters(pm, effect_slot);
 	tfx__reset_effect_state(pm, effect_slot, source_effect);
@@ -12550,6 +12603,7 @@ void tfx__restart_stage_effect(tfx_stage pm, tfxU32 effect_slot) {
 
 	effect.local_position = local_position;
 	effect.local_rotations = local_rotations;
+	effect.endpoint_end = endpoint_end;
 	effect.rotation = rotation;
 	effect.emitter_size = emitter_size;
 	effect.spawn_multipliers = spawn_multipliers;
@@ -14181,15 +14235,50 @@ tfxINTERNAL inline void tfx__gather_user_spawn_locations(tfx_user_spawn_location
 	}
 }
 
+//Only called when an emitter pins relative particles to user spawn location endpoints (B)
+tfxINTERNAL inline void tfx__gather_user_spawn_end_locations(tfx_user_spawn_locations_t *user_location_list, const tfxU32 *particle_locations, tfxU32 index, bool captured, tfxWideFloat *location_x, tfxWideFloat *location_y, tfxWideFloat *location_z, tfxWideInt *alive = nullptr) {
+	tfxWideArray gathered_x;
+	tfxWideArray gathered_y;
+	tfxWideArray gathered_z;
+	tfxWideArrayi gathered_alive;
+	for (tfxU32 lane = 0; lane != tfxDataWidth; ++lane) {
+		gathered_alive.a[lane] = alive && tfx__user_spawn_location_is_live(user_location_list, particle_locations[index + lane]) ? -1 : 0;
+		tfxU32 slot = particle_locations[index + lane] & tfxSPAWN_LOCATION_SLOT_MASK;
+		tfx_vec3_t position = { 0.f, 0.f, 0.f };
+		if (slot < user_location_list->locations.current_size) {
+			const tfx_user_spawn_location_t &location = user_location_list->locations[slot];
+			if (location.flags & tfxUserSpawnLocationFlags_has_endpoints) {
+				const tfx_user_spawn_tweaks_t &tweaks = user_location_list->tweaks[slot];
+				position = captured ? tweaks.captured_end_position : tweaks.end_position;
+			} else {
+				position = captured ? location.captured_position : location.position;
+			}
+		}
+		gathered_x.a[lane] = position.x;
+		gathered_y.a[lane] = position.y;
+		gathered_z.a[lane] = position.z;
+	}
+	*location_x = gathered_x.m;
+	*location_y = gathered_y.m;
+	*location_z = gathered_z.m;
+	if (alive) {
+		*alive = gathered_alive.m;
+	}
+}
+
 //A relative particle at a user spawn location: handle, the emitter's rotation, the location's on top, overall scale, then the location.
 //rotation_xy and rotation_zw only get the location's rotation when one of the list's locations has one
 //Forced inline so relative location loops avoid out-of-line vector spills
-tfxINTERNAL tfxFORCE_INLINE void tfx__wide_user_spawn_location_transform(tfx_user_spawn_locations_t *user_location_list, const tfxU32 *particle_locations, tfxU32 index, bool captured, const tfx_quaternion_t *emitter_rotation,
+tfxINTERNAL tfxFORCE_INLINE void tfx__wide_user_spawn_location_transform(tfx_user_spawn_locations_t *user_location_list, const tfxU32 *particle_locations, tfxU32 index, bool captured, bool pin_to_end, const tfx_quaternion_t *emitter_rotation,
 	tfxWideFloat handle_x, tfxWideFloat handle_y, tfxWideFloat handle_z, tfxWideFloat overall_scale, tfxWideFloat *x, tfxWideFloat *y, tfxWideFloat *z, tfxWideInt *alive, tfxWideInt *rotation_xy, tfxWideInt *rotation_zw) {
 	tfxWideFloat location_x;
 	tfxWideFloat location_y;
 	tfxWideFloat location_z;
-	tfx__gather_user_spawn_locations(user_location_list, particle_locations, index, captured, &location_x, &location_y, &location_z, alive);
+	if (pin_to_end) {
+		tfx__gather_user_spawn_end_locations(user_location_list, particle_locations, index, captured, &location_x, &location_y, &location_z, alive);
+	} else {
+		tfx__gather_user_spawn_locations(user_location_list, particle_locations, index, captured, &location_x, &location_y, &location_z, alive);
+	}
 	*x = tfxWideAdd(*x, handle_x);
 	*y = tfxWideAdd(*y, handle_y);
 	*z = tfxWideAdd(*z, handle_z);
@@ -14233,6 +14322,7 @@ tfxINTERNAL inline void tfx__control_particle_spawn_location_positions(tfx_work_
 		&& emission_type != tfxPath && emission_type != tfxOtherEmitter && emission_type != tfxSpawnOnRibbon)
 		|| emitter.state_flags & tfxEmitterStateFlags_src_ribbon_is_also_relative;
 	tfx_user_spawn_locations_t *user_location_list = tfx__relative_user_spawn_locations(&stage, emitter, emission_type);
+	const bool user_spawn_pin_end = user_location_list && (emitter.state_flags & tfxEmitterStateFlags_endpoint_pin_end) != 0;
 	tfx_vec3_t handle = emission_type == tfxPath ? tfx_vec3_t(0.f, 0.f, 0.f) : emitter.handle;
 	if (user_location_list) {
 		handle += tfx__user_spawn_handle_offset(emitter, rotation, work_entry->overall_scale);
@@ -14258,7 +14348,7 @@ tfxINTERNAL inline void tfx__control_particle_spawn_location_positions(tfx_work_
 		if (user_location_list) {
 			tfxWideInt rotation_xy;
 			tfxWideInt rotation_zw;
-			tfx__wide_user_spawn_location_transform(user_location_list, bank.spawn_location, index, capture_previous, &rotation, e_handle_x, e_handle_y, e_handle_z, e_scale, &position_x, &position_y, &position_z, nullptr, &rotation_xy, &rotation_zw);
+			tfx__wide_user_spawn_location_transform(user_location_list, bank.spawn_location, index, capture_previous, user_spawn_pin_end, &rotation, e_handle_x, e_handle_y, e_handle_z, e_scale, &position_x, &position_y, &position_z, nullptr, &rotation_xy, &rotation_zw);
 		} else if (transform_relative) {
 			position_x = tfxWideAdd(position_x, e_handle_x);
 			position_y = tfxWideAdd(position_y, e_handle_y);
@@ -14834,13 +14924,50 @@ void tfx_setup_path_policy::apply(tfx_control_work_entry_t *work_entry, tfx_posi
 	ctx.emitter_offset_y = tfxWideSetSingle(ctx.emitter->handle.y);
 	ctx.emitter_offset_z = tfxWideSetSingle(ctx.emitter->handle.z);
 	ctx.capture_after_transform_flag = tfxWideSetSinglei(tfxParticleFlags_capture_after_transform);
+	if (ctx.emitter->state_flags & tfxEmitterStateFlags_endpoint_stretched) {
+		ctx.endpoint_path_origin_x = tfxWideSetSingle(ctx.path->settings.start_point.x);
+		ctx.endpoint_path_origin_y = tfxWideSetSingle(ctx.path->settings.start_point.y);
+		ctx.endpoint_path_origin_z = tfxWideSetSingle(ctx.path->settings.start_point.z);
+		ctx.endpoint_chord_axis_x = tfxWideSetSingle(ctx.path->settings.chord_axis.x);
+		ctx.endpoint_chord_axis_y = tfxWideSetSingle(ctx.path->settings.chord_axis.y);
+		ctx.endpoint_chord_axis_z = tfxWideSetSingle(ctx.path->settings.chord_axis.z);
+		ctx.endpoint_axial_scale = tfxWideSetSingle(ctx.emitter->endpoint_axial_scale);
+		ctx.endpoint_perpendicular_scale = tfxWideSetSingle(ctx.emitter->endpoint_perpendicular_scale);
+		ctx.endpoint_chord_align_rotation = ctx.path->settings.chord_align_rotation;
+		const tfx_effect_state_t &parent_effect = pm.effects[ctx.emitter->parent_index];
+		const bool user_locations_stretched = !(parent_effect.state_flags & tfxEffectStateFlags_has_endpoints)
+			&& (parent_effect.state_flags & tfxEffectStateFlags_user_spawn_locations) != 0
+			&& parent_effect.user_spawn_locations != nullptr;
+		ctx.endpoint_user_spawn_locations = user_locations_stretched ? parent_effect.user_spawn_locations : nullptr;
+		const float location_height_scale = ctx.emitter->emitter_size.y > tfxENDPOINT_MIN_LENGTH ? ctx.emitter->emitter_size.y : 1.f;
+		ctx.endpoint_inverse_chord_scale = user_locations_stretched && work_entry->overall_scale > 0.f && ctx.path->settings.chord_length > tfxENDPOINT_MIN_LENGTH
+			? 1.f / (ctx.path->settings.chord_length * work_entry->overall_scale * location_height_scale)
+			: 0.f;
+		ctx.endpoint_uniform = (ctx.emitter->state_flags & tfxEmitterStateFlags_endpoint_uniform) != 0;
+		if (!user_locations_stretched) {
+			//Endpoints own the chord span along +Y; uniform mode also owns perpendicular X/Z scale
+			ctx.emitter_height = tfxWIDEONE.m;
+			if (ctx.endpoint_uniform) {
+				ctx.emitter_width = tfxWIDEONE.m;
+				ctx.emitter_depth = tfxWIDEONE.m;
+			}
+		}
+	} else {
+		ctx.endpoint_user_spawn_locations = nullptr;
+	}
 }
 
 void tfx_setup_line_policy::apply(tfx_control_work_entry_t *work_entry, tfx_position_policy_context &ctx) {
 	tfxU32 emitter_index = work_entry->emitter_index;
 	tfx_stage_t &pm = *work_entry->pm;
 	ctx.emitter = &pm.emitters[emitter_index];
-	ctx.emitter_height = tfxWideSetSingle(ctx.emitter->emitter_size.y);
+	float height = ctx.emitter->emitter_size.y;
+	if ((ctx.emitter->state_flags & tfxEmitterStateFlags_endpoint_stretched)
+		&& (pm.effects[ctx.emitter->parent_index].state_flags & tfxEffectStateFlags_has_endpoints)
+		&& work_entry->overall_scale > 0.f) {
+		height /= work_entry->overall_scale;
+	}
+	ctx.emitter_height = tfxWideSetSingle(height);
 }
 
 template <typename... Policies>
@@ -14883,7 +15010,16 @@ tfxINTERNAL void tfx__control_particle_line_behaviour(tfx_control_work_entry_t *
 	tfx_stage_t &pm = *work_entry->pm;
 	tfx_particle_emitter_state_t &emitter = pm.emitters[work_entry->emitter_index];
 	tfx_particle_soa_t &bank = pm.particle_arrays[emitter.particles_index];
-	const tfxWideFloat emitter_size_y = tfxWideSetSingle(emitter.emitter_size.y);
+	const tfxWideFloat default_emitter_size_y = tfxWideSetSingle(emitter.emitter_size.y);
+	const tfx_effect_state_t &parent_effect = pm.effects[emitter.parent_index];
+	const bool user_location_stretched = (emitter.state_flags & tfxEmitterStateFlags_endpoint_stretched) != 0
+		&& !(parent_effect.state_flags & tfxEffectStateFlags_has_endpoints)
+		&& (parent_effect.state_flags & tfxEffectStateFlags_user_spawn_locations) != 0
+		&& parent_effect.user_spawn_locations != nullptr;
+	const tfx_user_spawn_locations_t *user_location_list = user_location_stretched ? parent_effect.user_spawn_locations : nullptr;
+	const float line_scale_factor = user_location_stretched && emitter.authored_line_length > tfxENDPOINT_MIN_LENGTH && work_entry->overall_scale > 0.f
+		? emitter.emitter_size.y / (emitter.authored_line_length * work_entry->overall_scale)
+		: 0.f;
 
 	if (work_entry->start_index == work_entry->wide_end_index) {
 		return;
@@ -14894,6 +15030,20 @@ tfxINTERNAL void tfx__control_particle_line_behaviour(tfx_control_work_entry_t *
 	for (tfxU32 i = work_entry->start_index; i != work_entry->wide_end_index; i += tfxDataWidth) {
 		tfxWideFloat local_position_y = tfxWideLoad(&bank.position_y[index]);
 		tfxWideInt flags = tfxWideLoadi((tfxWideIntLoader *)&bank.flags_single_loop_count[index]);
+		tfxWideFloat emitter_size_y = default_emitter_size_y;
+		if (user_location_list) {
+			tfxWideArray gathered_size_y;
+			const tfxU32 location_count = user_location_list->locations.current_size;
+			for (tfxU32 lane = 0; lane != tfxDataWidth; ++lane) {
+				const tfxU32 slot = bank.spawn_location[index + lane] & tfxSPAWN_LOCATION_SLOT_MASK;
+				if (slot < location_count && (user_location_list->locations[slot].flags & tfxUserSpawnLocationFlags_has_endpoints)) {
+					gathered_size_y.a[lane] = user_location_list->tweaks[slot].endpoint_length * line_scale_factor;
+				} else {
+					gathered_size_y.a[lane] = emitter.emitter_size.y;
+				}
+			}
+			emitter_size_y = gathered_size_y.m;
+		}
 
 		tfx__readbarrier;
 
@@ -14974,6 +15124,7 @@ tfxINTERNAL void tfx__control_particle_wrap(tfx_control_work_entry_t *work_entry
 
 	const tfx_effect_state_t &effect = stage.effects[emitter.parent_index];
 	const tfx_user_spawn_locations_t *location_list = (effect.state_flags & tfxEffectStateFlags_user_spawn_locations) ? effect.user_spawn_locations : nullptr;
+	const bool pin_to_end = location_list && (emitter.state_flags & tfxEmitterStateFlags_endpoint_pin_end) != 0;
 
 	const tfxWideFloat offset_x = tfxWideSetSingle(offset.x);
 	const tfxWideFloat offset_y = tfxWideSetSingle(offset.y);
@@ -15002,7 +15153,7 @@ tfxINTERNAL void tfx__control_particle_wrap(tfx_control_work_entry_t *work_entry
 		tfxWideFloat alive_mask = tfxWideCast(tfxWideSetSinglei(-1));
 		if (location_list) {
 			tfx_gathered_locations_t gathered;
-			if (!tfx__wide_gather_spawn_locations<false>(location_list, &bank.spawn_location[index], true, false, false, gathered)) {
+			if (!tfx__wide_gather_spawn_locations<false>(location_list, &bank.spawn_location[index], true, false, false, gathered, pin_to_end)) {
 				index += tfxDataWidth;
 				if (index >= capacity) {
 					index = 0;
@@ -15166,6 +15317,7 @@ typedef struct tfx_instance_pass_s {
 	bool transform_relative_path;
 	tfx_user_spawn_locations_t *user_spawn_locations;
 	bool user_spawn_rotation;			//Any of the effect's locations has an orientation, so the particles take it live
+	bool user_spawn_pin_end;			//Relative user spawn location emitter pinned to endpoint B
 	bool align_to_rotated_emission;
 	bool is_spawn_location_source;
 
@@ -15245,6 +15397,7 @@ typedef struct tfx_instance_pass_s {
 
 	//----Wrap edge fade. Last so passes without wrap fade keep their offsets
 	const tfx_user_spawn_locations_t *wrap_user_spawn_locations;
+	bool wrap_pin_end;
 	tfxWideFloat wrap_offset_x;
 	tfxWideFloat wrap_offset_y;
 	tfxWideFloat wrap_offset_z;
@@ -15296,6 +15449,7 @@ tfxINTERNAL void tfx__setup_instance_pass(tfx_control_work_entry_t *work_entry, 
 	pass->transform_relative = (shared_flags & tfxSharedEmitterPropertyFlags_relative_position && emission_type != tfxPath && emission_type != tfxOtherEmitter && emission_type != tfxSpawnOnRibbon) || (emitter.state_flags & tfxEmitterStateFlags_src_ribbon_is_also_relative) != 0;
 	pass->transform_relative_path = (shared_flags & tfxSharedEmitterPropertyFlags_relative_position) && emission_type == tfxPath;
 	pass->user_spawn_rotation = pass->user_spawn_locations && pass->user_spawn_locations->flags & tfxUserSpawnLocationListFlags_has_rotation;
+	pass->user_spawn_pin_end = pass->user_spawn_locations && (emitter.state_flags & tfxEmitterStateFlags_endpoint_pin_end) != 0;
 	pass->align_to_rotated_emission = pass->vector_align_type == tfxVectorAlignType_emission && (shared_flags & tfxSharedEmitterPropertyFlags_relative_position) != 0;
 	pass->is_spawn_location_source = (shared_flags & tfxSharedEmitterPropertyFlags_spawn_location_source) && emitter.spawn_locations_index != tfxINVALID;
 	if (pass->vector_align_type == tfxVectorAlignType_emitter) {
@@ -15394,6 +15548,7 @@ tfxINTERNAL void tfx__setup_instance_pass(tfx_control_work_entry_t *work_entry, 
 		tfx__resolve_wrap_box(pm, emitter, work_entry->overall_scale, &wrap_offset, &wrap_size, &wrap_half_size, &wrap_inv_size, &wrap_inv_half_size, &pass->wrap_active_axes);
 		const tfx_effect_state_t &effect = pm.effects[emitter.parent_index];
 		pass->wrap_user_spawn_locations = (effect.state_flags & tfxEffectStateFlags_user_spawn_locations) ? effect.user_spawn_locations : nullptr;
+		pass->wrap_pin_end = pass->wrap_user_spawn_locations && (emitter.state_flags & tfxEmitterStateFlags_endpoint_pin_end) != 0;
 		pass->wrap_offset_x = tfxWideSetSingle(wrap_offset.x);
 		pass->wrap_offset_y = tfxWideSetSingle(wrap_offset.y);
 		pass->wrap_offset_z = tfxWideSetSingle(wrap_offset.z);
@@ -15403,6 +15558,7 @@ tfxINTERNAL void tfx__setup_instance_pass(tfx_control_work_entry_t *work_entry, 
 		pass->wrap_inv_fade = tfxWideSetSingle(work_entry->properties->wrap_fade > 0.f ? 1.f / work_entry->properties->wrap_fade : 0.f);
 	} else {
 		pass->wrap_user_spawn_locations = nullptr;
+		pass->wrap_pin_end = false;
 		pass->wrap_active_axes = 0u;
 	}
 
@@ -15445,7 +15601,7 @@ tfxINTERNAL tfxFORCE_INLINE void tfx__block_particle_transform(const tfx_instanc
 	if (pass->user_spawn_locations) {
 		//The age pass that removes particles of a removed location runs after this, and a slot freed this update can
 		//already hold a new location, so hide them now or they're drawn and interpolated to the new location for a frame
-		tfx__wide_user_spawn_location_transform(pass->user_spawn_locations, bank.spawn_location, index, false, &emitter.rotation, pass->handle_x, pass->handle_y, pass->handle_z, pass->overall_scale,
+		tfx__wide_user_spawn_location_transform(pass->user_spawn_locations, bank.spawn_location, index, false, pass->user_spawn_pin_end, &emitter.rotation, pass->handle_x, pass->handle_y, pass->handle_z, pass->overall_scale,
 			&block->position_x.m, &block->position_y.m, &block->position_z.m, &location_block->alive, &location_block->rotation_xy, &location_block->rotation_zw);
 	} else if (pass->transform_relative) {
 		block->position_x.m = tfxWideAdd(block->position_x.m, pass->handle_x);
@@ -15846,7 +16002,7 @@ tfxINTERNAL tfxFORCE_INLINE void tfx__block_particle_wrap_fade(const tfx_instanc
 	tfxWideFloat alive_mask = tfxWideCast(tfxWideSetSinglei(-1));
 	if (pass->wrap_user_spawn_locations) {
 		tfx_gathered_locations_t gathered;
-		if (!tfx__wide_gather_spawn_locations<false>(pass->wrap_user_spawn_locations, &pass->bank->spawn_location[index], true, false, false, gathered)) {
+		if (!tfx__wide_gather_spawn_locations<false>(pass->wrap_user_spawn_locations, &pass->bank->spawn_location[index], true, false, false, gathered, pass->wrap_pin_end)) {
 			return;
 		}
 		center_x = tfxWideAdd(gathered.position_x, pass->wrap_offset_x);
@@ -16273,40 +16429,138 @@ void tfx__control_ribbon_path_age(tfx_work_queue_t *queue, void *data) {
 	tfx_ribbon_bucket_t *bucket = work_entry->ribbon_bucket;
 
 	tfxU32 next_buffer = pm.current_ebuff ^ 1;
+	const tfx_effect_state_t &parent_effect = pm.effects[ribbon_emitter.parent_index];
 	//Per frame so a long lived ribbon tracks the effect's overall_scale, and so the value is already
 	//in the instance when the sprite data recorder snapshots it
-	const tfxU32 packed_scale = tfx__pack_half_pair(pm.effects[ribbon_emitter.parent_index].overall_scale, 0.f);
+	const tfxU32 packed_scale = tfx__pack_half_pair(parent_effect.overall_scale, 0.f);
 	//As with particles, a single only loops while its emitter is still spawning, so a soft expired effect can finish
 	const bool single_loops = ribbon_emitter.state_properties.shared_flags & tfxSharedEmitterPropertyFlags_single && !(ribbon_emitter.state_flags & tfxEmitterStateFlags_stop_spawning) && !(pm.flags & tfxStageFlags_disable_spawning);
+	const bool follows_user_locations = (ribbon_emitter.state_flags & tfxRibbonEmitterStateFlags_follows_user_locations) != 0 && parent_effect.user_spawn_locations != nullptr;
+	const bool has_stretched_ribbons = (ribbon_emitter.state_flags & tfxRibbonEmitterStateFlags_endpoint_stretched) != 0 || ribbon_emitter.endpoint_mode != tfxEndpointMode_auto;
 
-	for (tfxU32 ribbon_index : ribbon_emitter.ribbon_indexes[pm.current_ebuff]) {
-		float &age = bucket->ribbons.age[ribbon_index];
-		float &max_age = bucket->ribbons.max_age[ribbon_index];
-		age += (float)pm.frame_length;
-		if (age > max_age && single_loops) {
-			tfxU32 &single_loop_count = bucket->ribbons.single_loop_count[ribbon_index];
-			single_loop_count++;
-			if (shared_properties->single_shot_limit == 0 || single_loop_count < shared_properties->single_shot_limit) {
-				age = 0.f;
+	if (!follows_user_locations && !has_stretched_ribbons) {
+		for (tfxU32 ribbon_index : ribbon_emitter.ribbon_indexes[pm.current_ebuff]) {
+			float &age = bucket->ribbons.age[ribbon_index];
+			float &max_age = bucket->ribbons.max_age[ribbon_index];
+			age += (float)pm.frame_length;
+			if (age > max_age && single_loops) {
+				tfxU32 &single_loop_count = bucket->ribbons.single_loop_count[ribbon_index];
+				single_loop_count++;
+				if (shared_properties->single_shot_limit == 0 || single_loop_count < shared_properties->single_shot_limit) {
+					age = 0.f;
+				}
 			}
+			if(age > max_age) {
+				tfx__deactivate_ribbon(bucket->ribbons.ribbon_instances[ribbon_index]);
+				tfx__free_ribbon(&pm, ribbon_emitter.ribbon_bucket_id, ribbon_index);
+				ribbon_emitter.active_ribbons--;
+			} else {
+				work_entry->ribbon_count++;
+				tfx_ribbon_t &ribbon = bucket->ribbons.ribbon_instances[ribbon_index];
+				ribbon.age_width = (ribbon.age_width & 0xFFFF0000) | tfx__pack_ribbon_age(age / max_age);
+				//The high half is the hue, written by tfx__control_ribbon_attributes
+				ribbon.scale = (ribbon.scale & 0xFFFF0000) | packed_scale;
+				ribbon_emitter.ribbon_indexes[next_buffer].push_back(ribbon_index);
+			}
+			bucket->highest_ribbon_index = tfx__Max(bucket->highest_ribbon_index, ribbon_index);
+			bucket->lowest_ribbon_index = tfx__Min(bucket->lowest_ribbon_index, ribbon_index);
+			const tfxU32 start_index = tfx__ribbon_start_index(bucket->ribbons.ribbon_instances[ribbon_index]);
+			bucket->highest_segment_index = tfx__Max(bucket->highest_segment_index, start_index + ribbon_emitter.stored_sample_count);
+			bucket->lowest_segment_index = tfx__Min(bucket->lowest_segment_index, start_index);
 		}
-		if(age > max_age) {
-			tfx__deactivate_ribbon(bucket->ribbons.ribbon_instances[ribbon_index]);
-			tfx__free_ribbon(&pm, ribbon_emitter.ribbon_bucket_id, ribbon_index);
-			ribbon_emitter.active_ribbons--;
-		} else {
-			work_entry->ribbon_count++;
-			tfx_ribbon_t &ribbon = bucket->ribbons.ribbon_instances[ribbon_index];
-			ribbon.age_width = (ribbon.age_width & 0xFFFF0000) | tfx__pack_ribbon_age(age / max_age);
-			//The high half is the hue, written by tfx__control_ribbon_attributes
-			ribbon.scale = (ribbon.scale & 0xFFFF0000) | packed_scale;
-			ribbon_emitter.ribbon_indexes[next_buffer].push_back(ribbon_index);
+	} else if (!follows_user_locations) {
+		const tfxU32 packed_relative_axial_scale = tfx__pack_half_pair(ribbon_emitter.endpoint_axial_scale, 0.f);
+		for (tfxU32 ribbon_index : ribbon_emitter.ribbon_indexes[pm.current_ebuff]) {
+			float &age = bucket->ribbons.age[ribbon_index];
+			float &max_age = bucket->ribbons.max_age[ribbon_index];
+			age += (float)pm.frame_length;
+			if (age > max_age && single_loops) {
+				tfxU32 &single_loop_count = bucket->ribbons.single_loop_count[ribbon_index];
+				single_loop_count++;
+				if (shared_properties->single_shot_limit == 0 || single_loop_count < shared_properties->single_shot_limit) {
+					age = 0.f;
+				}
+			}
+			if (age > max_age) {
+				tfx__deactivate_ribbon(bucket->ribbons.ribbon_instances[ribbon_index]);
+				tfx__free_ribbon(&pm, ribbon_emitter.ribbon_bucket_id, ribbon_index);
+				ribbon_emitter.active_ribbons--;
+			} else {
+				work_entry->ribbon_count++;
+				tfx_ribbon_t &ribbon = bucket->ribbons.ribbon_instances[ribbon_index];
+				ribbon.age_width = (ribbon.age_width & 0xFFFF0000) | tfx__pack_ribbon_age(age / max_age);
+				const tfxU32 ribbon_flags = ribbon.start_index_flags >> tfxRIBBON_FLAGS_SHIFT;
+				if (!(ribbon_flags & tfxRibbonFlags_stretched)) {
+					ribbon.scale = (ribbon.scale & 0xFFFF0000) | packed_scale;
+				} else if (ribbon_flags & tfxRibbonFlags_relative) {
+					ribbon.scale = (ribbon.scale & 0xFFFF0000) | packed_relative_axial_scale;
+				}
+				ribbon_emitter.ribbon_indexes[next_buffer].push_back(ribbon_index);
+			}
+			bucket->highest_ribbon_index = tfx__Max(bucket->highest_ribbon_index, ribbon_index);
+			bucket->lowest_ribbon_index = tfx__Min(bucket->lowest_ribbon_index, ribbon_index);
+			const tfxU32 start_index = tfx__ribbon_start_index(bucket->ribbons.ribbon_instances[ribbon_index]);
+			bucket->highest_segment_index = tfx__Max(bucket->highest_segment_index, start_index + ribbon_emitter.stored_sample_count);
+			bucket->lowest_segment_index = tfx__Min(bucket->lowest_segment_index, start_index);
 		}
-		bucket->highest_ribbon_index = tfx__Max(bucket->highest_ribbon_index, ribbon_index);
-		bucket->lowest_ribbon_index = tfx__Min(bucket->lowest_ribbon_index, ribbon_index);
-		const tfxU32 start_index = tfx__ribbon_start_index(bucket->ribbons.ribbon_instances[ribbon_index]);
-		bucket->highest_segment_index = tfx__Max(bucket->highest_segment_index, start_index + ribbon_emitter.stored_sample_count);
-		bucket->lowest_segment_index = tfx__Min(bucket->lowest_segment_index, start_index);
+	} else {
+		tfx_user_spawn_locations_t *user_spawn_locations = parent_effect.user_spawn_locations;
+		const tfxU32 location_count = user_spawn_locations->locations.current_size;
+		const bool locations_have_rotation = (user_spawn_locations->flags & tfxUserSpawnLocationListFlags_has_rotation) != 0;
+		const bool pin_to_end = (ribbon_emitter.state_flags & tfxRibbonEmitterStateFlags_endpoint_pin_end) != 0;
+		const tfx_emitter_path_t *ribbon_path = ribbon_emitter.state_properties.path_attributes != tfxINVALID
+			? &library->paths[ribbon_emitter.state_properties.path_attributes]
+			: nullptr;
+		const float inverse_chord_length = ribbon_path && ribbon_path->settings.chord_length > tfxENDPOINT_MIN_LENGTH ? 1.f / ribbon_path->settings.chord_length : 0.f;
+		for (tfxU32 ribbon_index : ribbon_emitter.ribbon_indexes[pm.current_ebuff]) {
+			const tfxU32 local_id = bucket->ribbons.spawn_location[ribbon_index];
+			const tfxU32 slot = local_id & tfxSPAWN_LOCATION_SLOT_MASK;
+			const bool location_live = slot < location_count
+				&& (user_spawn_locations->locations[slot].flags & tfxUserSpawnLocationFlags_active)
+				&& tfx__spawn_location_local_id(slot, user_spawn_locations->locations[slot].generation) == local_id;
+			float &age = bucket->ribbons.age[ribbon_index];
+			float &max_age = bucket->ribbons.max_age[ribbon_index];
+			age += (float)pm.frame_length;
+			const bool location_single_loops = single_loops && location_live && !(user_spawn_locations->locations[slot].flags & tfxUserSpawnLocationFlags_expiring);
+			if (age > max_age && location_single_loops) {
+				tfxU32 &single_loop_count = bucket->ribbons.single_loop_count[ribbon_index];
+				single_loop_count++;
+				if (shared_properties->single_shot_limit == 0 || single_loop_count < shared_properties->single_shot_limit) {
+					age = 0.f;
+				}
+			}
+			if (!location_live || age > max_age) {
+				tfx__deactivate_ribbon(bucket->ribbons.ribbon_instances[ribbon_index]);
+				tfx__free_ribbon(&pm, ribbon_emitter.ribbon_bucket_id, ribbon_index);
+				ribbon_emitter.active_ribbons--;
+			} else {
+				work_entry->ribbon_count++;
+				tfx_ribbon_t &ribbon = bucket->ribbons.ribbon_instances[ribbon_index];
+				ribbon.age_width = (ribbon.age_width & 0xFFFF0000) | tfx__pack_ribbon_age(age / max_age);
+				const tfx_user_spawn_location_t &location = user_spawn_locations->locations[slot];
+				const bool location_has_endpoints = (location.flags & tfxUserSpawnLocationFlags_has_endpoints) != 0;
+				tfx_quaternion_t world_rotation = ribbon_emitter.rotation;
+				if (locations_have_rotation) {
+					world_rotation = world_rotation * tfx__unpack16bit_quaternion(location.packed_rotation);
+				}
+				const tfx_quaternion_t local_quaternion = tfx__unpack16bit_quaternion(bucket->ribbons.local_quaternion[ribbon_index]);
+				ribbon.quaternion = tfx__pack16bit_quaternion(local_quaternion * world_rotation);
+				const tfx_vec3_t anchor = (pin_to_end && location_has_endpoints) ? user_spawn_locations->tweaks[slot].end_position : location.position;
+				tfx_vec3_t local_offset = bucket->ribbons.local_offset[ribbon_index];
+				ribbon.position = !local_offset.IsNill() ? (anchor + tfx__rotate_vector_quaternion(&world_rotation, local_offset)) : anchor;
+				const bool ribbon_stretched = ((ribbon.start_index_flags >> tfxRIBBON_FLAGS_SHIFT) & tfxRibbonFlags_stretched) != 0;
+				const tfxU32 ribbon_packed_scale = (ribbon_stretched && location_has_endpoints)
+					? tfx__pack_half_pair(user_spawn_locations->tweaks[slot].endpoint_length * inverse_chord_length, 0.f)
+					: packed_scale;
+				ribbon.scale = (ribbon.scale & 0xFFFF0000) | ribbon_packed_scale;
+				ribbon_emitter.ribbon_indexes[next_buffer].push_back(ribbon_index);
+			}
+			bucket->highest_ribbon_index = tfx__Max(bucket->highest_ribbon_index, ribbon_index);
+			bucket->lowest_ribbon_index = tfx__Min(bucket->lowest_ribbon_index, ribbon_index);
+			const tfxU32 start_index = tfx__ribbon_start_index(bucket->ribbons.ribbon_instances[ribbon_index]);
+			bucket->highest_segment_index = tfx__Max(bucket->highest_segment_index, start_index + ribbon_emitter.stored_sample_count);
+			bucket->lowest_segment_index = tfx__Min(bucket->lowest_segment_index, start_index);
+		}
 	}
 	if (!ribbon_emitter.ribbon_indexes[pm.current_ebuff].empty()) {
 		if (ribbon_emitter.morph_segment_start_index != tfxINVALID) {
@@ -17718,18 +17972,49 @@ void tfx__update_effect(tfx_stage pm, tfxU32 index, tfxU32 parent_index) {
 	}
 
 	if (!(effect.state_flags & tfxEffectStateFlags_retain_matrix)) {
-		effect.world_position = effect.local_position + effect.translation;
-		effect.world_position += effect.source_effect->emitter_handle * effect.overall_scale;
-		if (!(effect.state_flags & tfxEffectStateFlags_override_orientiation)) {
-			effect.rotation = tfx__euler_to_quaternion(effect.local_rotations.pitch, effect.local_rotations.yaw, effect.local_rotations.roll);
+		if (effect.state_flags & tfxEffectStateFlags_has_endpoints) {
+			effect.captured_endpoint_end = effect.world_endpoint_end;
+			effect.captured_endpoint_length = effect.endpoint_length;
+			effect.world_position = effect.local_position;
+			effect.world_endpoint_end = effect.endpoint_end;
+		} else {
+			effect.world_position = effect.local_position + effect.translation;
+			effect.world_position += effect.source_effect->emitter_handle * effect.overall_scale;
+			if (!(effect.state_flags & tfxEffectStateFlags_override_orientiation)) {
+				effect.rotation = tfx__euler_to_quaternion(effect.local_rotations.pitch, effect.local_rotations.yaw, effect.local_rotations.roll);
+			}
 		}
 	}
 
-	if (effect.state_flags & tfxEffectStateFlags_no_tween_this_update || effect.state_flags & tfxEffectStateFlags_no_tween) {
+	const bool snap_tween = (effect.state_flags & (tfxEffectStateFlags_no_tween_this_update | tfxEffectStateFlags_no_tween)) != 0;
+	if (snap_tween) {
 		effect.captured_position = effect.world_position;
+		if (effect.state_flags & tfxEffectStateFlags_has_endpoints) {
+			effect.captured_endpoint_end = effect.world_endpoint_end;
+		}
 	} else if (pm->steps_remaining > 1 && !(effect.state_flags & tfxEffectStateFlags_retain_matrix)) {
 		//The position is set once per update, so each sub step covers an even share of the distance left
-		effect.world_position = effect.captured_position + (effect.world_position - effect.captured_position) * (1.f / (float)pm->steps_remaining);
+		const float step_fraction = 1.f / (float)pm->steps_remaining;
+		effect.world_position = effect.captured_position + (effect.world_position - effect.captured_position) * step_fraction;
+		if (effect.state_flags & tfxEffectStateFlags_has_endpoints) {
+			effect.world_endpoint_end = effect.captured_endpoint_end + (effect.world_endpoint_end - effect.captured_endpoint_end) * step_fraction;
+		}
+	}
+
+	if ((effect.state_flags & tfxEffectStateFlags_has_endpoints) && !(effect.state_flags & tfxEffectStateFlags_retain_matrix)) {
+		tfx_vec3_t chord = effect.world_endpoint_end - effect.world_position;
+		float length = tfx__length_vec3(&chord);
+		if (length > tfxENDPOINT_MIN_LENGTH && isfinite(length)) {
+			effect.endpoint_length = length;
+			tfx_vec3_t direction = chord / length;
+			tfx__solve_face_rotations(direction, tfxEffectFace_up, &effect.local_rotations);
+			effect.rotation = tfx__euler_to_quaternion(effect.local_rotations.pitch, effect.local_rotations.yaw, effect.local_rotations.roll);
+		} else {
+			effect.endpoint_length = 0.f;
+		}
+		if (snap_tween) {
+			effect.captured_endpoint_length = effect.endpoint_length;
+		}
 	}
 
 	effect.lod_position = tfx__effect_uses_lod(pm, &effect) && !(effect.state_flags & tfxEffectStateFlags_user_spawn_locations) ? tfx__lod_position(pm, effect.source_effect, effect.world_position) : -1.f;
@@ -17808,9 +18093,11 @@ typedef struct tfx_user_spawn_amount_source_s {
 	float distance_max_rate;						//Per second, 0 for no limit
 	float inverse_spawn_ratio_scale;				//Undoes the spawn ratio tfx__new_sprites_needed applies to the whole amount, so distance spawns keep their spacing
 	tfx_vec3_t spawn_ratio_axes;					//1 on each axis the emitter sizes its amount by, else 0, so a resized location keeps the same density
+	float endpoint_line_ratio_scale;				//1 / (authored_line_length * overall_scale) for stretched tfxLine with use_spawn_ratio, else 0
 	const tfx_graph_t *lod_amount_graph;			//The emitter's LoD graphs, null when the effect doesn't use LoD
 	const tfx_graph_t *lod_size_graph;
 	bool single;
+	bool pin_to_end;								//Measure distance spacing from tweaks.end_position rather than location.position
 } tfx_user_spawn_amount_source_t;
 
 tfxINTERNAL bool tfx__has_single_decay(const tfx_shared_properties_t *shared_properties) {
@@ -17936,8 +18223,14 @@ tfxINTERNAL double tfx__user_spawn_location_runs(tfx_user_spawn_locations_t *use
 				tfx_vec3_t ratio = shape_scale * source->spawn_ratio_axes + unscaled_axes;
 				weight *= ratio.x * ratio.y * ratio.z;
 			}
+			if (source->endpoint_line_ratio_scale > 0.f && (location.flags & tfxUserSpawnLocationFlags_has_endpoints)) {
+				weight *= user_location_list->tweaks[slot].endpoint_length * source->endpoint_line_ratio_scale;
+			}
 			if (source->distance_rate > 0.f) {
-				tfx_vec3_t travelled = location.position - location.captured_position;
+				const bool use_end = source->pin_to_end && (location.flags & tfxUserSpawnLocationFlags_has_endpoints);
+				tfx_vec3_t travelled = use_end
+					? (user_location_list->tweaks[slot].end_position - user_location_list->tweaks[slot].captured_end_position)
+					: (location.position - location.captured_position);
 				float distance_weight = tfx__length_vec3(&travelled) * source->distance_rate;
 				distance_weight = source->distance_max_rate > 0.f ? tfx__Min(distance_weight, source->distance_max_rate) : distance_weight;
 				weight += distance_weight * source->inverse_spawn_ratio_scale;
@@ -18263,9 +18556,50 @@ void tfx__update_ribbon_emitter(tfxU32 ribbon_emitter_index, tfx_work_queue_t *w
 
 	tfx__transform_3d(&local_rotations, &ribbon_work_entry->overall_scale, &ribbon_emitter.world_position, &ribbon_emitter.local_position, &translation, &ribbon_emitter.rotation, ribbon_creation_rotation, &parent_effect);
 
+	const float previous_axial_scale = ribbon_emitter.endpoint_axial_scale;
+	ribbon_emitter.state_flags &= ~(tfxRibbonEmitterStateFlags_endpoint_stretched | tfxRibbonEmitterStateFlags_endpoint_pin_end | tfxRibbonEmitterStateFlags_follows_user_locations);
+	ribbon_emitter.endpoint_axial_scale = 1.f;
+	if (ribbon_emitter.active_ribbons == 0) {
+		ribbon_emitter.endpoint_mode = tfxEndpointMode_auto;
+	}
+	const tfx_emitter_path_t *ribbon_path = ribbon_emitter.state_properties.path_attributes != tfxINVALID
+		? &library->paths[ribbon_emitter.state_properties.path_attributes]
+		: nullptr;
+	if (ribbon_work_entry->user_spawn_locations) {
+		if (ribbon_emitter.state_properties.shared_flags & tfxSharedEmitterPropertyFlags_relative_position) {
+			ribbon_emitter.state_flags |= tfxRibbonEmitterStateFlags_follows_user_locations;
+		}
+		if (ribbon_work_entry->user_spawn_locations->flags & tfxUserSpawnLocationListFlags_has_endpoints) {
+			const tfx_endpoint_mode resolved_mode = tfx__resolve_endpoint_mode(ribbon_work_entry->shared_properties->endpoint_mode, true, ribbon_work_entry->shared_properties->emission_type, ribbon_path);
+			if (resolved_mode == tfxEndpointMode_end) {
+				ribbon_emitter.state_flags |= tfxRibbonEmitterStateFlags_endpoint_pin_end;
+			} else if (tfx__endpoint_mode_stretches(resolved_mode)) {
+				ribbon_emitter.state_flags |= tfxRibbonEmitterStateFlags_endpoint_stretched;
+				ribbon_emitter.endpoint_mode = resolved_mode;
+			}
+		}
+	} else if (parent_effect.state_flags & tfxEffectStateFlags_has_endpoints) {
+		const tfx_endpoint_mode resolved_mode = tfx__resolve_endpoint_mode(ribbon_work_entry->shared_properties->endpoint_mode, true, ribbon_work_entry->shared_properties->emission_type, ribbon_path);
+		if (resolved_mode == tfxEndpointMode_end) {
+			ribbon_emitter.state_flags |= tfxRibbonEmitterStateFlags_endpoint_pin_end;
+			ribbon_emitter.world_position += parent_effect.world_endpoint_end - parent_effect.world_position;
+		} else if (tfx__endpoint_mode_stretches(resolved_mode)) {
+			ribbon_emitter.state_flags |= tfxRibbonEmitterStateFlags_endpoint_stretched;
+			ribbon_emitter.endpoint_mode = resolved_mode;
+			const float chord_length = ribbon_path->settings.chord_length;
+			ribbon_emitter.endpoint_axial_scale = parent_effect.endpoint_length / chord_length;
+			ribbon_emitter.captured_endpoint_axial_scale = parent_effect.captured_endpoint_length / chord_length;
+		}
+	} else if (ribbon_emitter.active_ribbons > 0 && ribbon_emitter.endpoint_mode != tfxEndpointMode_auto) {
+		//Living relative stretched ribbons return to their authored length when endpoints are cleared
+		ribbon_emitter.endpoint_axial_scale = parent_effect.overall_scale;
+		ribbon_emitter.captured_endpoint_axial_scale = previous_axial_scale;
+	}
+
 	const bool teleported = (ribbon_emitter.state_flags & tfxRibbonEmitterStateFlags_no_tween_this_update) != 0;
 	if (teleported) {
 		ribbon_emitter.captured_position = ribbon_emitter.world_position;
+		ribbon_emitter.captured_endpoint_axial_scale = ribbon_emitter.endpoint_axial_scale;
 		ribbon_emitter.state_flags &= ~tfxRibbonEmitterStateFlags_no_tween_this_update;
 	}
 
@@ -18284,7 +18618,10 @@ void tfx__update_ribbon_emitter(tfxU32 ribbon_emitter_index, tfx_work_queue_t *w
 		gpu_emitter.captured_position = tfx_vec3_t();
 	}
 	tfx_ribbon_emitter_properties_t *noise_properties = &library->ribbon_properties[ribbon_emitter.state_properties.property_index];
-	const bool lagging = (ribbon_emitter.ribbon_property_flags & tfxRibbonPropertyFlags_enable_lag) && (ribbon_emitter.state_properties.shared_flags & tfxSharedEmitterPropertyFlags_relative_position) && noise_properties->lag_time > 0.f;
+	const bool lagging = (ribbon_emitter.ribbon_property_flags & tfxRibbonPropertyFlags_enable_lag)
+		&& (ribbon_emitter.state_properties.shared_flags & tfxSharedEmitterPropertyFlags_relative_position)
+		&& !(ribbon_emitter.state_flags & tfxRibbonEmitterStateFlags_follows_user_locations)
+		&& noise_properties->lag_time > 0.f;
 	if (lagging && tfx__update_ribbon_lag_ring(pm, ribbon_work_entry->ribbon_bucket, &ribbon_emitter, noise_properties->lag_time, teleported)) {
 		gpu_emitter.lag_time = noise_properties->lag_time;
 		gpu_emitter.lag_block = ribbon_emitter.lag_block_start;
@@ -18304,6 +18641,30 @@ void tfx__update_ribbon_emitter(tfxU32 ribbon_emitter_index, tfx_work_queue_t *w
 		? ((tfxU32)noise_properties->noise_algorithm | (noise_properties->noise_octaves << 4)) : 0;
 	gpu_emitter.sample_count_noise = (ribbon_emitter.stored_sample_count & 0xFFFFFF) | (packed_noise << 24);
 	gpu_emitter.quaternion = tfx__pack16bit_quaternion(ribbon_emitter.rotation);
+	if (ribbon_emitter.state_flags & tfxRibbonEmitterStateFlags_endpoint_stretched) {
+		gpu_emitter.path_origin = ribbon_path->settings.start_point;
+		gpu_emitter.chord_axis = tfx__pack_octahedral_normal(ribbon_path->settings.chord_axis);
+		gpu_emitter.effect_scale = parent_effect.overall_scale;
+		gpu_emitter.axial_scale = ribbon_emitter.endpoint_axial_scale;
+		gpu_emitter.captured_axial_scale = ribbon_emitter.captured_endpoint_axial_scale;
+		gpu_emitter.endpoint_mode = ribbon_emitter.endpoint_mode == tfxEndpointMode_stretch_uniform ? 2u : 1u;
+	} else if (ribbon_emitter.active_ribbons > 0 && gpu_emitter.endpoint_mode != 0) {
+		//Keep the endpoint frame valid for already-living stretched bolts after endpoints are cleared or removed
+		if (ribbon_path && ribbon_path->settings.chord_length > tfxENDPOINT_MIN_LENGTH) {
+			gpu_emitter.path_origin = ribbon_path->settings.start_point;
+			gpu_emitter.chord_axis = tfx__pack_octahedral_normal(ribbon_path->settings.chord_axis);
+		}
+		gpu_emitter.effect_scale = parent_effect.overall_scale;
+		gpu_emitter.axial_scale = ribbon_emitter.endpoint_axial_scale;
+		gpu_emitter.captured_axial_scale = ribbon_emitter.captured_endpoint_axial_scale;
+	} else {
+		gpu_emitter.path_origin = { 0.f, 0.f, 0.f };
+		gpu_emitter.chord_axis = 0;
+		gpu_emitter.effect_scale = 0.f;
+		gpu_emitter.axial_scale = 0.f;
+		gpu_emitter.captured_axial_scale = 0.f;
+		gpu_emitter.endpoint_mode = 0;
+	}
 
 	const bool is_single = (ribbon_emitter.state_properties.shared_flags & tfxSharedEmitterPropertyFlags_single) != 0;
 	ribbon_work_entry->amount_to_spawn = tfx__consume_spawn_timing(pm->frame_length, ribbon_emitter.spawn_quantity, is_single, ribbon_work_entry->new_ribbons, ribbon_emitter.amount_remainder, ribbon_emitter.qty_step_size, ribbon_emitter.qty_frame_length, &ribbon_work_entry->tween, &ribbon_work_entry->qty_step_size);
@@ -18425,7 +18786,17 @@ void tfx__update_emitter(tfx_work_queue_t *work_queue, void *data) {
 		//particles sit on the ribbon and track its roll/pitch/yaw for their whole lifetime with no special handling in the
 		//spawn function. captured_rotation was taken from the previous frame's (already adopted) value above, so motion
 		//interpolation stays consistent.
-		emitter.rotation = pm->ribbon_emitters[emitter.other_emitter_index].rotation;
+		const tfx_ribbon_emitter_state_t &source_ribbon = pm->ribbon_emitters[emitter.other_emitter_index];
+		emitter.rotation = source_ribbon.rotation;
+		if (!spawn_work_entry->user_spawn_locations && (parent_effect.state_flags & tfxEffectStateFlags_has_endpoints)) {
+			const tfx_shared_properties_t *ribbon_shared = &source_ribbon.library->shared_properties[source_ribbon.state_properties.shared_index];
+			const tfx_emitter_path_t *ribbon_path = source_ribbon.state_properties.path_attributes != tfxINVALID
+				? &source_ribbon.library->paths[source_ribbon.state_properties.path_attributes]
+				: nullptr;
+			if (tfx__resolve_endpoint_mode(ribbon_shared->endpoint_mode, true, ribbon_shared->emission_type, ribbon_path) == tfxEndpointMode_end) {
+				emitter.world_position += parent_effect.world_endpoint_end - parent_effect.world_position;
+			}
+		}
 	}
 
 	if (spawn_work_entry->user_spawn_locations) {
@@ -18433,6 +18804,49 @@ void tfx__update_emitter(tfx_work_queue_t *work_queue, void *data) {
 		emitter.user_spawn_offset = emitter.world_position - parent_effect.world_position;
 		if (!(parent_effect.state_flags & tfxEffectStateFlags_retain_matrix)) {
 			emitter.user_spawn_offset += parent_effect.translation + parent_effect.source_effect->emitter_handle * parent_effect.overall_scale;
+		}
+	}
+
+	emitter.state_flags &= ~(tfxEmitterStateFlags_endpoint_stretched | tfxEmitterStateFlags_endpoint_uniform | tfxEmitterStateFlags_endpoint_pin_end);
+	emitter.endpoint_axial_scale = 1.f;
+	emitter.endpoint_perpendicular_scale = 1.f;
+	const tfx_emitter_path_t *emitter_path = shared_properties.emission_type == tfxPath && emitter.state_properties.path_attributes != tfxINVALID
+		? &library->paths[emitter.state_properties.path_attributes]
+		: nullptr;
+	if (spawn_work_entry->user_spawn_locations) {
+		if (spawn_work_entry->user_spawn_locations->flags & tfxUserSpawnLocationListFlags_has_endpoints) {
+			const tfx_endpoint_mode resolved_mode = tfx__resolve_endpoint_mode(shared_properties.endpoint_mode, false, shared_properties.emission_type, emitter_path);
+			if (resolved_mode == tfxEndpointMode_end) {
+				emitter.state_flags |= tfxEmitterStateFlags_endpoint_pin_end;
+			} else if (tfx__endpoint_mode_stretches(resolved_mode)) {
+				emitter.state_flags |= tfxEmitterStateFlags_endpoint_stretched;
+				if (resolved_mode == tfxEndpointMode_stretch_uniform) {
+					emitter.state_flags |= tfxEmitterStateFlags_endpoint_uniform;
+				}
+			}
+		}
+	} else if (parent_effect.state_flags & tfxEffectStateFlags_has_endpoints) {
+		const tfx_endpoint_mode resolved_mode = tfx__resolve_endpoint_mode(shared_properties.endpoint_mode, false, shared_properties.emission_type, emitter_path);
+		if (resolved_mode == tfxEndpointMode_end) {
+			emitter.state_flags |= tfxEmitterStateFlags_endpoint_pin_end;
+			emitter.world_position += parent_effect.world_endpoint_end - parent_effect.world_position;
+		} else if (tfx__endpoint_mode_stretches(resolved_mode)) {
+			emitter.state_flags |= tfxEmitterStateFlags_endpoint_stretched;
+			if (resolved_mode == tfxEndpointMode_stretch_uniform) {
+				emitter.state_flags |= tfxEmitterStateFlags_endpoint_uniform;
+			}
+			if (shared_properties.emission_type == tfxLine) {
+				if (emitter.authored_line_length > tfxENDPOINT_MIN_LENGTH) {
+					emitter.emitter_size.y *= tfx__endpoint_line_scale(parent_effect.endpoint_length, emitter.authored_line_length, spawn_work_entry->overall_scale);
+				} else {
+					emitter.emitter_size.y = spawn_work_entry->overall_scale > 0.f ? parent_effect.endpoint_length / spawn_work_entry->overall_scale : 0.f;
+				}
+			} else if (shared_properties.emission_type == tfxPath && emitter_path) {
+				emitter.endpoint_axial_scale = spawn_work_entry->overall_scale > 0.f
+					? parent_effect.endpoint_length / (emitter_path->settings.chord_length * spawn_work_entry->overall_scale)
+					: 0.f;
+				emitter.endpoint_perpendicular_scale = resolved_mode == tfxEndpointMode_stretch_uniform ? emitter.endpoint_axial_scale : 1.f;
+			}
 		}
 	}
 
@@ -18567,6 +18981,7 @@ tfxINTERNAL double tfx__user_spawn_location_weights(tfx_stage pm, tfx_spawn_work
 		const float spawn_ratio_scale = tfx__spawn_ratio_scale(emitter, entry->shared_properties->emission_type);
 		source.inverse_spawn_ratio_scale = spawn_ratio_scale > 0.f ? 1.f / spawn_ratio_scale : 0.f;
 	}
+	source.pin_to_end = (emitter.state_flags & tfxEmitterStateFlags_endpoint_pin_end) != 0;
 	//Matches the area scaling tfx__new_sprites_needed applies to the whole amount
 	if (!source.single && emitter.state_properties.property_flags & tfxEmitterPropertyFlags_use_spawn_ratio) {
 		tfx_emission_type emission_type = entry->shared_properties->emission_type;
@@ -18576,6 +18991,11 @@ tfxINTERNAL double tfx__user_spawn_location_weights(tfx_stage pm, tfx_spawn_work
 			source.spawn_ratio_axes = tfx_vec3_t(1.f, 0.f, 1.f);
 		} else if (emission_type == tfxLine) {
 			source.spawn_ratio_axes = tfx_vec3_t(0.f, 1.f, 0.f);
+			if (emitter.state_flags & tfxEmitterStateFlags_endpoint_stretched) {
+				source.endpoint_line_ratio_scale = (emitter.authored_line_length > tfxENDPOINT_MIN_LENGTH && entry->overall_scale > 0.f)
+					? 1.f / (emitter.authored_line_length * entry->overall_scale)
+					: 0.f;
+			}
 		}
 	}
 	return tfx__user_spawn_location_runs(entry->user_spawn_locations, &pm->user_spawn_runs, &entry->random, &source, &entry->user_spawn_run_start, &entry->user_spawn_run_count);
@@ -19188,6 +19608,18 @@ tfxINTERNAL void tfx__format_gpu_drop_message(char *buffer, size_t buffer_size, 
 	}
 }
 
+tfxINTERNAL inline tfx_vec3_t tfx__user_spawn_run_shape_scale(const tfx_spawn_work_entry_t *entry, const tfx_particle_emitter_state_t &emitter, tfxU32 slot) {
+	const tfx_user_spawn_locations_t &user_location_list = *entry->user_spawn_locations;
+	const tfx_user_spawn_location_t &location = user_location_list.locations[slot];
+	tfx_vec3_t scale = (location.flags & tfxUserSpawnLocationFlags_has_shape_scale)
+		? tfx__user_spawn_shape_scale(&user_location_list.tweaks[slot].multipliers)
+		: tfx_vec3_t(1.f, 1.f, 1.f);
+	if (entry->emission_type == tfxLine && (emitter.state_flags & tfxEmitterStateFlags_endpoint_stretched) && (location.flags & tfxUserSpawnLocationFlags_has_endpoints)) {
+		scale.y *= tfx__endpoint_line_scale(user_location_list.tweaks[slot].endpoint_length, emitter.authored_line_length, entry->overall_scale);
+	}
+	return scale;
+}
+
 void tfx__spawn_particles(tfx_stage pm, tfx_spawn_work_entry_t *work_entry) {
 	tfx_particle_emitter_state_t &emitter = pm->emitters[work_entry->emitter_index];
 	const tfx_shared_properties_t &shared_properties = *work_entry->shared_properties;
@@ -19263,8 +19695,11 @@ void tfx__spawn_particles(tfx_stage pm, tfx_spawn_work_entry_t *work_entry) {
 		if (work_entry->user_spawn_run_count && work_entry->user_spawn_locations->flags & tfxUserSpawnLocationListFlags_has_rotation) {
 			work_entry->user_spawn_rotation = tfx__unpack16bit_quaternion(work_entry->user_spawn_locations->locations[pm->user_spawn_runs[work_entry->user_spawn_run_start].slot].packed_rotation) * emitter.rotation;
 		}
-		if (work_entry->user_spawn_run_count && work_entry->user_spawn_locations->flags & tfxUserSpawnLocationListFlags_has_shape_scale) {
-			work_entry->user_spawn_shape_scale = tfx__user_spawn_shape_scale(&work_entry->user_spawn_locations->tweaks[pm->user_spawn_runs[work_entry->user_spawn_run_start].slot].multipliers);
+		const bool stretch_user_line = work_entry->emission_type == tfxLine
+			&& (emitter.state_flags & tfxEmitterStateFlags_endpoint_stretched) != 0
+			&& (work_entry->user_spawn_locations->flags & tfxUserSpawnLocationListFlags_has_endpoints) != 0;
+		if (work_entry->user_spawn_run_count && ((work_entry->user_spawn_locations->flags & tfxUserSpawnLocationListFlags_has_shape_scale) || stretch_user_line)) {
+			work_entry->user_spawn_shape_scale = tfx__user_spawn_run_shape_scale(work_entry, emitter, pm->user_spawn_runs[work_entry->user_spawn_run_start].slot);
 		}
 	}
 
@@ -19773,10 +20208,14 @@ tfxINTERNAL void tfx__spawn_particle_init_spawn_points(tfx_stage_t &pm, tfx_spaw
 	}
 }
 
-tfxINTERNAL inline tfx_vec3_t tfx__user_spawn_run_anchor_at(const tfx_user_spawn_locations_t *user_spawn_locations, const tfx_user_spawn_run_t &run, tfxU32 run_end, tfxU32 particle_index) {
+tfxINTERNAL inline tfx_vec3_t tfx__user_spawn_run_anchor_at(const tfx_user_spawn_locations_t *user_spawn_locations, const tfx_user_spawn_run_t &run, tfxU32 run_end, tfxU32 particle_index, bool pin_to_end = false) {
 	const tfx_user_spawn_location_t &location = user_spawn_locations->locations[run.slot];
 	//Each location's particles spread over the whole update, matching the ages tfx__spawn_particle_user_location_ages gave them
 	const float location_tween = 1.f - (float)(particle_index - (run_end - run.count)) / (float)run.count;
+	if (pin_to_end && (location.flags & tfxUserSpawnLocationFlags_has_endpoints)) {
+		const tfx_user_spawn_tweaks_t &tweaks = user_spawn_locations->tweaks[run.slot];
+		return tfx__interpolate_vec3(location_tween, tweaks.captured_end_position, tweaks.end_position) + run.offset;
+	}
 	return tfx__interpolate_vec3(location_tween, location.captured_position, location.position) + run.offset;
 }
 
@@ -19800,11 +20239,14 @@ tfxINTERNAL tfx_vec3_t tfx__spawn_anchor(tfx_spawn_work_entry_t *entry, const tf
 			//offset still costs the one rotate per particle it always did
 			entry->user_spawn_rotation = tfx__unpack16bit_quaternion(entry->user_spawn_locations->locations[run.slot].packed_rotation) * emitter.rotation;
 		}
-		if (entry->user_spawn_locations->flags & tfxUserSpawnLocationListFlags_has_shape_scale) {
-			entry->user_spawn_shape_scale = tfx__user_spawn_shape_scale(&entry->user_spawn_locations->tweaks[run.slot].multipliers);
+		const bool stretch_user_line = entry->emission_type == tfxLine
+			&& (emitter.state_flags & tfxEmitterStateFlags_endpoint_stretched) != 0
+			&& (entry->user_spawn_locations->flags & tfxUserSpawnLocationListFlags_has_endpoints) != 0;
+		if ((entry->user_spawn_locations->flags & tfxUserSpawnLocationListFlags_has_shape_scale) || stretch_user_line) {
+			entry->user_spawn_shape_scale = tfx__user_spawn_run_shape_scale(entry, emitter, run.slot);
 		}
 	}
-	return tfx__user_spawn_run_anchor_at(entry->user_spawn_locations, run, entry->user_spawn_run_end, particle_index);
+	return tfx__user_spawn_run_anchor_at(entry->user_spawn_locations, run, entry->user_spawn_run_end, particle_index, (emitter.state_flags & tfxEmitterStateFlags_endpoint_pin_end) != 0);
 }
 
 //Spreads each location's particles over the whole update rather than the slice of it their place in the bank would give them, otherwise a
@@ -20254,17 +20696,21 @@ void tfx__advance_generated_grid(tfx_spawn_work_entry_t *entry, tfx_particle_emi
 bool tfx__build_gpu_spawn_run(const tfx_spawn_work_entry_t *entry, const tfx_user_spawn_run_t &spawn_run, tfxU32 first_spawn, tfx_gpu_spawn_run_t *run, tfx_gpu_spawn_multipliers_t *multipliers) {
 	const tfx_user_spawn_locations_t &location_list = *entry->user_spawn_locations;
 	const tfx_user_spawn_location_t &location = location_list.locations[spawn_run.slot];
+	const tfx_particle_emitter_state_t &emitter = entry->pm->emitters[entry->emitter_index];
+	const bool pin_to_end = (emitter.state_flags & tfxEmitterStateFlags_endpoint_pin_end) != 0 && (location.flags & tfxUserSpawnLocationFlags_has_endpoints) != 0;
+	const tfx_vec3_t &location_position = pin_to_end ? location_list.tweaks[spawn_run.slot].end_position : location.position;
+	const tfx_vec3_t &captured_position = pin_to_end ? location_list.tweaks[spawn_run.slot].captured_end_position : location.captured_position;
 	memset(run, 0, sizeof(tfx_gpu_spawn_run_t));
 	run->local_id = tfx__spawn_location_local_id(spawn_run.slot, location.generation);
 	run->first_spawn = first_spawn;
 	run->count = spawn_run.count;
 	run->multipliers_row = tfxINVALID;
-	run->position.x = location.position.x + spawn_run.offset.x;
-	run->position.y = location.position.y + spawn_run.offset.y;
-	run->position.z = location.position.z + spawn_run.offset.z;
-	run->captured_position.x = location.captured_position.x + spawn_run.offset.x;
-	run->captured_position.y = location.captured_position.y + spawn_run.offset.y;
-	run->captured_position.z = location.captured_position.z + spawn_run.offset.z;
+	run->position.x = location_position.x + spawn_run.offset.x;
+	run->position.y = location_position.y + spawn_run.offset.y;
+	run->position.z = location_position.z + spawn_run.offset.z;
+	run->captured_position.x = captured_position.x + spawn_run.offset.x;
+	run->captured_position.y = captured_position.y + spawn_run.offset.y;
+	run->captured_position.z = captured_position.z + spawn_run.offset.z;
 	run->packed_rotation = location.packed_rotation;
 	run->user_data = location_list.tweaks[spawn_run.slot].user_data;
 	run->spawn_ordinal = spawn_run.spawn_ordinal;
@@ -20273,7 +20719,10 @@ bool tfx__build_gpu_spawn_run(const tfx_spawn_work_entry_t *entry, const tfx_use
 		const tfx_quaternion_t rotation = tfx__unpack16bit_quaternion(location.packed_rotation);
 		run->location_roll = 2.f * atan2f(rotation.x, rotation.w);
 	}
-	if (!(location.flags & (tfxUserSpawnLocationFlags_has_factors | tfxUserSpawnLocationFlags_has_shape_scale)) && spawn_run.lod_size == 1.f) {
+	const bool stretch_line = entry->emission_type == tfxLine
+		&& (emitter.state_flags & tfxEmitterStateFlags_endpoint_stretched) != 0
+		&& (location.flags & tfxUserSpawnLocationFlags_has_endpoints) != 0;
+	if (!(location.flags & (tfxUserSpawnLocationFlags_has_factors | tfxUserSpawnLocationFlags_has_shape_scale)) && spawn_run.lod_size == 1.f && !stretch_line) {
 		return false;
 	}
 	//Default without either location flag, so LoD size alone still gets a full row
@@ -20290,6 +20739,9 @@ bool tfx__build_gpu_spawn_run(const tfx_spawn_work_entry_t *entry, const tfx_use
 	multipliers->noise_offset = location_multipliers.noise_offset;
 	multipliers->emitter_width = location_multipliers.emitter_width;
 	multipliers->emitter_height = location_multipliers.emitter_height;
+	if (stretch_line) {
+		multipliers->emitter_height *= tfx__endpoint_line_scale(location_list.tweaks[spawn_run.slot].endpoint_length, emitter.authored_line_length, entry->overall_scale);
+	}
 	multipliers->emitter_depth = location_multipliers.emitter_depth;
 	if (location_multipliers.life != 1.f) {
 		run->flags |= tfxGPUSpawnRunFlags_scale_life;
@@ -20895,8 +21347,10 @@ tfxINTERNAL void tfx__spawn_particle_generated(tfx_stage_t &pm, tfx_spawn_work_e
 tfxINTERNAL void tfx__spawn_particle_user_location_shape_scale(tfx_stage_t &pm, tfx_spawn_work_entry_t *entry, tfx_particle_emitter_state_t &emitter) {
 	tfxPROFILE;
 	const bool trajectory = (emitter.state_properties.control_profile & tfxEmitterControlProfile_trajectory) != 0;
-	//Path spawners resize their own shape, ahead of the path rotation
-	if (!trajectory && (emitter.state_properties.control_profile & tfxEmitterControlProfile_edge_traversal || entry->emission_type == tfxPath)) {
+	const bool edge_traversal = (emitter.state_properties.control_profile & tfxEmitterControlProfile_edge_traversal) != 0;
+	const bool stretch_line = entry->emission_type == tfxLine && (emitter.state_flags & tfxEmitterStateFlags_endpoint_stretched) != 0;
+	//Path spawners resize their own shape, ahead of the path rotation; non-stretched edge traversal ignores location shape multipliers
+	if (!trajectory && (entry->emission_type == tfxPath || (edge_traversal && !stretch_line))) {
 		return;
 	}
 	tfx_user_spawn_locations_t &user_location_list = *entry->user_spawn_locations;
@@ -20906,14 +21360,21 @@ tfxINTERNAL void tfx__spawn_particle_user_location_shape_scale(tfx_stage_t &pm, 
 	tfxU32 index = entry->amount_to_spawn ? tfx__get_circular_index(&particle_buffer, entry->spawn_start_index) : 0;
 	for (tfxU32 run_index = 0; run_index != entry->user_spawn_run_count; ++run_index) {
 		const tfx_user_spawn_run_t &run = pm.user_spawn_runs[entry->user_spawn_run_start + run_index];
-		if (!(user_location_list.locations[run.slot].flags & tfxUserSpawnLocationFlags_has_shape_scale)) {
+		const tfxUserSpawnLocationFlags location_flags = user_location_list.locations[run.slot].flags;
+		const bool has_shape = !edge_traversal && (location_flags & tfxUserSpawnLocationFlags_has_shape_scale) != 0;
+		const bool stretch_this_run = stretch_line && (location_flags & tfxUserSpawnLocationFlags_has_endpoints) != 0;
+		if (!has_shape && !stretch_this_run) {
 			index += run.count;
 			if (index >= capacity) {
 				index -= capacity;
 			}
 			continue;
 		}
-		const tfx_vec3_t shape_scale = tfx__user_spawn_shape_scale(&user_location_list.tweaks[run.slot].multipliers);
+		tfx_vec3_t shape_scale = has_shape ? tfx__user_spawn_shape_scale(&user_location_list.tweaks[run.slot].multipliers) : tfx_vec3_t(1.f, 1.f, 1.f);
+		if (stretch_this_run) {
+			const float scale_denominator = trajectory ? (entry->overall_scale * entry->overall_scale) : entry->overall_scale;
+			shape_scale.y *= tfx__endpoint_line_scale(user_location_list.tweaks[run.slot].endpoint_length, emitter.authored_line_length, scale_denominator);
+		}
 		for (tfxU32 i = 0; i != run.count; ++i, index = tfx__next_circular_index(index, capacity)) {
 			if (trajectory) {
 				bank.path_scale_variation[index] *= shape_scale.y;
@@ -20962,6 +21423,7 @@ tfxINTERNAL void tfx__spawn_particle_user_locations(tfx_stage_t &pm, tfx_spawn_w
 	tfxPROFILE;
 	tfx_user_spawn_locations_t &user_location_list = *entry->user_spawn_locations;
 	const bool relative = (emitter.state_properties.shared_flags & tfxSharedEmitterPropertyFlags_relative_position) > 0;
+	const bool pin_to_end = (emitter.state_flags & tfxEmitterStateFlags_endpoint_pin_end) != 0;
 	tfx_vec3_t handle_offset = { 0.f, 0.f, 0.f };
 	if (!(emitter.state_properties.shared_flags & tfxSharedEmitterPropertyFlags_emitter_handle_auto_center)) {
 		handle_offset = tfx__rotate_vector_quaternion(&emitter.rotation, emitter.handle);
@@ -20974,6 +21436,9 @@ tfxINTERNAL void tfx__spawn_particle_user_locations(tfx_stage_t &pm, tfx_spawn_w
 	for (tfxU32 run_index = 0; run_index != entry->user_spawn_run_count; ++run_index) {
 		const tfx_user_spawn_run_t &run = pm.user_spawn_runs[entry->user_spawn_run_start + run_index];
 		tfx_user_spawn_location_t &location = user_location_list.locations[run.slot];
+		const bool use_end = pin_to_end && (location.flags & tfxUserSpawnLocationFlags_has_endpoints) != 0;
+		const tfx_vec3_t &captured_anchor = use_end ? user_location_list.tweaks[run.slot].captured_end_position : location.captured_position;
+		const tfx_vec3_t &current_anchor = use_end ? user_location_list.tweaks[run.slot].end_position : location.position;
 		const tfxU32 local_id = tfx__spawn_location_local_id(run.slot, location.generation);
 		particle += run.count;
 		for (tfxU32 i = 0; i != run.count; ++i, index = tfx__next_circular_index(index, capacity)) {
@@ -20991,7 +21456,7 @@ tfxINTERNAL void tfx__spawn_particle_user_locations(tfx_stage_t &pm, tfx_spawn_w
 			}
 
 			float tween = pm.frame_length > 0 ? 1.f - age / (float)pm.frame_length : 1.f;
-			tfx_vec3_t lerp_position = tfx__interpolate_vec3(tween, location.captured_position, location.position) + run.offset;
+			tfx_vec3_t lerp_position = tfx__interpolate_vec3(tween, captured_anchor, current_anchor) + run.offset;
 			entry->particle_data->position_x[index] = lerp_position.x + handle_offset.x;
 			entry->particle_data->position_y[index] = lerp_position.y + handle_offset.y;
 			entry->particle_data->position_z[index] = lerp_position.z + handle_offset.z;
@@ -21072,7 +21537,20 @@ tfxINTERNAL void tfx__spawn_particle_other_ribbon_emitter(tfx_stage_t &pm, tfx_s
 			velocity_direction = tfx__catmull_rom_spline_gradient_3d_soa(&path->buffers.node_soa.x[node], &path->buffers.node_soa.y[node], &path->buffers.node_soa.z[node], t);
 		}
 
-		float ribbon_scale = tfx__sample_graph(ribbon_scale_graph, tfx__ribbon_age_lerp(ribbon_instance)) * entry->overall_scale;
+		const bool ribbon_stretched = ((ribbon_instance.start_index_flags >> tfxRIBBON_FLAGS_SHIFT) & tfxRibbonFlags_stretched) != 0;
+		float ribbon_scale = tfx__sample_graph(ribbon_scale_graph, tfx__ribbon_age_lerp(ribbon_instance));
+		if (ribbon_stretched) {
+			const float axial = ribbon_is_relative ? ribbon_emitter.endpoint_axial_scale : tfx__half_to_float_scalar((tfxU16)(ribbon_instance.scale & 0xFFFFu));
+			const float effect_scale = entry->overall_scale;
+			const float perpendicular = ribbon_emitter.endpoint_mode == tfxEndpointMode_stretch_uniform ? axial : effect_scale * ribbon_scale;
+			point = tfx__stretch_path_point(point, path->settings.start_point, path->settings.chord_axis, axial, perpendicular);
+			if (properties.emission_direction == tfxPathGradient) {
+				velocity_direction = tfx__stretch_path_direction(velocity_direction, path->settings.chord_axis, axial, perpendicular);
+			}
+			ribbon_scale = 1.f;
+		} else {
+			ribbon_scale *= entry->overall_scale;
+		}
 
 		tfx_quaternion_t q = tfx__unpack16bit_quaternion(ribbon_instance.quaternion);
 		entry->particle_data->quaternion[index] = ribbon_instance.quaternion;
@@ -21091,6 +21569,22 @@ tfxINTERNAL void tfx__spawn_particle_other_ribbon_emitter(tfx_stage_t &pm, tfx_s
 			local_position_x = world_position.x;
 			local_position_y = world_position.y;
 			local_position_z = world_position.z;
+		} else if (ribbon_stretched) {
+			//Matches tfx_ribbon_world_position on GPU: only the segment is scaled by ribbon_scale, not ribbon_instance.position
+			tfx_vec3_t rp = tfx__rotate_vector_quaternion(&q, point * ribbon_scale) + ribbon_instance.position;
+			if (!(emitter.state_properties.shared_flags & tfxSharedEmitterPropertyFlags_relative_position)) {
+				tfx_vec3_t lerp_position = tfx__interpolate_vec3((float)tween, ribbon_emitter.captured_position, ribbon_emitter.world_position);
+				tfx_vec3_t pos = tfx__rotate_vector_quaternion(&ribbon_emitter.rotation, rp);
+				local_position_x = lerp_position.x + pos.x;
+				local_position_y = lerp_position.y + pos.y;
+				local_position_z = lerp_position.z + pos.z;
+			} else {
+				//rp is already in world units; divide out overall_scale before tfx__block_particle_transform multiplies it back in
+				const float inverse_scale = entry->overall_scale > 0.f ? 1.f / entry->overall_scale : 0.f;
+				local_position_x = rp.x * inverse_scale;
+				local_position_y = rp.y * inverse_scale;
+				local_position_z = rp.z * inverse_scale;
+			}
 		} else {
 			tfx_vec3_t rp = tfx__rotate_vector_quaternion(&q, point) + ribbon_instance.position;
 			if (!(emitter.state_properties.shared_flags & tfxSharedEmitterPropertyFlags_relative_position)) {
@@ -21829,7 +22323,13 @@ tfxINTERNAL void tfx__spawn_particle_path_start(tfx_stage_t &pm, tfx_spawn_work_
 	const bool has_rotated_path = (emitter.state_flags & tfxEmitterStateFlags_has_rotated_path) > 0;
 	const bool stepped_rotation = has_rotated_path && path->settings.rotation_steps.distribution != tfxAngleStepDistribution_random;
 	const bool restart_rotation_steps = (path->settings.rotation_steps.flags & tfxAngleStepFlags_restart_each_spawn) > 0;
-	const tfx_user_spawn_run_t *step_runs = stepped_rotation && entry->user_spawn_run_count ? &pm.user_spawn_runs[entry->user_spawn_run_start] : nullptr;
+	const bool endpoint_stretched = (emitter.state_flags & tfxEmitterStateFlags_endpoint_stretched) != 0;
+	const bool endpoint_uniform = (emitter.state_flags & tfxEmitterStateFlags_endpoint_uniform) != 0;
+	const bool per_location_stretch = endpoint_stretched && entry->user_spawn_run_count && (entry->user_spawn_locations->flags & tfxUserSpawnLocationListFlags_has_endpoints);
+	const float inverse_chord_scale = per_location_stretch && entry->overall_scale > 0.f && path->settings.chord_length > tfxENDPOINT_MIN_LENGTH
+		? 1.f / (path->settings.chord_length * entry->overall_scale)
+		: 0.f;
+	const tfx_user_spawn_run_t *step_runs = (stepped_rotation || per_location_stretch) && entry->user_spawn_run_count ? &pm.user_spawn_runs[entry->user_spawn_run_start] : nullptr;
 	tfx_angle_step_iterator_t rotation_step_iterator = {};
 	tfx_quaternion_t stepped_pitch_quaternion;
 	tfx_user_run_cursor_t step_cursor = tfx__begin_user_run_cursor(step_runs);
@@ -21837,6 +22337,17 @@ tfxINTERNAL void tfx__spawn_particle_path_start(tfx_stage_t &pm, tfx_spawn_work_
 		stepped_pitch_quaternion = tfx__quaternion_from_axis_angle(1.0f, 0.0f, 0.0f, path->settings.rotation_pitch);
 		tfxU32 ordinal = restart_rotation_steps ? 0 : (step_runs ? step_runs[0].spawn_ordinal : entry->spawn_ordinal);
 		tfx__begin_angle_steps(&rotation_step_iterator, &path->settings.rotation_steps, path->settings.rotation_range, path->settings.rotation_yaw, ordinal, emitter.seed_index);
+	}
+	bool run_stretched = endpoint_stretched && !per_location_stretch;
+	float axial_scale = emitter.endpoint_axial_scale;
+	float perpendicular_scale = emitter.endpoint_perpendicular_scale;
+	if (per_location_stretch) {
+		const tfxU32 first_slot = step_runs[0].slot;
+		run_stretched = (entry->user_spawn_locations->locations[first_slot].flags & tfxUserSpawnLocationFlags_has_endpoints) != 0;
+		if (run_stretched) {
+			axial_scale = entry->user_spawn_locations->tweaks[first_slot].endpoint_length * inverse_chord_scale;
+			perpendicular_scale = endpoint_uniform ? axial_scale : 1.f;
+		}
 	}
 
 	tfx__catmull_rom_spline_3d_soa(path->buffers.node_soa.x, path->buffers.node_soa.y, path->buffers.node_soa.z, 0, 0.f, &point.x);
@@ -21850,7 +22361,17 @@ tfxINTERNAL void tfx__spawn_particle_path_start(tfx_stage_t &pm, tfx_spawn_work_
 
 	for (tfxU32 i = 0; i != entry->amount_to_spawn; ++i, index = tfx__next_circular_index(index, capacity)) {
 		if (tfx__advance_user_run_cursor(&step_cursor, i)) {
-			tfx__begin_angle_steps(&rotation_step_iterator, &path->settings.rotation_steps, path->settings.rotation_range, path->settings.rotation_yaw, restart_rotation_steps ? 0 : step_runs[step_cursor.index].spawn_ordinal, emitter.seed_index);
+			if (stepped_rotation) {
+				tfx__begin_angle_steps(&rotation_step_iterator, &path->settings.rotation_steps, path->settings.rotation_range, path->settings.rotation_yaw, restart_rotation_steps ? 0 : step_runs[step_cursor.index].spawn_ordinal, emitter.seed_index);
+			}
+			if (per_location_stretch) {
+				const tfxU32 run_slot = step_runs[step_cursor.index].slot;
+				run_stretched = (entry->user_spawn_locations->locations[run_slot].flags & tfxUserSpawnLocationFlags_has_endpoints) != 0;
+				if (run_stretched) {
+					axial_scale = entry->user_spawn_locations->tweaks[run_slot].endpoint_length * inverse_chord_scale;
+					perpendicular_scale = endpoint_uniform ? axial_scale : 1.f;
+				}
+			}
 		}
 		float &local_position_x = entry->particle_data->position_x[index];
 		float &local_position_y = entry->particle_data->position_y[index];
@@ -21861,7 +22382,25 @@ tfxINTERNAL void tfx__spawn_particle_path_start(tfx_stage_t &pm, tfx_spawn_work_
 
 		path_position = 0.f;
 
-		if (is_linear_extrusion) {
+		if (run_stretched) {
+			tfx_vec3_t aligned_point = tfx__stretch_path_point(point, path->settings.start_point, path->settings.chord_axis, axial_scale, perpendicular_scale);
+			aligned_point = tfx__rotate_vector_quaternion(&path->settings.chord_align_rotation, aligned_point);
+			const float scale_x = endpoint_uniform ? 1.f : emitter.emitter_size.x;
+			const float scale_z = endpoint_uniform ? 1.f : emitter.emitter_size.z;
+			if (is_linear_extrusion) {
+				path_offset = tfx_RandomRangeFromTo(&random, -linear_radius, linear_radius);
+				local_position_x = aligned_point.x * scale_x + path_offset * emitter.emitter_size.x;
+				local_position_y = aligned_point.y;
+				local_position_z = aligned_point.z * scale_z;
+			} else {
+				path_offset = tfx_RandomRangeZeroToMax(&random, arc_size) + arc_offset;
+				float sin_path_offset = sinf(path_offset);
+				float cos_path_offset = cosf(path_offset);
+				local_position_x = (aligned_point.x * cos_path_offset - aligned_point.z * sin_path_offset) * scale_x;
+				local_position_y = aligned_point.y;
+				local_position_z = (aligned_point.x * sin_path_offset + aligned_point.z * cos_path_offset) * scale_z;
+			}
+		} else if (is_linear_extrusion) {
 			path_offset = tfx_RandomRangeFromTo(&random, -linear_radius, linear_radius);
 			local_position_x = point.x + path_offset;
 			local_position_x *= emitter.emitter_size.x;
@@ -21926,14 +22465,31 @@ tfxINTERNAL void tfx__spawn_particle_path(tfx_stage_t &pm, tfx_spawn_work_entry_
 	//Applied where emitter_size is, ahead of any path rotation, so a location's emitter size multipliers match the effect's for rotated paths too
 	//Edge traversal rebuilds the position from the emitter's own size every frame, so it doesn't take them
 	const bool scale_shape = entry->user_spawn_run_count && entry->user_spawn_locations->flags & tfxUserSpawnLocationListFlags_has_shape_scale && !(emitter.state_properties.control_profile & tfxEmitterControlProfile_edge_traversal);
+	const bool endpoint_stretched = (emitter.state_flags & tfxEmitterStateFlags_endpoint_stretched) != 0;
+	const bool endpoint_uniform = (emitter.state_flags & tfxEmitterStateFlags_endpoint_uniform) != 0;
+	const bool per_location_stretch = endpoint_stretched && entry->user_spawn_run_count && (entry->user_spawn_locations->flags & tfxUserSpawnLocationListFlags_has_endpoints);
+	const float inverse_chord_scale = per_location_stretch && entry->overall_scale > 0.f && path->settings.chord_length > tfxENDPOINT_MIN_LENGTH
+		? 1.f / (path->settings.chord_length * entry->overall_scale)
+		: 0.f;
 	const tfxU32 slot_count = emitter.path_slot_count;
-	const tfx_user_spawn_run_t *user_runs = (per_location_sets || scale_shape) ? &pm.user_spawn_runs[entry->user_spawn_run_start] : nullptr;
+	const tfx_user_spawn_run_t *user_runs = (per_location_sets || scale_shape || per_location_stretch) ? &pm.user_spawn_runs[entry->user_spawn_run_start] : nullptr;
 	tfx_user_run_cursor_t run_cursor = tfx__begin_user_run_cursor(user_runs);
 	tfxU32 source = per_location_sets ? user_runs[0].slot + 1 : 0;
 	TFX_ASSERT(!uses_sets || source < emitter.path_sets.current_size);
 	tfx_path_set_t *set = uses_sets ? &emitter.path_sets[source] : nullptr;
 	tfx_path_slot_t *slots = uses_sets ? &emitter.path_slots[source * slot_count] : nullptr;
 	tfx_vec3_t emitter_size = scale_shape ? emitter.emitter_size * tfx__user_spawn_shape_scale(&entry->user_spawn_locations->tweaks[user_runs[0].slot].multipliers) : emitter.emitter_size;
+	bool run_stretched = endpoint_stretched && !per_location_stretch;
+	float axial_scale = emitter.endpoint_axial_scale;
+	float perpendicular_scale = emitter.endpoint_perpendicular_scale;
+	if (per_location_stretch) {
+		const tfxU32 first_slot = user_runs[0].slot;
+		run_stretched = (entry->user_spawn_locations->locations[first_slot].flags & tfxUserSpawnLocationFlags_has_endpoints) != 0;
+		if (run_stretched) {
+			axial_scale = entry->user_spawn_locations->tweaks[first_slot].endpoint_length * inverse_chord_scale;
+			perpendicular_scale = endpoint_uniform ? axial_scale : 1.f;
+		}
+	}
 
 	int node = 0;
 	float t = 0.f;
@@ -21953,6 +22509,13 @@ tfxINTERNAL void tfx__spawn_particle_path(tfx_stage_t &pm, tfx_spawn_work_entry_
 				TFX_ASSERT(source < emitter.path_sets.current_size);
 				set = &emitter.path_sets[source];
 				slots = &emitter.path_slots[source * slot_count];
+			}
+			if (per_location_stretch) {
+				run_stretched = (entry->user_spawn_locations->locations[run_slot].flags & tfxUserSpawnLocationFlags_has_endpoints) != 0;
+				if (run_stretched) {
+					axial_scale = entry->user_spawn_locations->tweaks[run_slot].endpoint_length * inverse_chord_scale;
+					perpendicular_scale = endpoint_uniform ? axial_scale : 1.f;
+				}
 			}
 		}
 		float &local_position_x = entry->particle_data->position_x[index];
@@ -21997,7 +22560,39 @@ tfxINTERNAL void tfx__spawn_particle_path(tfx_stage_t &pm, tfx_spawn_work_entry_
 			tfx__catmull_rom_spline_3d_soa(path->buffers.node_soa.x, path->buffers.node_soa.y, path->buffers.node_soa.z, node, t, &point.x);
 		}
 
-		if (path->settings.extrusion_type == tfxExtrusionLinear) {
+		if (run_stretched) {
+			tfx_vec3_t aligned_point = tfx__stretch_path_point(point, path->settings.start_point, path->settings.chord_axis, axial_scale, perpendicular_scale);
+			aligned_point = tfx__rotate_vector_quaternion(&path->settings.chord_align_rotation, aligned_point);
+			const tfx_vec3_t path_scale = endpoint_uniform ? tfx_vec3_t(1.f, 1.f, 1.f) : tfx_vec3_t(emitter_size.x, 1.f, emitter_size.z);
+			if (path->settings.extrusion_type == tfxExtrusionLinear) {
+				if (properties.emission_direction == tfxPathGradient) {
+					velocity_direction = tfx__catmull_rom_spline_gradient_3d_soa(&path->buffers.node_soa.x[node], &path->buffers.node_soa.y[node], &path->buffers.node_soa.z[node], t);
+					velocity_direction = tfx__stretch_path_direction(velocity_direction, path->settings.chord_axis, axial_scale, perpendicular_scale);
+					velocity_direction = tfx__rotate_vector_quaternion(&path->settings.chord_align_rotation, velocity_direction) * path_scale;
+				}
+				float radius = extrusion * .5f;
+				path_offset = tfx_RandomRangeFromTo(&random, -radius, radius);
+				local_position_x = aligned_point.x * path_scale.x + path_offset * emitter_size.x;
+				local_position_y = aligned_point.y;
+				local_position_z = aligned_point.z * path_scale.z;
+			} else {
+				path_offset = tfx_RandomRangeZeroToMax(&random, arc_size) + arc_offset;
+				float sin_path_offset = sinf(path_offset);
+				float cos_path_offset = cosf(path_offset);
+				local_position_x = (aligned_point.x * cos_path_offset - aligned_point.z * sin_path_offset) * path_scale.x;
+				local_position_y = aligned_point.y;
+				local_position_z = (aligned_point.x * sin_path_offset + aligned_point.z * cos_path_offset) * path_scale.z;
+				if (properties.emission_direction == tfxPathGradient) {
+					velocity_direction = tfx__catmull_rom_spline_gradient_3d_soa(&path->buffers.node_soa.x[node], &path->buffers.node_soa.y[node], &path->buffers.node_soa.z[node], t);
+					velocity_direction = tfx__stretch_path_direction(velocity_direction, path->settings.chord_axis, axial_scale, perpendicular_scale);
+					velocity_direction = tfx__rotate_vector_quaternion(&path->settings.chord_align_rotation, velocity_direction);
+					tfx_vec3_t v = velocity_direction;
+					velocity_direction.x = v.x * cos_path_offset - v.z * sin_path_offset;
+					velocity_direction.z = v.x * sin_path_offset + v.z * cos_path_offset;
+					velocity_direction = velocity_direction * path_scale;
+				}
+			}
+		} else if (path->settings.extrusion_type == tfxExtrusionLinear) {
 			if (properties.emission_direction == tfxPathGradient) {
 				//Scale the raw path gradient by the emitter size so the emission direction is tangent to the path
 				//as it is actually displayed (the node positions below are also scaled by emitter_size). Normalizing
@@ -22059,7 +22654,8 @@ tfxINTERNAL void tfx__spawn_particle_path(tfx_stage_t &pm, tfx_spawn_work_entry_
 			//Non-relative particles store their heading in world space, so bake in the emitter/effect world rotation.
 			//Relative particles keep a local heading and get the emitter rotation applied later when transformed.
 			if (!(emitter.state_properties.shared_flags & tfxSharedEmitterPropertyFlags_relative_position)) {
-				rotated_normal = tfx__rotate_vector_quaternion(&emitter.rotation, rotated_normal);
+				tfx_quaternion_t heading_rotation = run_stretched && entry->user_spawn_run_count ? entry->user_spawn_rotation : emitter.rotation;
+				rotated_normal = tfx__rotate_vector_quaternion(&heading_rotation, rotated_normal);
 			}
 			if (range != 0.f) {
 				rotated_normal = tfx__random_vector_in_cone(&random, rotated_normal, range);
@@ -22347,19 +22943,29 @@ void tfx__spawn_static_ribbons(tfx_stage_t &pm, tfx_ribbon_work_entry_t *entry, 
 		float location_splatter = 1.f;
 		const bool locations_have_shape_scale = runs && entry->user_spawn_locations->flags & tfxUserSpawnLocationListFlags_has_shape_scale;
 		tfx_vec3_t location_shape_scale(1.f, 1.f, 1.f);
-		//A ribbon spawned at a user location is anchored where the location was, so it takes the location and emitter rotation at spawn
-		//rather than the per frame transform a relative ribbon gets from its emitter
+		//A ribbon spawned at a user location is anchored in world space (or live-tracked on CPU when relative),
+		//so tfxRibbonFlags_relative stays clear on tfx_ribbon_t and the GPU reads world transforms directly
 		const bool relative_ribbons = !runs && ribbon_emitter.state_properties.shared_flags & tfxSharedEmitterPropertyFlags_relative_position;
+		const bool emitter_stretched = (ribbon_emitter.state_flags & tfxRibbonEmitterStateFlags_endpoint_stretched) != 0;
+		const bool pin_to_end = (ribbon_emitter.state_flags & tfxRibbonEmitterStateFlags_endpoint_pin_end) != 0;
+		const bool follows_user_locations = runs && (ribbon_emitter.state_flags & tfxRibbonEmitterStateFlags_follows_user_locations) != 0;
+		const float inverse_chord_length = emitter_stretched && path->settings.chord_length > 0.f ? 1.f / path->settings.chord_length : 0.f;
 		const bool orient_to_surface_normal = has_spawn_shape && ribbon_emitter.ribbon_property_flags & tfxRibbonPropertyFlags_orient_to_surface_normal;
 		const bool random_morph = morph_path != nullptr && (ribbon_emitter.ribbon_property_flags & tfxRibbonPropertyFlags_random_morph) != 0;
 		tfx_quaternion_t spawn_rotation = ribbon_emitter.rotation;
 		//Control sets the scale every frame after this; seed it here so a ribbon spawned after the control pass
 		//is not drawn at scale zero for its first frame
 		const tfxU32 packed_scale = tfx__pack_half_pair(entry->overall_scale, 0.f);
-		const tfxU32 ribbon_flags = tfxRibbonFlags_active | (relative_ribbons ? tfxRibbonFlags_relative : 0) | (random_morph ? tfxRibbonFlags_random_morph : 0);
+		const bool effect_stretched = !runs && emitter_stretched;
+		const tfxU32 packed_effect_axial_scale = effect_stretched ? tfx__pack_half_pair(ribbon_emitter.endpoint_axial_scale, 0.f) : packed_scale;
+		const tfxU32 base_ribbon_flags = tfxRibbonFlags_active | (relative_ribbons ? tfxRibbonFlags_relative : 0) | (random_morph ? tfxRibbonFlags_random_morph : 0) | (effect_stretched ? tfxRibbonFlags_stretched : 0);
 		const tfxU32 emitter_index = ribbon_emitter.state_properties.gpu_property_index;
 		TFX_ASSERT(emitter_index <= 0xFFFF);
 		const tfxU32 ramp_indexes = (tfxColorRampIndex(entry->graphs->color_ramp_bitmap_indexes) << 24) | (tfx__stage_ramp_layer(&pm, ribbon_emitter.library, tfxColorRampLayer(entry->graphs->color_ramp_bitmap_indexes)) << 16);
+		tfx_vec3_t run_position = { 0.f, 0.f, 0.f };
+		tfxU32 run_local_id = 0;
+		bool run_has_endpoints = false;
+		float run_axial_scale = 0.f;
 		for (tfxU32 i = 0; i != entry->amount_to_spawn; ++i) {
 			tfxU32 ribbon_index = tfx__grab_ribbon(&pm, ribbon_bucket, &ribbon_emitter);
 			if (ribbon_index == tfxINVALID) {
@@ -22374,42 +22980,59 @@ void tfx__spawn_static_ribbons(tfx_stage_t &pm, tfx_ribbon_work_entry_t *entry, 
 					run_index++;
 					run_spawned = 0;
 				}
-				const tfx_user_spawn_location_t &location = entry->user_spawn_locations->locations[runs[run_index].slot];
-				ribbon.position = location.position;
-				if (locations_have_rotation && run_spawned == 0) {
-					spawn_rotation = tfx__unpack16bit_quaternion(location.packed_rotation) * ribbon_emitter.rotation;
-				}
-				if (stepped_rotation && run_spawned == 0) {
-					if (spawn_ordinal) {
-						*spawn_ordinal = rotation_step_iterator.ordinal;
-					}
-					spawn_ordinal = tfx__get_location_spawn_ordinal(&ribbon_emitter.location_spawn_ordinals, runs[run_index].slot, location.generation, restart_rotation_steps);
-					tfx__begin_angle_steps(&rotation_step_iterator, &rotation_steps, path->settings.rotation_range, path->settings.rotation_yaw, *spawn_ordinal, ribbon_emitter.seed_index);
-				}
+				const tfxU32 run_slot = runs[run_index].slot;
+				const tfx_user_spawn_location_t &location = entry->user_spawn_locations->locations[run_slot];
 				if (run_spawned == 0) {
+					run_has_endpoints = (location.flags & tfxUserSpawnLocationFlags_has_endpoints) != 0;
+					run_position = (pin_to_end && run_has_endpoints) ? entry->user_spawn_locations->tweaks[run_slot].end_position : location.position;
+					if (follows_user_locations) {
+						run_local_id = tfx__spawn_location_local_id(run_slot, location.generation);
+					}
+					if (emitter_stretched && run_has_endpoints) {
+						run_axial_scale = entry->user_spawn_locations->tweaks[run_slot].endpoint_length * inverse_chord_length;
+					}
+					if (locations_have_rotation) {
+						const tfx_quaternion_t location_rotation = tfx__unpack16bit_quaternion(location.packed_rotation);
+						//Apply emitter rotation first, then location rotation, when live-tracking locations or aiming endpoints
+						spawn_rotation = (follows_user_locations || run_has_endpoints)
+							? (ribbon_emitter.rotation * location_rotation)
+							: (location_rotation * ribbon_emitter.rotation);
+					}
+					if (stepped_rotation) {
+						if (spawn_ordinal) {
+							*spawn_ordinal = rotation_step_iterator.ordinal;
+						}
+						spawn_ordinal = tfx__get_location_spawn_ordinal(&ribbon_emitter.location_spawn_ordinals, run_slot, location.generation, restart_rotation_steps);
+						tfx__begin_angle_steps(&rotation_step_iterator, &rotation_steps, path->settings.rotation_range, path->settings.rotation_yaw, *spawn_ordinal, ribbon_emitter.seed_index);
+					}
 					location_width = runs[run_index].lod_size;
+					if (locations_have_multipliers) {
+						const tfx_user_spawn_multipliers_t &multipliers = entry->user_spawn_locations->tweaks[run_slot].multipliers;
+						location_width *= multipliers.particle_width;
+						location_life = multipliers.life;
+						location_splatter = multipliers.splatter;
+					}
+					if (locations_have_shape_scale) {
+						location_shape_scale = tfx__user_spawn_shape_scale(&entry->user_spawn_locations->tweaks[run_slot].multipliers);
+					}
 				}
-				if (locations_have_multipliers && run_spawned == 0) {
-					const tfx_user_spawn_multipliers_t &multipliers = entry->user_spawn_locations->tweaks[runs[run_index].slot].multipliers;
-					location_width *= multipliers.particle_width;
-					location_life = multipliers.life;
-					location_splatter = multipliers.splatter;
-				}
-				if (locations_have_shape_scale && run_spawned == 0) {
-					location_shape_scale = tfx__user_spawn_shape_scale(&entry->user_spawn_locations->tweaks[runs[run_index].slot].multipliers);
-				}
+				ribbon.position = run_position;
 				run_spawned++;
 			} else if (relative_ribbons) {
 				ribbon.position = tfx_vec3_t();
 			} else {
 				ribbon.position = ribbon_emitter.world_position;
 			}
+			tfx_vec3_t local_offset = { 0.f, 0.f, 0.f };
 			tfx_vec3_t surface_normal;
 			if (has_spawn_shape) {
 				tfx_vec3_t offset = tfx__ribbon_spawn_shape_offset(spawn_shape, &random, &surface_normal) * location_shape_scale * entry->overall_scale;
 				if (locations_have_shape_scale) {
 					//A normal takes the inverse of a non uniform scale, the adjugate here so a flattened axis can't divide by zero
 					surface_normal = surface_normal * tfx_vec3_t(location_shape_scale.y * location_shape_scale.z, location_shape_scale.x * location_shape_scale.z, location_shape_scale.x * location_shape_scale.y);
+				}
+				if (follows_user_locations) {
+					local_offset += offset;
 				}
 				//Relative ribbons are rotated by the emitter on the GPU
 				ribbon.position += relative_ribbons ? offset : tfx__rotate_vector_quaternion(&spawn_rotation, offset);
@@ -22427,7 +23050,13 @@ void tfx__spawn_static_ribbons(tfx_stage_t &pm, tfx_ribbon_work_entry_t *entry, 
 					splat.y = tfx_RandomRangeFromTo(&random, -splatter, splatter);
 					splat.z = tfx_RandomRangeFromTo(&random, -splatter, splatter);
 				}
-				ribbon.position += splat * location_splatter;
+				const tfx_vec3_t splat_offset = splat * location_splatter;
+				if (follows_user_locations) {
+					local_offset += splat_offset;
+					ribbon.position += tfx__rotate_vector_quaternion(&spawn_rotation, splat_offset);
+				} else {
+					ribbon.position += splat_offset;
+				}
 			}
 			float image_frame = (ribbon_emitter.state_properties.shared_flags & tfxSharedEmitterPropertyFlags_random_start_frame && ribbon_emitter.state_properties.image->animation_frames > 1) ? tfx_RandomRangeZeroToMax(&random, ribbon_emitter.state_properties.image->animation_frames) : (tfxU32)entry->shared_properties->start_frame;
 			TFX_ASSERT(image_frame < tfxMAX_ANIMATION_FRAMES);	//The ribbon's shape has more animation frames than a ribbon can index
@@ -22445,6 +23074,11 @@ void tfx__spawn_static_ribbons(tfx_stage_t &pm, tfx_ribbon_work_entry_t *entry, 
 					q = q * tfx__quaternion_from_up_to(normal);
 				}
 			}
+			const bool this_ribbon_stretched = effect_stretched || (emitter_stretched && run_has_endpoints);
+			const tfxU32 this_ribbon_flags = base_ribbon_flags | ((emitter_stretched && run_has_endpoints) ? tfxRibbonFlags_stretched : 0);
+			if (this_ribbon_stretched) {
+				q = path->settings.chord_align_rotation * q;
+			}
 			ribbon.texture_indexes = texture_indexes;
 			//An age of 0 in the low half
 			ribbon.age_width = tfx__pack_half_pair(0.f, (base_width + tfx_RandomRangeZeroToMax(&random, width_variation)) * location_width) & 0xFFFF0000;
@@ -22452,12 +23086,17 @@ void tfx__spawn_static_ribbons(tfx_stage_t &pm, tfx_ribbon_work_entry_t *entry, 
 			//tfxRibbonFlags_relative left by a previous relative emitter's ribbon would persist when a non-relative
 			//emitter reuses the slot, making the GPU treat it as relative and rotate/offset its (already world-space)
 			//position by the emitter transform - the ribbon then jumps to a far off location.
-			ribbon.start_index_flags = tfx__pack_ribbon_start_index_flags(ribbon_emitter.static_segment_start_index, ribbon_flags);
+			ribbon.start_index_flags = tfx__pack_ribbon_start_index_flags(ribbon_emitter.static_segment_start_index, this_ribbon_flags);
+			if (follows_user_locations) {
+				ribbon_bucket->ribbons.spawn_location[ribbon_index] = run_local_id;
+				ribbon_bucket->ribbons.local_quaternion[ribbon_index] = tfx__pack16bit_quaternion(q);
+				ribbon_bucket->ribbons.local_offset[ribbon_index] = local_offset;
+			}
 			if (!relative_ribbons) {
 				q = q * spawn_rotation;
 			}
 			ribbon.quaternion = tfx__pack16bit_quaternion(q);
-			ribbon.scale = packed_scale;
+			ribbon.scale = (emitter_stretched && run_has_endpoints) ? tfx__pack_half_pair(run_axial_scale, 0.f) : packed_effect_axial_scale;
 			ribbon_bucket->ribbons.age[ribbon_index] = 0.f;
 			ribbon_bucket->ribbons.image_frame[ribbon_index] = image_frame;
 			ribbon_bucket->ribbons.max_age[ribbon_index] = tfx__Max((life + tfx_RandomRangeZeroToMax(&random, life_variation)) * location_life, 1.f);
@@ -22742,12 +23381,17 @@ tfxINTERNAL void tfx__spawn_particle_micro_update(tfx_stage_t &pm, tfx_spawn_wor
 	const bool cap_emission_steps = (emission_steps.flags & tfxAngleStepFlags_cap) > 0;
 	const tfx_user_spawn_run_t *all_user_runs = entry->user_spawn_run_count ? &pm.user_spawn_runs[entry->user_spawn_run_start] : nullptr;
 	//Surface normals are taken from the size of the shape, which a location's emitter width, height and depth change
-	const bool has_shape_scale = emission_direction == tfxSurface && all_user_runs && (entry->user_spawn_locations->flags & tfxUserSpawnLocationListFlags_has_shape_scale);
+	const bool stretch_user_line = emission_type == tfxLine
+		&& (emitter.state_flags & tfxEmitterStateFlags_endpoint_stretched) != 0
+		&& all_user_runs != nullptr
+		&& (entry->user_spawn_locations->flags & tfxUserSpawnLocationListFlags_has_endpoints) != 0;
+	const bool has_shape_scale = emission_direction == tfxSurface && all_user_runs && ((entry->user_spawn_locations->flags & tfxUserSpawnLocationListFlags_has_shape_scale) || stretch_user_line);
+	const bool pin_to_end = (emitter.state_flags & tfxEmitterStateFlags_endpoint_pin_end) != 0;
 	const bool track_user_runs = all_user_runs && (has_shape_scale || stepped_emission || (position_in_world && measure_from_user_location));
 	const tfx_user_spawn_run_t *user_runs = track_user_runs ? all_user_runs : nullptr;
 	tfx_user_run_cursor_t run_cursor = tfx__begin_user_run_cursor(user_runs);
 
-	tfx_vec3_t shape_scale = has_shape_scale ? tfx__user_spawn_shape_scale(&entry->user_spawn_locations->tweaks[all_user_runs[0].slot].multipliers) : tfx_vec3_t(1.f, 1.f, 1.f);
+	tfx_vec3_t shape_scale = has_shape_scale ? tfx__user_spawn_run_shape_scale(entry, emitter, all_user_runs[0].slot) : tfx_vec3_t(1.f, 1.f, 1.f);
 	tfx_quaternion_t inverse_spawn_rotation = locations_rotate_spawn
 		? tfx__unpack16bit_quaternion(entry->user_spawn_locations->locations[all_user_runs[0].slot].packed_rotation) * emitter.rotation
 		: emitter.rotation;
@@ -22806,7 +23450,7 @@ tfxINTERNAL void tfx__spawn_particle_micro_update(tfx_stage_t &pm, tfx_spawn_wor
 		if (tfx__advance_user_run_cursor(&run_cursor, i)) {
 			const tfx_user_spawn_run_t &run = user_runs[run_cursor.index];
 			if (has_shape_scale) {
-				shape_scale = tfx__user_spawn_shape_scale(&entry->user_spawn_locations->tweaks[run.slot].multipliers);
+				shape_scale = tfx__user_spawn_run_shape_scale(entry, emitter, run.slot);
 			}
 			if (stepped_emission) {
 				tfx__begin_angle_steps(&emission_step_iterator, &emission_steps, emission_step_range, 0.f, restart_emission_steps ? 0 : run.spawn_ordinal, emitter.seed_index);
@@ -22843,7 +23487,7 @@ tfxINTERNAL void tfx__spawn_particle_micro_update(tfx_stage_t &pm, tfx_spawn_wor
 			if (position_in_world) {
 				//The same tweened anchor the shape spawner placed the particle around, so a moving emitter doesn't skew the direction
 				const tfx_vec3_t spawn_anchor = measure_from_user_location
-					? tfx__user_spawn_run_anchor_at(entry->user_spawn_locations, user_runs[run_cursor.index], run_cursor.run_end, i)
+					? tfx__user_spawn_run_anchor_at(entry->user_spawn_locations, user_runs[run_cursor.index], run_cursor.run_end, i, pin_to_end)
 					: tfx__interpolate_vec3((float)tween, emitter.captured_position, emitter.world_position);
 				tfx_vec3_t world_offset = (tfx_vec3_t(local_position_x, local_position_y, local_position_z) - spawn_anchor) * inverse_overall_scale;
 				spawn_offset = tfx__rotate_vector_quaternion(&inverse_spawn_rotation, world_offset);
@@ -23015,7 +23659,11 @@ void tfx__run_spawn_pipeline(tfx_stage pm, tfx_spawn_work_entry_t *work_entry, t
 	}
 
 	//Non relative spawners scale the shape as they place each particle, these keep a local position or rebuild it every frame
-	if (work_entry->user_spawn_run_count && work_entry->user_spawn_locations->flags & tfxUserSpawnLocationListFlags_has_shape_scale && !tfx__is_point_emission(work_entry->emission_type)
+	const bool stretch_user_line = work_entry->emission_type == tfxLine
+		&& (emitter.state_flags & tfxEmitterStateFlags_endpoint_stretched) != 0
+		&& work_entry->user_spawn_run_count
+		&& (work_entry->user_spawn_locations->flags & tfxUserSpawnLocationListFlags_has_endpoints) != 0;
+	if (work_entry->user_spawn_run_count && ((work_entry->user_spawn_locations->flags & tfxUserSpawnLocationListFlags_has_shape_scale) || stretch_user_line) && !tfx__is_point_emission(work_entry->emission_type)
 		&& (emitter.state_properties.shared_flags & tfxSharedEmitterPropertyFlags_relative_position || emitter.state_properties.control_profile & tfxEmitterControlProfile_trajectory)) {
 		tfx__spawn_particle_user_location_shape_scale(stage, work_entry, emitter);
 	}
@@ -23153,7 +23801,7 @@ void tfx__update_effect_state(tfx_stage pm, tfxU32 index) {
 	}
 	//We don't want to scale twice when the sub effect is transformed, so the values here are set to 1. That means that the root effect will only control the global scale.
 	overall_scale = state_flags & tfxEffectStateFlags_override_overall_scale ? overall_scale : tfx__sample_multi_node_graph(&graph_list.graphs[tfxEffect_global_overall_scale_index], age, oscillator_time);
-	if (!(state_flags & tfxEffectStateFlags_override_orientiation)) {
+	if (!(state_flags & (tfxEffectStateFlags_override_orientiation | tfxEffectStateFlags_has_endpoints))) {
 		local_rotations.roll = tfx__sample_multi_node_graph(&transform_list.graphs[tfxTransform_roll_index], age, oscillator_time);
 		local_rotations.pitch = tfx__sample_multi_node_graph(&transform_list.graphs[tfxTransform_pitch_index], age, oscillator_time);
 		local_rotations.yaw = tfx__sample_multi_node_graph(&transform_list.graphs[tfxTransform_yaw_index], age, oscillator_time);
@@ -24259,6 +24907,33 @@ tfxINTERNAL void tfx__pack_gpu_spawn_locations(tfx_stage pm, tfx_user_spawn_loca
 	}
 }
 
+//Lazily packed Pin to End location table, only populated when a Pin to End GPU ring requests it
+tfxINTERNAL void tfx__pack_gpu_spawn_end_locations(tfx_stage stage, tfx_user_spawn_locations_t *location_list) {
+	if (location_list->gpu_end_frame_fetch == stage->gpu_fetch_count) {
+		return;
+	}
+	location_list->gpu_end_frame_fetch = stage->gpu_fetch_count;
+	location_list->gpu_end_frame_offset = stage->gpu_frame_locations.current_size;
+	const tfxU32 location_count = location_list->locations.current_size;
+	if (location_count == 0) {
+		return;
+	}
+	stage->gpu_frame_locations.resize(location_list->gpu_end_frame_offset + location_count);
+	tfx_gpu_spawn_location_t *table = &stage->gpu_frame_locations[location_list->gpu_end_frame_offset];
+	for (tfxU32 slot = 0; slot != location_count; ++slot) {
+		const tfx_user_spawn_location_t &location = location_list->locations[slot];
+		const tfx_vec3_t &position = (location.flags & tfxUserSpawnLocationFlags_has_endpoints) ? location_list->tweaks[slot].end_position : location.position;
+		tfx_gpu_spawn_location_t &row = table[slot];
+		row.position.x = position.x;
+		row.position.y = position.y;
+		row.position.z = position.z;
+		row.local_id = location.flags & tfxUserSpawnLocationFlags_active ? tfx__spawn_location_local_id(slot, location.generation) : tfxINVALID;
+		row.packed_rotation = location.packed_rotation;
+		row.age = (float)location.age;
+		row.paused = location.flags & tfxUserSpawnLocationFlags_paused ? 1 : 0;
+	}
+}
+
 //Places a section after *end on a multiple of both tfxGPU_SECTION_ALIGNMENT and its row size, so a D3D12 view's first row is whole
 tfxINTERNAL size_t tfx__gpu_buffer_section(size_t *end, size_t bytes, size_t row_size) {
 	size_t alignment = tfxGPU_SECTION_ALIGNMENT;
@@ -24368,12 +25043,18 @@ bool tfx_GetGPUParticleFrame(tfx_stage pm, tfx_gpu_particle_frame_t *frame) {
 		dispatch.emitter_rotation.z = emitter.rotation.z;
 		dispatch.emitter_rotation.w = emitter.rotation.w;
 		const tfx_emission_type emission_type = emitter.library->shared_properties[emitter.state_properties.shared_index].emission_type;
+		const bool pin_to_end = (emitter.state_flags & tfxEmitterStateFlags_endpoint_pin_end) != 0;
 		tfx_user_spawn_locations_t *location_list = tfx__relative_user_spawn_locations(pm, emitter, emission_type);
 		if (location_list) {
-			tfx__pack_gpu_spawn_locations(pm, location_list);
+			if (pin_to_end) {
+				tfx__pack_gpu_spawn_end_locations(pm, location_list);
+				dispatch.location_offset = location_list->gpu_end_frame_offset;
+			} else {
+				tfx__pack_gpu_spawn_locations(pm, location_list);
+				dispatch.location_offset = location_list->gpu_frame_offset;
+			}
 			dispatch.flags |= tfxGPUParticleDispatchFlags_relative_location;
 			dispatch.flags |= location_list->flags & tfxUserSpawnLocationListFlags_has_rotation ? tfxGPUParticleDispatchFlags_location_rotation : 0;
-			dispatch.location_offset = location_list->gpu_frame_offset;
 			dispatch.location_count = location_list->locations.current_size;
 			//Relative paths never add the handle, as on the CPU, but still carry the emitter's offset from its effect
 			tfx_vec3_t handle = tfx__user_spawn_handle_offset(emitter, emitter.rotation, effect.overall_scale);
@@ -24387,17 +25068,27 @@ bool tfx_GetGPUParticleFrame(tfx_stage pm, tfx_gpu_particle_frame_t *frame) {
 		} else if (tfx__has_location_frame_forces(properties)) {
 			tfx_user_spawn_locations_t *force_locations = tfx__force_frame_user_spawn_locations(pm, emitter, emission_type);
 			if (force_locations) {
-				tfx__pack_gpu_spawn_locations(pm, force_locations);
+				if (pin_to_end) {
+					tfx__pack_gpu_spawn_end_locations(pm, force_locations);
+					dispatch.location_offset = force_locations->gpu_end_frame_offset;
+				} else {
+					tfx__pack_gpu_spawn_locations(pm, force_locations);
+					dispatch.location_offset = force_locations->gpu_frame_offset;
+				}
 				dispatch.flags |= tfxGPUParticleDispatchFlags_location_forces;
 				dispatch.flags |= force_locations->flags & tfxUserSpawnLocationListFlags_has_rotation ? tfxGPUParticleDispatchFlags_location_forces_rotation : 0;
-				dispatch.location_offset = force_locations->gpu_frame_offset;
 				dispatch.location_count = force_locations->locations.current_size;
 			}
 		} else if (dispatch.flags & tfxGPUParticleDispatchFlags_wrap_to_area) {
 			tfx_user_spawn_locations_t *wrap_locations = (effect.state_flags & tfxEffectStateFlags_user_spawn_locations) ? effect.user_spawn_locations : nullptr;
 			if (wrap_locations) {
-				tfx__pack_gpu_spawn_locations(pm, wrap_locations);
-				dispatch.location_offset = wrap_locations->gpu_frame_offset;
+				if (pin_to_end) {
+					tfx__pack_gpu_spawn_end_locations(pm, wrap_locations);
+					dispatch.location_offset = wrap_locations->gpu_end_frame_offset;
+				} else {
+					tfx__pack_gpu_spawn_locations(pm, wrap_locations);
+					dispatch.location_offset = wrap_locations->gpu_frame_offset;
+				}
 				dispatch.location_count = wrap_locations->locations.current_size;
 			}
 		}
@@ -25665,6 +26356,43 @@ tfxINTERNAL tfxNOINLINE void tfx__control_particles_position_forces(tfx_control_
 	}
 }
 
+template <bool endpoint_stretched>
+tfxINTERNAL inline void tfx__control_particles_path(tfx_control_work_entry_t *work_entry, tfx_particle_emitter_state_t &emitter, tfx_position_policy_context &ctx) {
+	if (emitter.state_properties.property_flags & tfxEmitterPropertyFlags_use_path_as_trajectory) {
+		tfx__update_particles_position<
+			tfx_apply_load_life,
+			tfx_apply_lookup_velocity,
+			tfx_apply_load_path,
+			tfx_apply_update_path_position_trajectory,
+			tfx_apply_path_position<endpoint_stretched>,
+			tfx_apply_path_scale_variation,
+			tfx_apply_store_path_position_edge_traversal
+		>(work_entry, ctx);
+	} else {
+		if (emitter.library->emitter_properties[emitter.state_properties.property_index].end_behaviour == tfxLoop) {
+			tfx__update_particles_position<
+				tfx_apply_load_life,
+				tfx_apply_lookup_velocity,
+				tfx_apply_load_path,
+				tfx_apply_update_path_position,
+				tfx_apply_path_end_loop,
+				tfx_apply_path_position<endpoint_stretched>,
+				tfx_apply_store_path_position_edge_traversal
+			>(work_entry, ctx);
+		} else {
+			tfx__update_particles_position<
+				tfx_apply_load_life,
+				tfx_apply_lookup_velocity,
+				tfx_apply_load_path,
+				tfx_apply_update_path_position,
+				tfx_apply_path_end_kill,
+				tfx_apply_path_position<endpoint_stretched>,
+				tfx_apply_store_path_position_edge_traversal
+			>(work_entry, ctx);
+		}
+	}
+}
+
 void tfx__control_particles(tfx_work_queue_t *queue, void *data) {
 	tfxPROFILE;
 
@@ -25723,38 +26451,10 @@ void tfx__control_particles(tfx_work_queue_t *queue, void *data) {
 		const bool may_have_forces = (emitter.state_properties.control_profile & tfxEmitterControlProfile_forces) != 0 || pm->has_global_wind || pm->resolved_global_force_count != 0;
 		if (emitter.state_properties.control_profile & tfxEmitterControlProfile_path && (emitter.state_properties.control_profile & tfxEmitterControlProfile_edge_traversal || emitter.state_properties.property_flags & tfxEmitterPropertyFlags_use_path_as_trajectory)) {
 			tfx__setup_particles_position<tfx_setup_vecolity_lookup_policy, tfx_setup_path_policy>(work_entry, ctx);
-			if (emitter.state_properties.property_flags & tfxEmitterPropertyFlags_use_path_as_trajectory) {
-				tfx__update_particles_position<
-					tfx_apply_load_life,
-					tfx_apply_lookup_velocity,
-					tfx_apply_load_path,
-					tfx_apply_update_path_position_trajectory,
-					tfx_apply_path_position,
-					tfx_apply_path_scale_variation,
-					tfx_apply_store_path_position_edge_traversal
-				>(work_entry, ctx);
+			if (emitter.state_flags & tfxEmitterStateFlags_endpoint_stretched) {
+				tfx__control_particles_path<true>(work_entry, emitter, ctx);
 			} else {
-				if (emitter.library->emitter_properties[emitter.state_properties.property_index].end_behaviour == tfxLoop) {
-					tfx__update_particles_position<
-						tfx_apply_load_life,
-						tfx_apply_lookup_velocity,
-						tfx_apply_load_path,
-						tfx_apply_update_path_position,
-						tfx_apply_path_end_loop,
-						tfx_apply_path_position,
-						tfx_apply_store_path_position_edge_traversal
-					>(work_entry, ctx);
-				} else {
-					tfx__update_particles_position<
-						tfx_apply_load_life,
-						tfx_apply_lookup_velocity,
-						tfx_apply_load_path,
-						tfx_apply_update_path_position,
-						tfx_apply_path_end_kill,
-						tfx_apply_path_position,
-						tfx_apply_store_path_position_edge_traversal
-					>(work_entry, ctx);
-				}
+				tfx__control_particles_path<false>(work_entry, emitter, ctx);
 			}
 		} else if (emitter.state_properties.control_profile & tfxEmitterControlProfile_trajectory && emitter.state_properties.control_profile & tfxEmitterControlProfile_any_line) {
 			tfx__setup_particles_position<tfx_setup_vecolity_lookup_policy, tfx_setup_line_policy>(work_entry, ctx);
@@ -26376,9 +27076,11 @@ void tfx__init_ribbons_soa(tfx_soa_buffer_t *buffer, tfx_ribbon_soa_t *soa, tfxU
 	tfx__add_struct_array(buffer, sizeof(float), offsetof(tfx_ribbon_soa_t, max_age));
 	tfx__add_struct_array(buffer, sizeof(float), offsetof(tfx_ribbon_soa_t, random_age));
 	tfx__add_struct_array(buffer, sizeof(float), offsetof(tfx_ribbon_soa_t, image_frame));
-	tfx__add_struct_array(buffer, sizeof(tfxU32), offsetof(tfx_ribbon_soa_t, path_index));
+	tfx__add_struct_array(buffer, sizeof(tfxU32), offsetof(tfx_ribbon_soa_t, spawn_location));
 	tfx__add_struct_array(buffer, sizeof(tfxU32), offsetof(tfx_ribbon_soa_t, single_loop_count));
 	tfx__add_struct_array(buffer, sizeof(tfxU32), offsetof(tfx_ribbon_soa_t, uid));
+	tfx__add_struct_array(buffer, sizeof(tfxU64), offsetof(tfx_ribbon_soa_t, local_quaternion));
+	tfx__add_struct_array(buffer, sizeof(tfx_vec3_t), offsetof(tfx_ribbon_soa_t, local_offset));
 	tfx__finish_soa_buffer_setup(buffer, soa, reserve_amount, tfxWIDE_ALIGNMENT, tfxDataWidth);
 }
 
@@ -26846,20 +27548,26 @@ tfxINTERNAL void tfx__apply_user_spawn_location_request(tfx_stage pm, tfx_user_s
 	tfx_user_spawn_location_request_t &request = user_location_list->requests[slot];
 	tfx_user_spawn_tweaks_t &tweaks = user_location_list->tweaks[slot];
 	location.position = request.position;
-	if (request.flags & tfxUserSpawnLocationRequestFlags_teleport) {
-		location.captured_position = request.position;
-	}
 	if (request.flags & tfxUserSpawnLocationRequestFlags_tweaks_changed) {
 		const tfx_user_spawn_requested_tweaks_t &requested_tweaks = user_location_list->requested_tweaks[slot];
+		const bool had_endpoints = (location.flags & tfxUserSpawnLocationFlags_has_endpoints) != 0;
 		location.packed_rotation = requested_tweaks.packed_rotation;
 		tweaks.multipliers = requested_tweaks.multipliers;
 		tweaks.user_data = requested_tweaks.user_data;
-		location.flags &= ~(tfxUserSpawnLocationFlags_has_factors | tfxUserSpawnLocationFlags_has_shape_scale);
+		location.flags &= ~(tfxUserSpawnLocationFlags_has_factors | tfxUserSpawnLocationFlags_has_shape_scale | tfxUserSpawnLocationFlags_has_endpoints);
 		if (!tfx__user_spawn_multipliers_are_default(&tweaks.multipliers)) {
 			location.flags |= tfxUserSpawnLocationFlags_has_factors;
 		}
 		if (!tfx__user_spawn_shape_is_default(&tweaks.multipliers)) {
 			location.flags |= tfxUserSpawnLocationFlags_has_shape_scale;
+		}
+		if (request.flags & tfxUserSpawnLocationRequestFlags_has_endpoints) {
+			location.flags |= tfxUserSpawnLocationFlags_has_endpoints;
+			tweaks.end_position = requested_tweaks.end_position;
+			tweaks.endpoint_length = requested_tweaks.endpoint_length;
+			if (!had_endpoints) {
+				tweaks.captured_end_position = tweaks.end_position;
+			}
 		}
 		//Particles spawned from now on can outlive what an auto remove countdown was set for, so it's stretched to cover them.
 		//Never shortened, what was spawned under a longer life is still alive
@@ -26872,6 +27580,12 @@ tfxINTERNAL void tfx__apply_user_spawn_location_request(tfx_stage pm, tfx_user_s
 				tweaks.expire_countdown += (life_multiplier - tweaks.largest_life_multiplier) * (*cached_expire_time);
 			}
 			tweaks.largest_life_multiplier = life_multiplier;
+		}
+	}
+	if (request.flags & tfxUserSpawnLocationRequestFlags_teleport) {
+		location.captured_position = request.position;
+		if (location.flags & tfxUserSpawnLocationFlags_has_endpoints) {
+			tweaks.captured_end_position = tweaks.end_position;
 		}
 	}
 	request.flags &= ~(tfxUserSpawnLocationRequestFlags_teleport | tfxUserSpawnLocationRequestFlags_tweaks_changed);
@@ -26927,6 +27641,9 @@ void tfx__apply_user_spawn_locations(tfx_stage pm, float frame_length) {
 			if (restarting) {
 				//Mirrors a fresh add, which skips ageing on the tick it arrives in, so single shots at delay 0 still fire
 				location.captured_position = location.position;
+				if (location.flags & tfxUserSpawnLocationFlags_has_endpoints) {
+					user_location_list->tweaks[slot].captured_end_position = user_location_list->tweaks[slot].end_position;
+				}
 				location.age = 0.f;
 				location.previous_age = -1.f;
 				location.flags |= tfxUserSpawnLocationFlags_fresh;
@@ -26959,6 +27676,9 @@ void tfx__apply_user_spawn_locations(tfx_stage pm, float frame_length) {
 					}
 				}
 				location.captured_position = location.position;
+				if (location.flags & tfxUserSpawnLocationFlags_has_endpoints) {
+					user_location_list->tweaks[slot].captured_end_position = user_location_list->tweaks[slot].end_position;
+				}
 			}
 			tfx__apply_user_spawn_location_request(pm, user_location_list, slot, &cached_expire_time);
 			user_location_list->active_slots[kept++] = slot;
@@ -26992,6 +27712,9 @@ void tfx__apply_user_spawn_locations(tfx_stage pm, float frame_length) {
 			tweaks.largest_life_multiplier = 1.f;
 			tweaks.expire_countdown = 0.f;
 			tweaks.user_data = 0;
+			tweaks.end_position = { 0.f, 0.f, 0.f };
+			tweaks.captured_end_position = { 0.f, 0.f, 0.f };
+			tweaks.endpoint_length = 0.f;
 			location.age = 0.f;
 			location.previous_age = -1.f;
 			location.flags = tfxUserSpawnLocationFlags_active | tfxUserSpawnLocationFlags_fresh;
@@ -27036,7 +27759,7 @@ void tfx__apply_user_spawn_locations(tfx_stage pm, float frame_length) {
 #endif
 		}
 
-		user_location_list->flags &= ~(tfxUserSpawnLocationListFlags_has_rotation | tfxUserSpawnLocationListFlags_has_factors | tfxUserSpawnLocationListFlags_has_shape_scale);
+		user_location_list->flags &= ~(tfxUserSpawnLocationListFlags_has_rotation | tfxUserSpawnLocationListFlags_has_factors | tfxUserSpawnLocationListFlags_has_shape_scale | tfxUserSpawnLocationListFlags_has_endpoints);
 		if (has_rotation) {
 			user_location_list->flags |= tfxUserSpawnLocationListFlags_has_rotation;
 		}
@@ -27045,6 +27768,9 @@ void tfx__apply_user_spawn_locations(tfx_stage pm, float frame_length) {
 		}
 		if (combined_flags & tfxUserSpawnLocationFlags_has_shape_scale) {
 			user_location_list->flags |= tfxUserSpawnLocationListFlags_has_shape_scale;
+		}
+		if (combined_flags & tfxUserSpawnLocationFlags_has_endpoints) {
+			user_location_list->flags |= tfxUserSpawnLocationListFlags_has_endpoints;
 		}
 	}
 }
@@ -27114,6 +27840,8 @@ tfxSpawnLocationID tfx_AddSpawnLocation(tfx_stage pm, tfxEffectID effect_index, 
 	requested_tweaks.multipliers = tfx__default_user_spawn_multipliers();
 	requested_tweaks.expire_time = 0.f;
 	requested_tweaks.user_data = 0;
+	requested_tweaks.end_position = { 0.f, 0.f, 0.f };
+	requested_tweaks.endpoint_length = 0.f;
 	user_location_list->added_slots.push_back(slot);
 	return tfx__make_spawn_location_id(effect_index, slot, request.generation);
 }
@@ -27177,6 +27905,70 @@ void tfx_PointSpawnLocationAt(tfx_stage stage, tfxSpawnLocationID location_id, f
 	if (!user_location_list) return;
 	const tfx_vec3_t &origin = user_location_list->requests[tfx__spawn_location_slot(location_id)].position;
 	tfx_SetSpawnLocationDirection(stage, location_id, x - origin.x, y - origin.y, z - origin.z, face);
+}
+
+tfxINTERNAL void tfx__set_spawn_location_endpoints(tfx_stage stage, tfxSpawnLocationID location_id, const tfx_vec3_t &start, const tfx_vec3_t &end, bool teleport) {
+	TFX_ASSERT_HANDLE(stage);		//Not a valid effect manager
+	tfx_user_spawn_locations_t *user_location_list = tfx__get_spawn_location_owner(stage, location_id);
+	if (!user_location_list) {
+		return;
+	}
+	tfxU32 slot = tfx__spawn_location_slot(location_id);
+	tfx_user_spawn_location_request_t &request = user_location_list->requests[slot];
+	tfx_user_spawn_requested_tweaks_t &requested_tweaks = user_location_list->requested_tweaks[slot];
+	request.position = start;
+	requested_tweaks.end_position = end;
+	tfx_vec3_t chord = end - start;
+	float length = tfx__length_vec3(&chord);
+	if (length > tfxENDPOINT_MIN_LENGTH && isfinite(length)) {
+		requested_tweaks.endpoint_length = length;
+		tfx_vec3_t direction = chord / length;
+		tfx_vec3_t rotations = { 0.f, 0.f, 0.f };
+		tfx__solve_face_rotations(direction, tfxEffectFace_up, &rotations);
+		tfx_quaternion_t rotation = tfx__euler_to_quaternion(rotations.pitch, rotations.yaw, rotations.roll);
+		requested_tweaks.packed_rotation = tfx__pack16bit_quaternion(rotation);
+	} else {
+		requested_tweaks.endpoint_length = 0.f;
+	}
+	request.flags |= tfxUserSpawnLocationRequestFlags_tweaks_changed | tfxUserSpawnLocationRequestFlags_has_endpoints;
+	if (teleport) {
+		request.flags |= tfxUserSpawnLocationRequestFlags_teleport;
+	}
+}
+
+tfxSpawnLocationID tfx_AddSpawnLocationEndpoints(tfx_stage stage, tfxEffectID effect_id, float start_x, float start_y, float start_z, float end_x, float end_y, float end_z, tfxSpawnLocationAddFlags flags) {
+	const float start[3] = { start_x, start_y, start_z };
+	tfxSpawnLocationID location_id = tfx_AddSpawnLocation(stage, effect_id, start, flags);
+	if (location_id != tfxINVALID_SPAWN_LOCATION) {
+		tfx__set_spawn_location_endpoints(stage, location_id, tfx_vec3_t(start_x, start_y, start_z), tfx_vec3_t(end_x, end_y, end_z), true);
+	}
+	return location_id;
+}
+
+tfxSpawnLocationID tfx_AddSpawnLocationEndpointsVec3(tfx_stage stage, tfxEffectID effect_id, const float start[3], const float end[3], tfxSpawnLocationAddFlags flags) {
+	TFX_ASSERT(start && end);		//Pass non-null start and end float[3] pointers
+	if (!start || !end) return tfxINVALID_SPAWN_LOCATION;
+	return tfx_AddSpawnLocationEndpoints(stage, effect_id, start[0], start[1], start[2], end[0], end[1], end[2], flags);
+}
+
+void tfx_SetSpawnLocationEndpoints(tfx_stage stage, tfxSpawnLocationID location_id, float start_x, float start_y, float start_z, float end_x, float end_y, float end_z) {
+	tfx__set_spawn_location_endpoints(stage, location_id, tfx_vec3_t(start_x, start_y, start_z), tfx_vec3_t(end_x, end_y, end_z), false);
+}
+
+void tfx_SetSpawnLocationEndpointsVec3(tfx_stage stage, tfxSpawnLocationID location_id, const float start[3], const float end[3]) {
+	TFX_ASSERT(start && end);		//Pass non-null start and end float[3] pointers
+	if (!start || !end) return;
+	tfx__set_spawn_location_endpoints(stage, location_id, tfx_vec3_t(start[0], start[1], start[2]), tfx_vec3_t(end[0], end[1], end[2]), false);
+}
+
+void tfx_TeleportSpawnLocationEndpoints(tfx_stage stage, tfxSpawnLocationID location_id, float start_x, float start_y, float start_z, float end_x, float end_y, float end_z) {
+	tfx__set_spawn_location_endpoints(stage, location_id, tfx_vec3_t(start_x, start_y, start_z), tfx_vec3_t(end_x, end_y, end_z), true);
+}
+
+void tfx_TeleportSpawnLocationEndpointsVec3(tfx_stage stage, tfxSpawnLocationID location_id, const float start[3], const float end[3]) {
+	TFX_ASSERT(start && end);		//Pass non-null start and end float[3] pointers
+	if (!start || !end) return;
+	tfx__set_spawn_location_endpoints(stage, location_id, tfx_vec3_t(start[0], start[1], start[2]), tfx_vec3_t(end[0], end[1], end[2]), true);
 }
 
 void tfx_SetSpawnLocationUserData(tfx_stage pm, tfxSpawnLocationID location_id, tfxU32 user_data) {
@@ -27655,6 +28447,63 @@ void tfx_PointEffectAt(tfx_stage stage, tfxEffectID effect_id, float x, float y,
 		? effect.world_position
 		: effect.local_position + effect.translation + effect.source_effect->emitter_handle * effect.overall_scale;
 	tfx_SetEffectDirection(stage, effect_id, x - origin.x, y - origin.y, z - origin.z, face);
+}
+
+tfxINTERNAL void tfx__set_effect_endpoints(tfx_stage stage, tfxEffectID effect_id, const tfx_vec3_t &start, const tfx_vec3_t &end, bool teleport) {
+	TFX_ASSERT_HANDLE(stage);		//Not a valid stage
+	TFX_VALIDATE_EFFECT(stage, effect_id, );
+	tfx_effect_state_t &effect = stage->effects[tfx__effect_slot(effect_id)];
+	const bool had_endpoints = (effect.state_flags & tfxEffectStateFlags_has_endpoints) != 0;
+	effect.local_position = start;
+	effect.endpoint_end = end;
+	effect.state_flags |= tfxEffectStateFlags_has_endpoints;
+	if (teleport) {
+		effect.state_flags |= tfxEffectStateFlags_no_tween_this_update;
+	}
+	tfx_vec3_t chord = end - start;
+	float length = tfx__length_vec3(&chord);
+	float valid_length = 0.f;
+	if (length > tfxENDPOINT_MIN_LENGTH && isfinite(length)) {
+		valid_length = length;
+		tfx_vec3_t direction = chord / length;
+		tfx__solve_face_rotations(direction, tfxEffectFace_up, &effect.local_rotations);
+		effect.rotation = tfx__euler_to_quaternion(effect.local_rotations.pitch, effect.local_rotations.yaw, effect.local_rotations.roll);
+	}
+	if (!had_endpoints) {
+		effect.world_endpoint_end = end;
+		effect.captured_endpoint_end = end;
+		effect.endpoint_length = valid_length;
+		effect.captured_endpoint_length = valid_length;
+	}
+}
+
+void tfx_SetEffectEndpoints(tfx_stage stage, tfxEffectID effect_id, float start_x, float start_y, float start_z, float end_x, float end_y, float end_z) {
+	tfx__set_effect_endpoints(stage, effect_id, tfx_vec3_t(start_x, start_y, start_z), tfx_vec3_t(end_x, end_y, end_z), false);
+}
+
+void tfx_SetEffectEndpointsVec3(tfx_stage stage, tfxEffectID effect_id, const float start[3], const float end[3]) {
+	TFX_ASSERT(start && end);		//Pass non-null start and end float[3] pointers
+	if (!start || !end) return;
+	tfx__set_effect_endpoints(stage, effect_id, tfx_vec3_t(start[0], start[1], start[2]), tfx_vec3_t(end[0], end[1], end[2]), false);
+}
+
+void tfx_TeleportEffectEndpoints(tfx_stage stage, tfxEffectID effect_id, float start_x, float start_y, float start_z, float end_x, float end_y, float end_z) {
+	tfx__set_effect_endpoints(stage, effect_id, tfx_vec3_t(start_x, start_y, start_z), tfx_vec3_t(end_x, end_y, end_z), true);
+}
+
+void tfx_TeleportEffectEndpointsVec3(tfx_stage stage, tfxEffectID effect_id, const float start[3], const float end[3]) {
+	TFX_ASSERT(start && end);		//Pass non-null start and end float[3] pointers
+	if (!start || !end) return;
+	tfx__set_effect_endpoints(stage, effect_id, tfx_vec3_t(start[0], start[1], start[2]), tfx_vec3_t(end[0], end[1], end[2]), true);
+}
+
+void tfx_ClearEffectEndpoints(tfx_stage stage, tfxEffectID effect_id) {
+	TFX_ASSERT_HANDLE(stage);		//Not a valid stage
+	TFX_VALIDATE_EFFECT(stage, effect_id, );
+	tfx_effect_state_t &effect = stage->effects[tfx__effect_slot(effect_id)];
+	effect.state_flags &= ~tfxEffectStateFlags_has_endpoints;
+	effect.endpoint_length = 0.f;
+	effect.captured_endpoint_length = 0.f;
 }
 
 void tfx_SetEffectWidthMultiplier(tfx_stage pm, tfxEffectID effect_index, float width) {
