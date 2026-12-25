@@ -2070,6 +2070,17 @@ tfxAPI tfxRefreshFlags tfx_RefreshShapeFromMemory(tfx_library library, const cha
 tfxAPI tfxErrorFlags tfx_LoadSpriteData(const char *filename, tfx_animation_manager animation_manager, tfx_shape_loader shape_loader, void *user_data);
 
 /*
+Loads a sprite data (.tfxsd) package from memory into an animation manager, the in-memory counterpart of tfx_LoadSpriteData.
+* @param data               A pointer to a memory buffer containing the sprite data package
+* @param size               The size of the memory buffer in bytes
+* @param animation_manager  A handle to the animation manager that will hold the loaded sprite data
+* @param shape_loader       A pointer to a function used to load image data from the package (same contract as tfx_LoadSpriteData)
+* @param user_data          Optional user data passed through to shape_loader
+* @return tfxErrorFlags     tfxErrorCode_success (0) on success, or error flag bits
+*/
+tfxAPI tfxErrorFlags tfx_LoadSpriteDataFromMemory(const void *data, tfxU32 size, tfx_animation_manager animation_manager, tfx_shape_loader shape_loader, void *user_data);
+
+/*
 * Updates all the image data in the library using the uv_lookup that you set when loading a library. This allows you to add all of the uv data for
 * the shapes that are loaded into the texture. You must have set the uv_lookup callback when loading the library, otherwise you can loop over the 
 * shapes in the library and update the data yourself using the tfx_GetLibraryShapeArray and related functions.

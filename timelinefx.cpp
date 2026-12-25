@@ -8464,18 +8464,8 @@ void tfx__rebuild_animation_ribbon_buckets(tfx_animation_manager animation_manag
 	}
 }
 
-tfxAPI tfxErrorFlags tfx_LoadSpriteData(const char *filename, tfx_animation_manager animation_manager, tfx_shape_loader shape_loader, void *user_data) {
-	//TFX_ASSERT(shape_loader);            //Must have a shape_loader function to load your shapes with. This will be a custom user function suited for whichever renderer you're using
-	if (!tfxStore->data_types.initialised) {
-		tfx__initialise_dictionary(&tfxStore->data_types);
-	}
-
-	tfx_package package = tfx__create_package("");
-	tfxErrorFlags error = tfx__load_package_file(filename, package);
-	if (error != 0) {
-		tfx__free_package(package);
-		return error;
-	}
+tfxINTERNAL tfxErrorFlags tfx__load_sprite_data_from_package(tfx_package package, tfx_animation_manager animation_manager, tfx_shape_loader shape_loader, void *user_data) {
+	tfxErrorFlags error = 0;
 
 	tfx_package_entry_info_t *data = tfx__get_package_file(package, "data.txt");
 	if (!data) {
@@ -8486,12 +8476,10 @@ tfxAPI tfxErrorFlags tfx_LoadSpriteData(const char *filename, tfx_animation_mana
 		error |= tfxErrorCode_data_could_not_be_loaded;
 	}
 	if (error != 0) {
-		tfx__free_package(package);
 		return error;
 	}
 	if (sprite_data->file_size > 0) {
 		if (!tfx__read_package_vector(package, "sprite_data", &animation_manager->sprite_data, package->header.user_data1)) {
-			tfx__free_package(package);
 			return tfxErrorCode_data_could_not_be_loaded;
 		}
 	} else {
@@ -8809,7 +8797,6 @@ tfxAPI tfxErrorFlags tfx_LoadSpriteData(const char *filename, tfx_animation_mana
 		animation_manager->color_ramps.color_ramp_count++;
 	}
 
-	tfx__free_package(package);
 	tfx__rebuild_animation_ribbon_buckets(animation_manager);
 
 	if (!shape_loader) {
@@ -8822,6 +8809,40 @@ tfxAPI tfxErrorFlags tfx_LoadSpriteData(const char *filename, tfx_animation_mana
 	pair.free();
 	multi.free();
 
+	return error;
+}
+
+tfxAPI tfxErrorFlags tfx_LoadSpriteData(const char *filename, tfx_animation_manager animation_manager, tfx_shape_loader shape_loader, void *user_data) {
+	TFX_ASSERT_HANDLE(animation_manager);		//Not a valid animation manager handle!
+	if (!tfxStore->data_types.initialised) {
+		tfx__initialise_dictionary(&tfxStore->data_types);
+	}
+
+	tfx_package package = tfx__create_package("");
+	tfxErrorFlags error = tfx__load_package_file(filename, package);
+	if (error == 0) {
+		error = tfx__load_sprite_data_from_package(package, animation_manager, shape_loader, user_data);
+	}
+	tfx__free_package(package);
+	return error;
+}
+
+tfxAPI tfxErrorFlags tfx_LoadSpriteDataFromMemory(const void *data, tfxU32 size, tfx_animation_manager animation_manager, tfx_shape_loader shape_loader, void *user_data) {
+	TFX_ASSERT_HANDLE(animation_manager);		//Not a valid animation manager handle!
+	if (!data || size == 0) {
+		return tfxErrorCode_unable_to_read_file;
+	}
+	if (!tfxStore->data_types.initialised) {
+		tfx__initialise_dictionary(&tfxStore->data_types);
+	}
+
+	tfx_package package = tfx__create_package("");
+	tfx__copy_data_to_stream(package->file_data, data, size);
+	tfxErrorFlags error = tfx__load_package_stream(package->file_data, package);
+	if (error == 0) {
+		error = tfx__load_sprite_data_from_package(package, animation_manager, shape_loader, user_data);
+	}
+	tfx__free_package(package);
 	return error;
 }
 
