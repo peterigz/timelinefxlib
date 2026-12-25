@@ -8735,6 +8735,10 @@ tfxINTERNAL tfxErrorFlags tfx__load_sprite_data_from_package(tfx_package package
 			has_metrics = false;
 		} else if (context == tfxEndEmitter) {
 			TFX_ASSERT(has_emitter_properties);
+			//Pre-v14 sprite data OR'd CPU property_flags into gpu_properties.flags, colliding with bookend_intro_only and camera fade
+			if (package->header.file_version < 14) {
+				current_emitter_properties.flags &= tfxGPUParticlePropertyFlags_billboard_mask;
+			}
 			animation_manager->emitter_properties.push_back_copy(current_emitter_properties);
 			has_emitter_properties = false;
 		} else if (context == tfxEndShapeMap) {
