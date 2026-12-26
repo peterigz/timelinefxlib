@@ -2540,6 +2540,7 @@ static const uint tfx_direction_surface = 4;
 //tfx_gpu_spawn_run_flag_bits
 static const uint tfx_spawn_run_rotated = 1 << 0;
 static const uint tfx_spawn_run_scale_life = 1 << 1;
+static const uint tfx_spawn_run_has_endpoints = 1 << 2;
 
 //tfx_spawn_hash_axis
 static const uint tfx_spawn_axis_life = 0x51a70001u;
@@ -3199,7 +3200,9 @@ tfx_generated_spawn tfx_generate_spawn(tfx_gpu_spawn_block_a block_a, tfx_gpu_sp
 		} else {
 			float4 shape_rotation = block_d.shape_rotation;
 			if (rotate_from_location) {
-				shape_rotation = tfx_multiply_quaternions(location_rotation, shape_rotation);
+				shape_rotation = (run.flags & tfx_spawn_run_has_endpoints) != 0
+					? tfx_multiply_quaternions(shape_rotation, location_rotation)
+					: tfx_multiply_quaternions(location_rotation, shape_rotation);
 			}
 			spawn.position = anchor + tfx_rotate_vector(spawn_offset, shape_rotation) * block_b.overall_scale;
 		}

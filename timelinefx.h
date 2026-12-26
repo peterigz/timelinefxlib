@@ -588,11 +588,10 @@ typedef enum {
 
 //How an emitter responds when its effect or user spawn location has endpoints set. Append only.
 typedef enum {
-	tfxEndpointMode_auto            = 0,	//Line and open Path/Ribbon stretch axially; closed Path and other shapes pin to Start
-	tfxEndpointMode_stretch_axial   = 1,	//Span start to end, scaling along the chord axis only
-	tfxEndpointMode_stretch_uniform = 2,	//Span start to end, scaling uniformly along all three axes
-	tfxEndpointMode_start           = 3,	//Anchor at the start endpoint (opt out of stretching)
-	tfxEndpointMode_end             = 4,	//Anchor at the end endpoint
+	tfxEndpointMode_stretch_uniform = 0,	//Span start to end, scaling uniformly along all three axes (Line stretches axially; closed Path and other shapes pin to Start)
+	tfxEndpointMode_stretch_axial   = 1,	//Span start to end, scaling along the chord axis only (closed Path and other shapes pin to Start)
+	tfxEndpointMode_start           = 2,	//Anchor at the start endpoint (opt out of stretching)
+	tfxEndpointMode_end             = 3,	//Anchor at the end endpoint
 	tfxEndpointMode_max
 } tfx_endpoint_mode;
 
@@ -1240,6 +1239,7 @@ typedef enum {
 	tfxGPUSpawnRunFlags_none = 0,
 	tfxGPUSpawnRunFlags_rotated = 1 << 0,								//The location has a rotation
 	tfxGPUSpawnRunFlags_scale_life = 1 << 1,							//Its life multiplier isn't 1
+	tfxGPUSpawnRunFlags_has_endpoints = 1 << 2,							//The location has endpoints; compose emitter rotation before location rotation
 } tfx_gpu_spawn_run_flag_bits;
 
 typedef tfxU32 tfxGPUSpawnRunFlags;            //tfx_gpu_spawn_run_flag_bits

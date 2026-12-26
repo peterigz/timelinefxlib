@@ -6046,7 +6046,7 @@ typedef struct TFX_ALIGN_AFFIX(16) tfx_ribbon_emitter_state_s {
 	//Endpoints state resolved each update
 	float endpoint_axial_scale;						//Live L / L0 for effect-level stretched ribbons, 1 when inactive
 	float captured_endpoint_axial_scale;			//Previous tick L / L0 for push.lerp interpolation
-	tfx_endpoint_mode endpoint_mode;				//Resolved endpoint mode for this update
+	tfx_endpoint_mode endpoint_mode;				//Resolved endpoint mode for this update (tfxEndpointMode_start when not stretched)
 } tfx_ribbon_emitter_state_t;
 
 enum tfx_bookmark_flag_bits {
@@ -8036,7 +8036,7 @@ tfxINTERNAL inline tfx_endpoint_mode tfx__resolve_endpoint_mode(tfx_endpoint_mod
 		if (!path || path->settings.chord_length <= tfxENDPOINT_MIN_LENGTH) {
 			return tfxEndpointMode_start;
 		}
-		return mode == tfxEndpointMode_stretch_uniform ? tfxEndpointMode_stretch_uniform : tfxEndpointMode_stretch_axial;
+		return mode == tfxEndpointMode_stretch_axial ? tfxEndpointMode_stretch_axial : tfxEndpointMode_stretch_uniform;
 	}
 	if (emission_type == tfxLine) {
 		return tfxEndpointMode_stretch_axial;
@@ -8045,7 +8045,7 @@ tfxINTERNAL inline tfx_endpoint_mode tfx__resolve_endpoint_mode(tfx_endpoint_mod
 		if (!path || path->settings.chord_length <= tfxENDPOINT_MIN_LENGTH) {
 			return tfxEndpointMode_start;
 		}
-		return mode == tfxEndpointMode_stretch_uniform ? tfxEndpointMode_stretch_uniform : tfxEndpointMode_stretch_axial;
+		return mode == tfxEndpointMode_stretch_axial ? tfxEndpointMode_stretch_axial : tfxEndpointMode_stretch_uniform;
 	}
 	return tfxEndpointMode_start;
 }
@@ -8727,6 +8727,7 @@ struct tfx_position_policy_context {
 	tfxWideFloat endpoint_path_origin_x, endpoint_path_origin_y, endpoint_path_origin_z;
 	tfxWideFloat endpoint_chord_axis_x, endpoint_chord_axis_y, endpoint_chord_axis_z;
 	tfxWideFloat endpoint_axial_scale, endpoint_perpendicular_scale;
+	tfxWideFloat endpoint_unstretched_width, endpoint_unstretched_height, endpoint_unstretched_depth;
 	tfx_quaternion_t endpoint_chord_align_rotation;
 	tfx_user_spawn_locations_t *endpoint_user_spawn_locations;			//Non-null when stretched path particles take endpoint_length per user spawn location
 	float endpoint_inverse_chord_scale;
@@ -9952,13 +9953,13 @@ struct tfx_apply_path_position {
 		tfxWideArray point_x;
 		tfxWideArray point_z;
 		tfx__wide_catmull_rom_spline_3d(&node_index, t.m, ctx.path->buffers.node_soa.x, ctx.path->buffers.node_soa.y, ctx.path->buffers.node_soa.z, &point_x.m, &ctx.position_y.m, &point_z.m);
+		tfxWideInt has_endpoint_mask = tfxWideSetSinglei(-1);
 		if (endpoint_stretched) {
 			tfxWideFloat local_x = tfxWideSub(point_x.m, ctx.endpoint_path_origin_x);
 			tfxWideFloat local_y = tfxWideSub(ctx.position_y.m, ctx.endpoint_path_origin_y);
 			tfxWideFloat local_z = tfxWideSub(point_z.m, ctx.endpoint_path_origin_z);
 			tfxWideFloat axial = ctx.endpoint_axial_scale;
 			tfxWideFloat perpendicular = ctx.endpoint_perpendicular_scale;
-			tfxWideInt has_endpoint_mask = tfxWideSetSinglei(-1);
 			if (ctx.endpoint_user_spawn_locations) {
 				tfxWideArray gathered_axial;
 				tfxWideArray gathered_perpendicular;
@@ -9966,8 +9967,12 @@ struct tfx_apply_path_position {
 				const tfx_user_spawn_locations_t *location_list = ctx.endpoint_user_spawn_locations;
 				const tfxU32 location_count = location_list->locations.current_size;
 				for (tfxU32 lane = 0; lane != tfxDataWidth; ++lane) {
-					const tfxU32 slot = bank.spawn_location[index + lane] & tfxSPAWN_LOCATION_SLOT_MASK;
-					if (slot < location_count && (location_list->locations[slot].flags & tfxUserSpawnLocationFlags_has_endpoints)) {
+					const tfxU32 local_id = bank.spawn_location[index + lane];
+					const tfxU32 slot = local_id & tfxSPAWN_LOCATION_SLOT_MASK;
+					if (slot < location_count
+						&& (location_list->locations[slot].flags & tfxUserSpawnLocationFlags_active)
+						&& (location_list->locations[slot].flags & tfxUserSpawnLocationFlags_has_endpoints)
+						&& tfx__spawn_location_local_id(slot, location_list->locations[slot].generation) == local_id) {
 						const float lane_axial = location_list->tweaks[slot].endpoint_length * ctx.endpoint_inverse_chord_scale;
 						gathered_axial.a[lane] = lane_axial;
 						gathered_perpendicular.a[lane] = ctx.endpoint_uniform ? lane_axial : 1.f;
@@ -10019,6 +10024,19 @@ struct tfx_apply_path_position {
 				quat_zw.a[i] = (int)(uint32_t)(q >> 32);
 			}
 			tfx__wide_transform_packed_quaternion_vec3(&quat_xy.m, &quat_zw.m, &ctx.position_x.m, &ctx.position_y.m, &ctx.position_z.m);
+		}
+		if (endpoint_stretched && ctx.endpoint_user_spawn_locations) {
+			//Per-lane emitter_size so stretched locations match effect-level endpoints (Y=1, X/Z=1 when uniform)
+			//while unstretched locations on the same effect keep the emitter's authored X/Y/Z size
+			const tfxWideFloat mask_f = tfxWideCast(has_endpoint_mask);
+			const tfxWideFloat stretched_scale_x = ctx.endpoint_uniform ? tfxWIDEONE.m : ctx.endpoint_unstretched_width;
+			const tfxWideFloat stretched_scale_z = ctx.endpoint_uniform ? tfxWIDEONE.m : ctx.endpoint_unstretched_depth;
+			const tfxWideFloat scale_x = tfxWideOr(tfxWideAnd(mask_f, stretched_scale_x), tfxWideAndNot(mask_f, ctx.endpoint_unstretched_width));
+			const tfxWideFloat scale_y = tfxWideOr(tfxWideAnd(mask_f, tfxWIDEONE.m), tfxWideAndNot(mask_f, ctx.endpoint_unstretched_height));
+			const tfxWideFloat scale_z = tfxWideOr(tfxWideAnd(mask_f, stretched_scale_z), tfxWideAndNot(mask_f, ctx.endpoint_unstretched_depth));
+			ctx.position_x.m = tfxWideMul(ctx.position_x.m, scale_x);
+			ctx.position_y.m = tfxWideMul(ctx.position_y.m, scale_y);
+			ctx.position_z.m = tfxWideMul(ctx.position_z.m, scale_z);
 		}
 	}
 };
