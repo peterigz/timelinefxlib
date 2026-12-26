@@ -787,7 +787,8 @@ typedef struct tfx_ribbon_buffer_info_s {
 //Configures a stage on creation. The defaults below are what tfx_CreateStageInfo sets
 typedef struct tfx_stage_info_s {
 	double warmup_delta_time;				//The frame length tick amount for warming up effects. Higher is more performant at the cost of accuracy. Default 1000/60 ms.
-	tfxU32 max_particles;					//The starting number of instances for each layer, which grows when dynamic_sprite_allocation is true. Default 5000.
+	tfxU32 max_particles;					//The starting number of instances for the stage, which grows when dynamic_sprite_allocation is true. Default 5000.
+	tfxU32 max_dynamic_particles;			//Maximum live CPU particles when dynamic_sprite_allocation is true; once reached, emitters stop spawning until particles die. Raised to max_particles if max_particles is larger; 0 uses the default (250000). Default 250000.
 	tfxU32 max_effects;                     //The maximum number of effects that can be updated at the same time. Must be less than 65535. Default 1000.
 	tfxU32 max_emitters;                    //The maximum number of particle emitters across all effects, 0 for 3 times max_effects. Adding an effect whose emitters won't fit fails, see tfx_EffectIDIsValid. Default 0.
 	tfxU32 max_ribbon_segments;             //All segments for ribbons are stored in a single buffer. You will need to create buffers for rendering and so whatever you decide the max segments should be your buffers
@@ -801,7 +802,7 @@ typedef struct tfx_stage_info_s {
 	tfxU32 multi_threaded_batch_size;       //The size of each batch of particles to be processed when multithreading. Must be a power of 2 and 256 or greater. Default 4096.
 	tfxU32 gpu_particle_capacity;			//Pool slots across every run_on_gpu emitter on the stage, fixed for the stage's life. 0, the default, runs those emitters on the CPU. Add up tfx_GetTemplateGPUPoolSlots or tfx_SetTemplateGPUCapacityForLocations for each effect instance that plays at once. Spawn locations share their effect's rings, so size those with tfx_SetTemplateGPUCapacityForLocations rather than by adding more. That exact sum fits at a steady 60 updates a second, slower rates and single call catch-up updates need tfx_SetGPUSizingUpdateRate. It fits when every ring is allocated once, but a stage that keeps adding and expiring effects should leave room for about one more of its largest ring, since freed rings can leave the space in pieces. Each slot is 112 bytes of GPU memory, and tfx_GetGPUParticleBufferSizes gives the exact pool size. See tfx_GetGPUParticleFrame.
 	bool double_buffer_sprites;             //Set to true to double buffer instance_data so that you can interpolate between the old and new positions for smoother animations. Default true.
-	bool dynamic_sprite_allocation;         //Set to true to automatically resize the sprite buffers if they run out of space. False keeps max_particles as a hard budget: once the buffer is full, emitters stop spawning until particles die. Default true.
+	bool dynamic_sprite_allocation;         //Set to true to automatically resize the sprite buffers if they run out of space, up to max_dynamic_particles. False keeps max_particles as a hard budget: once the buffer is full, emitters stop spawning until particles die. Default true.
 	bool auto_order_effects;                //Set to true to sort the effects by depth each frame, so within each layer effects are drawn back to front. Use tfx_SetStageCamera in 3d to set the effect depth to the distance the camera. Default false, true with tfxStageSetup_auto_order_effects.
 	bool global_library_indexes;			//Set to true to write indexes into the global buffers that tfx_UpdateGlobalGPUData builds, so one stage can draw effects from any number of libraries with one set of GPU resources. Call tfx_UpdateGlobalGPUData before updating the stage, and only add effects from libraries it placed. See "Drawing effects from more than one library". Default false.
 	void *user_data;						//User data that will get passed into the grow_staging_buffer_callback function which you can use to grow the buffer. Default NULL.
@@ -5676,6 +5677,18 @@ tfx_SetTemplatePropertyU32 for "endpoint_mode"; recorded on the template and rep
 * @returns bool                 True if the mode was applied; false on invalid path or enum value (prints a tip)
 */
 tfxAPI bool tfx_SetTemplateEmitterEndpointMode(tfx_effect_template effect_template, const char *emitter_path, tfx_endpoint_mode mode);
+
+/*
+Set the maximum multiplier that emitters with use_spawn_ratio ("Base spawn amount on area size") can apply to their
+spawn rate when stretched by endpoints or scaled at runtime. Prevents extreme endpoint distances or runtime shape scales
+from flooding the stage with particles while still letting stretched beams reach their target. Applies to Area, Ellipse,
+Disc, Line and Bitmap emitters in the template (per spawn location when user_spawn_locations is set), and is replayed
+when tfx_RefreshLibrary rebuilds the template. Affects already-running instances added from this template on the next tick,
+so call before tfx_UpdateStage or after tfx_CompleteStageWork.
+* @param effect_template        Handle to a valid effect template
+* @param max_scale              Maximum spawn ratio multiplier (area / 50 for Area/Ellipse/Disc/Bitmap, length / 100 for Line). Pass 0 to reset to the default (100).
+*/
+tfxAPI void tfx_SetTemplateMaxSpawnRatioScale(tfx_effect_template effect_template, float max_scale);
 
 /*
 Scale all nodes on an emitter graph. Scaling a color graph gives the emitter a color ramp row and particle properties entry of its

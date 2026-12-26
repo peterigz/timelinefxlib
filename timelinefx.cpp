@@ -96,10 +96,15 @@ bool tfxAddHostMemoryPool(size_t size) {
 		TFX_ASSERT(false);    //Reached the max number of memory pools
 		return false;
 	}
-	size_t required_size = size + tfx__BLOCK_POINTER_OFFSET + tfx__BLOCK_SIZE_OVERHEAD + tfx__MEMORY_ALIGNMENT * 2;
+	const size_t overhead = tfx__BLOCK_POINTER_OFFSET + tfx__BLOCK_SIZE_OVERHEAD + tfx__MEMORY_ALIGNMENT * 2;
+	if (size > tfx__MAXIMUM_BLOCK_SIZE - overhead) {
+		TFX_PRINT_ERROR("allocation of %zu bytes exceeds the maximum memory pool size (%zu bytes).", size, (size_t)tfx__MAXIMUM_BLOCK_SIZE);
+		return false;
+	}
+	size_t required_size = size + overhead;
 	size_t pool_size = tfxStore->default_memory_pool_size;
 	if (pool_size < required_size) {
-		pool_size = tfxGetNextPower(required_size);
+		pool_size = required_size >= (tfx__MAXIMUM_BLOCK_SIZE >> 1) ? tfx__MAXIMUM_BLOCK_SIZE : tfxGetNextPower(required_size);
 	}
 	if (!tfxStore->memory_pool_tip_shown) {
 		tfxStore->memory_pool_tip_shown = true;
@@ -133,6 +138,11 @@ typedef enum tfx_allocation_mode {
 } tfx_allocation_mode;
 
 tfxINTERNAL void *tfx__retry_pool_allocation(tfx_allocation_mode mode, void *memory, size_t size, size_t alignment, size_t pool_size) {
+	if (!pool_size) {
+		TFX_PRINT_ERROR("allocation of %zu bytes exceeds the maximum memory pool size (%zu bytes).", size, (size_t)tfx__MAXIMUM_BLOCK_SIZE);
+		TFX_ASSERT(false);    //Allocation exceeds the maximum block size
+		return nullptr;
+	}
 	tfx__lock_pool_growth();
 	void *allocation = nullptr;
 	do {
@@ -157,7 +167,8 @@ tfxINTERNAL void *tfx__retry_pool_allocation(tfx_allocation_mode mode, void *mem
 void *tfxAllocate(size_t size) {
 	void *allocation = tfx_Allocate(tfxMemoryAllocator, size);
 	if (!allocation) {
-		allocation = tfx__retry_pool_allocation(tfxAllocationMode_allocate, nullptr, size, 0, size);
+		const size_t pool_size = tfx__checked_adjust_size(size, tfx__MINIMUM_BLOCK_SIZE, tfx__MEMORY_ALIGNMENT);
+		allocation = tfx__retry_pool_allocation(tfxAllocationMode_allocate, nullptr, size, 0, pool_size);
 	}
 	return allocation;
 }
@@ -166,7 +177,9 @@ void *tfxReallocate(void *memory, size_t size) {
 	void *allocation = tfx_Reallocate(tfxMemoryAllocator, memory, size);
 	//A size of 0 frees the memory and returns null
 	if (!allocation && size) {
-		allocation = tfx__retry_pool_allocation(tfxAllocationMode_reallocate, memory, size, 0, size);
+		const size_t minimum_size = memory ? tfxMemoryAllocator->minimum_allocation_size : tfx__MINIMUM_BLOCK_SIZE;
+		const size_t pool_size = tfx__checked_adjust_size(size, minimum_size, tfx__MEMORY_ALIGNMENT);
+		allocation = tfx__retry_pool_allocation(tfxAllocationMode_reallocate, memory, size, 0, pool_size);
 	}
 	return allocation;
 }
@@ -174,7 +187,8 @@ void *tfxReallocate(void *memory, size_t size) {
 void *tfxAllocateAligned(size_t size, size_t alignment) {
 	void *allocation = tfx_AllocateAligned(tfxMemoryAllocator, size, alignment);
 	if (!allocation) {
-		allocation = tfx__retry_pool_allocation(tfxAllocationMode_aligned, nullptr, size, alignment, size + alignment + sizeof(tfx_header));
+		const size_t pool_size = tfx__checked_aligned_size(size, tfxMemoryAllocator->minimum_allocation_size, alignment);
+		allocation = tfx__retry_pool_allocation(tfxAllocationMode_aligned, nullptr, size, alignment, pool_size);
 	}
 	return allocation;
 }
@@ -11232,6 +11246,9 @@ void tfx__apply_template_override(tfx_effect_template effect_template, tfx_templ
 	case tfx_template_override_gpu_sizing_rate:
 		descriptor->gpu_sizing_update_rate = template_override->amount;
 		break;
+	case tfx_template_override_max_spawn_ratio_scale:
+		descriptor->max_spawn_ratio_scale = template_override->amount;
+		break;
 	case tfx_template_override_force_origin: {
 		if (descriptor->type != tfxEmitterType || descriptor->state_properties.property_index == tfxINVALID) {
 			break;
@@ -11660,6 +11677,19 @@ bool tfx_SetTemplatePropertyU32(tfx_effect_template t, const char *path, const c
 
 bool tfx_SetTemplateEmitterEndpointMode(tfx_effect_template effect_template, const char *emitter_path, tfx_endpoint_mode mode) {
 	return tfx_SetTemplatePropertyU32(effect_template, emitter_path, "endpoint_mode", (tfxU32)mode);
+}
+
+void tfx_SetTemplateMaxSpawnRatioScale(tfx_effect_template effect_template, float max_scale) {
+	TFX_ASSERT_HANDLE(effect_template);	//Not a valid effect template handle
+	TFX_ASSERT(max_scale >= 0.f && isfinite(max_scale));	//Max spawn ratio scale must be finite and 0 or greater
+	if (!(max_scale >= 0.f) || !isfinite(max_scale)) {
+		return;
+	}
+	tfx_template_override_t template_override = {};
+	template_override.type = tfx_template_override_max_spawn_ratio_scale;
+	template_override.path_hash = effect_template->paths.MakeKey(effect_template->effect->name.c_str());
+	template_override.amount = max_scale;
+	tfx__set_template_override(effect_template, &template_override);
 }
 
 bool tfx_SetTemplatePropertyInt(tfx_effect_template t, const char *path, const char *property, int value) {
@@ -13183,18 +13213,33 @@ tfxINTERNAL void tfx__free_removed_ribbon_emitters(tfx_stage pm) {
 tfxU64 tfx_bench_phase_totals[tfx_bench_phase_count];
 #endif
 
-//Without dynamic sprite allocation every particle already in an updating CPU bank is written this update, warmed up ones included,
-//so they're reserved before any emitter spawns and the spawns only take what's left
-tfxINTERNAL void tfx__reserve_fixed_instance_buffer(tfx_stage pm, tfxU32 effect_count) {
-	pm->fixed_buffer_reserved = 0;
+//Every particle already in an updating CPU bank is written this update, warmed up ones included,
+//so they're reserved before any emitter spawns and the spawns only take what's left under the stage particle limit
+tfxINTERNAL void tfx__reserve_stage_particles(tfx_stage stage, tfxU32 effect_count) {
+	stage->stage_particles_reserved = 0;
 	for (tfxU32 effect = 0; effect != effect_count; ++effect) {
-		tfx_effect_state_t &effect_state = pm->effects[pm->effects_in_use[pm->current_ebuff][effect].index];
-		for (tfxU32 emitter_index : effect_state.emitter_indexes[pm->current_ebuff]) {
-			const tfx_particle_emitter_state_t &emitter = pm->emitters[emitter_index];
+		tfx_effect_state_t &effect_state = stage->effects[stage->effects_in_use[stage->current_ebuff][effect].index];
+		for (tfxU32 emitter_index : effect_state.emitter_indexes[stage->current_ebuff]) {
+			const tfx_particle_emitter_state_t &emitter = stage->emitters[emitter_index];
 			if (emitter.particles_index != tfxINVALID && emitter.state_properties.gpu_group_index == tfxINVALID) {
-				pm->fixed_buffer_reserved += pm->particle_array_buffers[emitter.particles_index].current_size;
+				stage->stage_particles_reserved += stage->particle_array_buffers[emitter.particles_index].current_size;
 			}
 		}
+	}
+}
+
+//Pre-reserve so control_work never reallocates while worker threads hold pointers into it
+tfxINTERNAL void tfx__reserve_control_work(tfx_stage stage) {
+	tfxU32 batches_needed = 0;
+	const tfxU32 batch_size = (tfxU32)stage->mt_batch_size;
+	for (int emitter_index : stage->control_emitter_queue) {
+		const tfxU32 particle_count = stage->particle_array_buffers[stage->emitters[emitter_index].particles_index].current_size;
+		if (particle_count > 0) {
+			batches_needed += (particle_count + tfxDataWidth) / batch_size + 1;
+		}
+	}
+	if (batches_needed > stage->control_work.capacity) {
+		stage->control_work.reserve(batches_needed);
 	}
 }
 
@@ -13324,9 +13369,7 @@ tfxINTERNAL void tfx__update_stage_tick(tfx_stage pm, double elapsed_time, bool 
 			pm->control_emitter_queue.clear();
 			pm->spawn_work.clear();
 			pm->instance_buffer.clear();
-			if (!(pm->flags & tfxStageFlags_dynamic_sprite_allocation)) {
-				tfx__reserve_fixed_instance_buffer(pm, effects_start_size);
-			}
+			tfx__reserve_stage_particles(pm, effects_start_size);
 
 			//Spawn phase — issued for every warming effect, runs in parallel
 			for (tfx_warmup_entry_t &entry : pm->warmup_effects[current_warmup_buffer]) {
@@ -13359,6 +13402,7 @@ tfxINTERNAL void tfx__update_stage_tick(tfx_stage pm, double elapsed_time, bool 
 			tfx_AdvanceRandom(&pm->threaded_random);
 
 			//Control phase — every emitter pushed onto control_emitter_queue by spawn, in parallel
+			tfx__reserve_control_work(pm);
 			for (int index : pm->control_emitter_queue) {
 				tfx__simulate_emitter_control(pm, index, false);
 			}
@@ -13472,9 +13516,7 @@ tfxINTERNAL void tfx__update_stage_tick(tfx_stage pm, double elapsed_time, bool 
 	if (!write_instances) {
 		pm->flags |= tfxStageFlags_skip_instance_writes;
 	}
-	if (!(pm->flags & tfxStageFlags_dynamic_sprite_allocation)) {
-		tfx__reserve_fixed_instance_buffer(pm, effects_start_size);
-	}
+	tfx__reserve_stage_particles(pm, effects_start_size);
 
 	//Loop over all the effects and emitters, and add spawn jobs to the worker queue
 	pm->effects_in_use[next_buffer].clear();
@@ -13531,6 +13573,7 @@ tfxINTERNAL void tfx__update_stage_tick(tfx_stage pm, double elapsed_time, bool 
 
 	bool is_recording = (pm->flags & tfxStageFlags_recording_sprites) > 0 && (pm->flags & tfxStageFlags_using_uids) > 0;
 	{
+		tfx__reserve_control_work(pm);
 		for (int index : pm->control_emitter_queue) {
 			tfx__simulate_emitter_control(pm, index, is_recording);
 		}
@@ -17429,7 +17472,7 @@ void tfx_ClearStage(tfx_stage pm, bool free_particle_banks) {
 	//that double-dispatches age work against the same bank.
 	pm->warmup_effects[0].clear();
 	pm->warmup_effects[1].clear();
-	pm->flags &= ~(tfxStageFlags_warming_up | tfxStageFlags_skip_instance_writes | tfxStageFlags_instances_not_written | tfxStageFlags_library_freed | tfxStageFlags_library_refreshed | tfxStageFlags_library_refreshed_tip_shown);
+	pm->flags &= ~(tfxStageFlags_warming_up | tfxStageFlags_skip_instance_writes | tfxStageFlags_instances_not_written | tfxStageFlags_library_freed | tfxStageFlags_library_refreshed | tfxStageFlags_library_refreshed_tip_shown | tfxStageFlags_max_particles_tip_shown);
 	pm->unwritten_update_time = 0.0;
 	pm->pending_write_span = 0.0;
 	pm->last_write_span = 0.0;
@@ -17447,6 +17490,7 @@ void tfx_ClearStage(tfx_stage pm, bool free_particle_banks) {
 	pm->ribbon_rows_allocated = 0;
 	pm->ribbon_spine_segments_allocated = 0;
 	pm->ribbon_path_samples_allocated = 0;
+	pm->stage_particles_reserved = 0;
 	pm->current_ribbon_count = 0;
 	pm->current_particle_count = 0;
 }
@@ -18130,6 +18174,7 @@ typedef struct tfx_user_spawn_amount_source_s {
 	float inverse_spawn_ratio_scale;				//Undoes the spawn ratio tfx__new_sprites_needed applies to the whole amount, so distance spawns keep their spacing
 	tfx_vec3_t spawn_ratio_axes;					//1 on each axis the emitter sizes its amount by, else 0, so a resized location keeps the same density
 	float endpoint_line_ratio_scale;				//1 / (authored_line_length * overall_scale) for stretched tfxLine with use_spawn_ratio, else 0
+	float max_spawn_ratio_multiplier;				//Caps per-location geometric spawn ratio so effective ratio stays <= max_spawn_ratio_scale; 0 when unused
 	const tfx_graph_t *lod_amount_graph;			//The emitter's LoD graphs, null when the effect doesn't use LoD
 	const tfx_graph_t *lod_size_graph;
 	bool single;
@@ -18182,6 +18227,16 @@ tfxINTERNAL float tfx__spawn_ratio_for_size(tfx_library library, tfx_emission_ty
 		break;
 	}
 	return 1.f;
+}
+
+tfxINTERNAL inline float tfx__descriptor_max_spawn_ratio_scale(const tfx_effect_descriptor_t *effect_descriptor) {
+	while (effect_descriptor && effect_descriptor->type != tfxFolder) {
+		if (effect_descriptor->max_spawn_ratio_scale > 0.f) {
+			return effect_descriptor->max_spawn_ratio_scale;
+		}
+		effect_descriptor = effect_descriptor->parent;
+	}
+	return tfxDEFAULT_MAX_SPAWN_RATIO_SCALE;
 }
 
 tfxINTERNAL float tfx__spawn_ratio_scale(const tfx_particle_emitter_state_t &emitter, tfx_emission_type emission_type) {
@@ -18253,6 +18308,8 @@ tfxINTERNAL double tfx__user_spawn_location_runs(tfx_user_spawn_locations_t *use
 			float amount_variation = tfx__sample_multi_node_graph(source->variation_amount, age, oscillator_time);
 			weight += amount_variation > 0.f ? tfx_RandomRangeFromTo(random, 1.f, amount_variation) : 0.f;
 			const bool endpoint_line_ratio = source->endpoint_line_ratio_scale > 0.f && (location.flags & tfxUserSpawnLocationFlags_has_endpoints) != 0;
+			float location_ratio = 1.f;
+			bool scaled_location = false;
 			if (location.flags & tfxUserSpawnLocationFlags_has_shape_scale) {
 				//Axes the amount doesn't scale by are lifted to 1 so they drop out of the product
 				tfx_vec3_t shape_scale = tfx__user_spawn_shape_scale(&user_location_list->tweaks[slot].multipliers);
@@ -18261,10 +18318,22 @@ tfxINTERNAL double tfx__user_spawn_location_runs(tfx_user_spawn_locations_t *use
 				}
 				tfx_vec3_t unscaled_axes = tfx_vec3_t(1.f, 1.f, 1.f) - source->spawn_ratio_axes;
 				tfx_vec3_t ratio = shape_scale * source->spawn_ratio_axes + unscaled_axes;
-				weight *= ratio.x * ratio.y * ratio.z;
+				location_ratio = ratio.x * ratio.y * ratio.z;
+				scaled_location = true;
 			}
 			if (endpoint_line_ratio) {
-				weight *= user_location_list->tweaks[slot].endpoint_length * source->endpoint_line_ratio_scale;
+				location_ratio *= user_location_list->tweaks[slot].endpoint_length * source->endpoint_line_ratio_scale;
+				scaled_location = true;
+			}
+			if (isnan(location_ratio) || location_ratio < 0.f) {
+				location_ratio = 0.f;
+				scaled_location = true;
+			} else if (source->max_spawn_ratio_multiplier > 0.f && (!isfinite(location_ratio) || location_ratio > source->max_spawn_ratio_multiplier)) {
+				location_ratio = source->max_spawn_ratio_multiplier;
+				scaled_location = true;
+			}
+			if (scaled_location) {
+				weight *= location_ratio;
 			}
 			if (source->distance_rate > 0.f) {
 				const bool use_end = source->pin_to_end && (location.flags & tfxUserSpawnLocationFlags_has_endpoints);
@@ -18510,6 +18579,9 @@ tfxINTERNAL inline tfxU32 tfx__consume_spawn_timing(double frame_length, double 
 		*out_step_size = qty_step_size;
 		return 0;
 	}
+	if (!isfinite(spawn_quantity) || spawn_quantity < 0.0) {
+		spawn_quantity = 0.0;
+	}
 	const double step_size = spawn_quantity > 0 ? 1.0 / spawn_quantity : 0;
 	const double tween = is_single ? amount_remainder : tfx__spawn_tween(amount_remainder, qty_step_size, qty_frame_length, step_size, frame_length);
 	qty_step_size = step_size;
@@ -18522,18 +18594,18 @@ tfxINTERNAL inline tfxU32 tfx__consume_spawn_timing(double frame_length, double 
 		return 0;
 	}
 	if (!is_single) {
-		const double amount_that_will_spawn = step_size > 0 ? (1.0 - tween) / step_size : 0;
-		tfxU32 amount_to_spawn = (tfxU32)ceil(amount_that_will_spawn);
-		if (amount_to_spawn > max_spawn_count) {
+		const double amount_that_will_spawn = step_size > 0 ? ceil((1.0 - tween) / step_size) : 0;
+		if (!isfinite(amount_that_will_spawn) || amount_that_will_spawn > (double)max_spawn_count) {
 			amount_remainder = 0.0;
 			return max_spawn_count;
 		}
+		tfxU32 amount_to_spawn = (tfxU32)amount_that_will_spawn;
 		//Where the step after the last spawn lands, which is where the next update's first spawn goes
 		amount_remainder = step_size > 0 ? tween + amount_to_spawn * step_size - 1.0 : 0.0;
 		return amount_to_spawn;
 	}
 	//Clamped like the rest, since a layer limit, full buffer, or stopped emitter can leave less room than the burst
-	return tfxMin((tfxU32)spawn_quantity, max_spawn_count);
+	return spawn_quantity > (double)max_spawn_count ? max_spawn_count : (tfxU32)spawn_quantity;
 }
 
 void tfx__update_ribbon_emitter(tfxU32 ribbon_emitter_index, tfx_work_queue_t *work_queue, void *data) {
@@ -18914,13 +18986,11 @@ void tfx__update_emitter(tfx_work_queue_t *work_queue, void *data) {
 	tfx_soa_buffer_t &particle_buffer = pm->particle_array_buffers[emitter.particles_index];
 	emitter.sprites_count = particle_buffer.current_size;
 	const bool skip_instance_accounting = (pm->flags & tfxStageFlags_warming_up) > 0 || on_gpu;
-	//Every existing particle is already in fixed_buffer_reserved, warming ones included, so spawning only into what that leaves can't overrun the buffer
-	const bool fixed_buffer = !(pm->flags & tfxStageFlags_dynamic_sprite_allocation) && !on_gpu;
-	if (fixed_buffer) {
-		//Cap against info.max_particles so the budget does not vary with SIMD padding on instance_buffer.capacity
-		const tfxU32 fixed_limit = is_recording ? instance_buffer.capacity : tfxMin(instance_buffer.capacity, pm->info.max_particles);
-		max_spawn_count = pm->fixed_buffer_reserved < fixed_limit ? tfxMin(max_spawn_count, fixed_limit - pm->fixed_buffer_reserved) : 0;
-	}
+	//Every existing CPU particle is already in stage_particles_reserved, warming ones included, so spawning only into what that leaves can't overrun the stage cap
+	const bool has_cpu_budget = emitter.state_properties.gpu_group_index == tfxINVALID;
+	const tfxU32 stage_limit = (pm->flags & tfxStageFlags_dynamic_sprite_allocation)
+		? pm->info.max_dynamic_particles
+		: (is_recording ? instance_buffer.capacity : tfxMin(instance_buffer.capacity, pm->info.max_particles));
 	//During warmup the instance buffer is never written to (control functions skip sprite writes), so the
 	//growth/clamp + cursor accounting around it is unnecessary. We still need max_spawn_count and the actual
 	//tfx__spawn_particles call so the particle bank fills in normally; the post-warmup frame will then
@@ -18932,9 +19002,29 @@ void tfx__update_emitter(tfx_work_queue_t *work_queue, void *data) {
 			const tfxU32 layer_used = pm->previous_layer_sizes[layer] + pm->layer_spawns[layer];
 			max_spawn_count = layer_used < layer_limit ? tfxMin(max_spawn_count, layer_limit - layer_used) : 0;
 		}
+	}
+	if (has_cpu_budget) {
+		const tfxU32 stage_available = pm->stage_particles_reserved < stage_limit ? stage_limit - pm->stage_particles_reserved : 0;
+		if (max_spawn_count > stage_available) {
+#ifndef TFX_DISABLE_TIPS
+			if ((pm->flags & tfxStageFlags_dynamic_sprite_allocation) && !(pm->flags & tfxStageFlags_max_particles_tip_shown)) {
+				pm->flags |= tfxStageFlags_max_particles_tip_shown;
+				tfx_str256_t emitter_path;
+				tfx__template_path(emitter.source_emitter, &emitter_path);
+				tfxTIP("Stage reached max_dynamic_particles (%u) while spawning \"%s\"; further CPU spawns are capped until particles die. Raise max_dynamic_particles in tfx_stage_info_t or lower the template's spawn ratio cap with tfx_SetTemplateMaxSpawnRatioScale.", stage_limit, emitter_path.c_str());
+			}
+#endif
+			max_spawn_count = stage_available;
+		}
+	}
+	if (!skip_instance_accounting) {
 		if (pm->flags & tfxStageFlags_dynamic_sprite_allocation) {
-			if (emitter.sprites_count + instance_buffer.current_size + max_spawn_count >= instance_buffer.capacity) {
-				tfxU32 new_size = instance_buffer.capacity + (emitter.sprites_count + max_spawn_count) + 1;
+			const tfxU64 needed = (tfxU64)emitter.sprites_count + instance_buffer.current_size + max_spawn_count;
+			if (needed >= instance_buffer.capacity) {
+				const tfxU64 grown = (tfxU64)instance_buffer.capacity + emitter.sprites_count + max_spawn_count + 1;
+				const tfxU64 max_capacity = (tfxU64)stage_limit + tfxDataWidth;
+				const tfxU64 capped = tfxMax(needed + 1, tfxMin(grown, max_capacity));
+				const tfxU32 new_size = capped < 0xFFFFFFFFu ? (tfxU32)capped : 0xFFFFFFFFu;
 				if (pm->flags & tfxStageFlags_recording_sprites && pm->flags & tfxStageFlags_using_uids) {
 					uid_buffer.reserve(new_size);
 				}
@@ -18969,8 +19059,8 @@ void tfx__update_emitter(tfx_work_queue_t *work_queue, void *data) {
 			uid_buffer.current_size = instance_buffer.current_size;
 		}
 	}
-	if (fixed_buffer) {
-		pm->fixed_buffer_reserved += spawn_work_entry->amount_to_spawn;
+	if (has_cpu_budget) {
+		pm->stage_particles_reserved += spawn_work_entry->amount_to_spawn;
 	}
 	emitter.sprites_count -= spawn_difference;
 
@@ -19017,25 +19107,32 @@ tfxINTERNAL double tfx__user_spawn_location_weights(tfx_stage pm, tfx_spawn_work
 	const bool counts_distance = pm->update_time > 0.0 && !(pm->flags & tfxStageFlags_warming_up);
 	source.distance_rate = counts_distance ? tfx__spawn_distance_density(emitter, entry->properties, entry->shared_properties) / ((float)pm->update_time * (float)tfx__Max(pm->manager_work.step_count, (tfxU32)1)) : 0.f;
 	source.distance_max_rate = entry->properties->spawn_distance_max_rate;
+	const float spawn_ratio_scale = tfx__spawn_ratio_scale(emitter, entry->shared_properties->emission_type);
 	if (source.distance_rate > 0.f) {
-		const float spawn_ratio_scale = tfx__spawn_ratio_scale(emitter, entry->shared_properties->emission_type);
 		source.inverse_spawn_ratio_scale = spawn_ratio_scale > 0.f ? 1.f / spawn_ratio_scale : 0.f;
 	}
 	source.pin_to_end = (emitter.state_flags & tfxEmitterStateFlags_endpoint_pin_end) != 0;
 	//Matches the area scaling tfx__new_sprites_needed applies to the whole amount
 	if (!source.single && emitter.state_properties.property_flags & tfxEmitterPropertyFlags_use_spawn_ratio) {
 		tfx_emission_type emission_type = entry->shared_properties->emission_type;
+		bool geometric_ratio = false;
 		if (emission_type == tfxArea || emission_type == tfxEllipse) {
 			source.spawn_ratio_axes = tfx_vec3_t(1.f, 1.f, 1.f);
+			geometric_ratio = true;
 		} else if (emission_type == tfxDisc || emission_type == tfxBitmap) {
 			source.spawn_ratio_axes = tfx_vec3_t(1.f, 0.f, 1.f);
+			geometric_ratio = true;
 		} else if (emission_type == tfxLine) {
 			source.spawn_ratio_axes = tfx_vec3_t(0.f, 1.f, 0.f);
+			geometric_ratio = true;
 			if (emitter.state_flags & tfxEmitterStateFlags_endpoint_stretched) {
 				source.endpoint_line_ratio_scale = (emitter.authored_line_length > tfxENDPOINT_MIN_LENGTH && entry->overall_scale > 0.f)
 					? 1.f / (emitter.authored_line_length * entry->overall_scale)
 					: 0.f;
 			}
+		}
+		if (geometric_ratio && spawn_ratio_scale > 0.f && isfinite(spawn_ratio_scale)) {
+			source.max_spawn_ratio_multiplier = tfx__descriptor_max_spawn_ratio_scale(parent->source_effect) / spawn_ratio_scale;
 		}
 	}
 	return tfx__user_spawn_location_runs(entry->user_spawn_locations, &pm->user_spawn_runs, &entry->random, &source, &entry->user_spawn_run_start, &entry->user_spawn_run_count);
@@ -19370,6 +19467,9 @@ tfxINTERNAL inline void tfx__sample_base_spawn_quantity(tfx_library library, tfx
 }
 
 tfxINTERNAL inline tfxU32 tfx__finalise_needed_spawn_count(double frame_length, bool is_single, bool hold_age, double age, double spawn_quantity, double &amount_remainder, double &qty_step_size, double &qty_frame_length) {
+	if (!(spawn_quantity > 0.0) || !isfinite(spawn_quantity)) {
+		return 0;
+	}
 	const double step_size = 1.0 / spawn_quantity;
 	//Below one per update the first spawn waits for the next update. Not while held, or an age held at 0 would wait on every update
 	if (age == 0.f && spawn_quantity < 1.0 && !hold_age) {
@@ -19381,7 +19481,14 @@ tfxINTERNAL inline tfxU32 tfx__finalise_needed_spawn_count(double frame_length, 
 	TFX_ASSERT(step_size > 0);
 	//The first spawn tfx__spawn_particles / ribbon spawn will use, so the count it's clamped to covers the whole update
 	const double tween = is_single ? amount_remainder : tfx__spawn_tween(amount_remainder, qty_step_size, qty_frame_length, step_size, frame_length);
-	return tween >= 1.0 ? 0 : tfxU32((1.0 - tween) / step_size) + 1;
+	if (tween >= 1.0) {
+		return 0;
+	}
+	const double needed = (1.0 - tween) / step_size;
+	if (!isfinite(needed) || needed >= (double)(0xFFFFFFFFu - 1u)) {
+		return 0xFFFFFFFFu;
+	}
+	return (tfxU32)needed + 1;
 }
 
 tfxU32 tfx__new_sprites_needed(tfx_stage pm, tfx_spawn_work_entry_t *entry, tfxU32 index, tfx_effect_state_t *parent, tfx_shared_properties_t *shared_properties) {
@@ -19494,25 +19601,55 @@ tfxU32 tfx__new_sprites_needed(tfx_stage pm, tfx_spawn_work_entry_t *entry, tfxU
 
 	if (!is_single) {
 		if (emitter.state_properties.property_flags & tfxEmitterPropertyFlags_use_spawn_ratio) {
+			const float max_ratio_scale = tfx__descriptor_max_spawn_ratio_scale(parent->source_effect);
+			//User spawn locations already clamped each location's geometric ratio so distance spawns keep their spacing
+			const bool clamp_here = entry->user_spawn_locations == nullptr;
 			switch (shared_properties->emission_type) {
 			case tfxArea:
 			case tfxEllipse: {
 				float area = tfxMax(0.1f, emitter.emitter_size.x) * tfxMax(0.1f, emitter.emitter_size.y) * tfxMax(0.1f, emitter.emitter_size.z);
-				emitter.spawn_quantity = (emitter.spawn_quantity / 50.0) * area;
+				if (isnan(area) || area <= 0.f) {
+					emitter.spawn_quantity = 0.0;
+				} else if (!isfinite(area) || (clamp_here && (double)area > (double)max_ratio_scale * 50.0)) {
+					emitter.spawn_quantity *= (double)max_ratio_scale;
+				} else {
+					emitter.spawn_quantity = (emitter.spawn_quantity / 50.0) * area;
+				}
 				break;
 			}
 			case tfxDisc: {
 				//Height is not part of a disc, so only the two axes it spans scale the amount
 				float area = tfxMax(0.1f, emitter.emitter_size.x) * tfxMax(0.1f, emitter.emitter_size.z);
-				emitter.spawn_quantity = (emitter.spawn_quantity / 50.0) * area;
+				if (isnan(area) || area <= 0.f) {
+					emitter.spawn_quantity = 0.0;
+				} else if (!isfinite(area) || (clamp_here && (double)area > (double)max_ratio_scale * 50.0)) {
+					emitter.spawn_quantity *= (double)max_ratio_scale;
+				} else {
+					emitter.spawn_quantity = (emitter.spawn_quantity / 50.0) * area;
+				}
 				break;
 			}
 			case tfxLine:
-				emitter.spawn_quantity = (emitter.spawn_quantity / 100.0) * emitter.emitter_size.y;
+				if (isnan(emitter.emitter_size.y) || emitter.emitter_size.y <= 0.f) {
+					emitter.spawn_quantity = 0.0;
+				} else if (!isfinite(emitter.emitter_size.y) || (clamp_here && (double)emitter.emitter_size.y > (double)max_ratio_scale * 100.0)) {
+					emitter.spawn_quantity *= (double)max_ratio_scale;
+				} else {
+					emitter.spawn_quantity = (emitter.spawn_quantity / 100.0) * emitter.emitter_size.y;
+				}
 				break;
-			case tfxBitmap:
-				emitter.spawn_quantity *= tfx__spawn_ratio_scale(emitter, tfxBitmap);
+			case tfxBitmap: {
+				float scale = tfx__spawn_ratio_scale(emitter, tfxBitmap);
+				if (isnan(scale) || scale <= 0.f) {
+					emitter.spawn_quantity = 0.0;
+				} else {
+					if (!isfinite(scale) || (clamp_here && scale > max_ratio_scale)) {
+						scale = max_ratio_scale;
+					}
+					emitter.spawn_quantity *= scale;
+				}
 				break;
+			}
 			default:
 				break;
 			}
@@ -19523,6 +19660,11 @@ tfxU32 tfx__new_sprites_needed(tfx_stage pm, tfx_spawn_work_entry_t *entry, tfxU
 	} else if (match_grid_points && !single_decay) {
 		//A decaying emitter already sized its burst to the grid above
 		emitter.spawn_quantity = tfx__grid_points_spawn_amount(emitter.library, emitter.state_properties, shared_properties, (float)emitter.spawn_quantity);
+	}
+
+	if (!isfinite(emitter.spawn_quantity) || emitter.spawn_quantity <= 0.0) {
+		emitter.spawn_quantity = 0.0;
+		return 0;
 	}
 
 	return tfx__finalise_needed_spawn_count(pm->frame_length, is_single, (parent->state_flags & tfxEffectStateFlags_hold_age) != 0, emitter.age, emitter.spawn_quantity, emitter.amount_remainder, emitter.qty_step_size, emitter.qty_frame_length);
@@ -19581,6 +19723,11 @@ tfxU32 tfx__new_ribbons_needed(tfx_stage pm, tfx_ribbon_work_entry_t *entry, tfx
 
 	if (!is_single) {
 		ribbon_emitter.spawn_quantity *= pm->update_time;
+	}
+
+	if (!isfinite(ribbon_emitter.spawn_quantity) || ribbon_emitter.spawn_quantity <= 0.0) {
+		ribbon_emitter.spawn_quantity = 0.0;
+		return 0;
 	}
 
 	return tfx__finalise_needed_spawn_count(pm->frame_length, is_single, (parent->state_flags & tfxEffectStateFlags_hold_age) != 0, ribbon_emitter.age, ribbon_emitter.spawn_quantity, ribbon_emitter.amount_remainder, ribbon_emitter.qty_step_size, ribbon_emitter.qty_frame_length);
@@ -23881,6 +24028,9 @@ tfxINTERNAL float tfx__max_spawn_ratio_scale(tfx_effect_descriptor emitter, tfx_
 	if (emitter->type != tfxEmitterType || !(emitter->state_properties.property_flags & tfxEmitterPropertyFlags_use_spawn_ratio)) {
 		return 1.f;
 	}
+	if (emission_type != tfxArea && emission_type != tfxEllipse && emission_type != tfxDisc && emission_type != tfxLine && emission_type != tfxBitmap) {
+		return 1.f;
+	}
 	tfx_graph_list_t &graph_list = emitter->library->graphs[emitter->state_properties.graph_list_index];
 	tfx_vec3_t size(tfx__get_graph_max_value(&graph_list.graphs[tfxEmitter_property_width_index]),
 		tfx__get_graph_max_value(&graph_list.graphs[tfxEmitter_property_height_index]),
@@ -23891,7 +24041,12 @@ tfxINTERNAL float tfx__max_spawn_ratio_scale(tfx_effect_descriptor emitter, tfx_
 		size.y *= tfx__get_graph_max_value(&effect_graph_list.graphs[tfxEffect_global_emitter_height_index]);
 		size.z *= tfx__get_graph_max_value(&effect_graph_list.graphs[tfxEffect_global_emitter_depth_index]);
 	}
-	return tfx__spawn_ratio_for_size(emitter->library, emission_type, tfx__get_shared_emitter_properties(emitter)->spawn_map_hash, size);
+	float scale = tfx__spawn_ratio_for_size(emitter->library, emission_type, tfx__get_shared_emitter_properties(emitter)->spawn_map_hash, size);
+	if (isnan(scale) || scale <= 0.f) {
+		return 0.f;
+	}
+	const float max_scale = tfx__descriptor_max_spawn_ratio_scale(emitter->parent);
+	return (!isfinite(scale) || scale > max_scale) ? max_scale : scale;
 }
 
 //The particle emitter an other emitter spawns from, or the ribbon emitter a spawn on ribbon emitter spawns along. Ribbons never
@@ -27321,6 +27476,7 @@ tfx_stage_info_t tfx_CreateStageInfo(tfx_stage_setup setup) {
 	tfx_stage_info_t info = { 0 };
 	info.warmup_delta_time = 1000.0 / 60.0;
 	info.max_particles = 5000;
+	info.max_dynamic_particles = tfxDEFAULT_MAX_DYNAMIC_PARTICLES;
 	info.max_effects = 1000;
 	info.max_emitters = 0;
 	info.max_ribbon_segments = 131072;
@@ -27376,6 +27532,12 @@ tfx_stage tfx_CreateStage(tfx_stage_info_t info) {
 	//unrelated stages. tfx_AtomicAdd32 returns the pre-add value, so the first stage is 0.
 	pm->stage_index = tfx_AtomicAdd32(&tfxCurrentContext->stage_index_counter, 1);
 	pm->info = info;
+	if (pm->info.max_dynamic_particles == 0) {
+		pm->info.max_dynamic_particles = tfxDEFAULT_MAX_DYNAMIC_PARTICLES;
+	}
+	if (pm->info.max_dynamic_particles < pm->info.max_particles) {
+		pm->info.max_dynamic_particles = pm->info.max_particles;
+	}
 	if (pm->info.max_emitters == 0) {
 		pm->info.max_emitters = info.max_effects * 3;
 	}

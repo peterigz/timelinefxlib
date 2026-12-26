@@ -28,6 +28,12 @@
 //Extra particles per second spacing can add at most, for new emitters and GPU emitters that had no limit
 #define tfxDEFAULT_SPAWN_DISTANCE_MAX_RATE 200.f
 
+//Default ceiling on live CPU particles when dynamic_sprite_allocation is true
+#define tfxDEFAULT_MAX_DYNAMIC_PARTICLES 250000
+
+//Default ceiling on the geometric multiplier use_spawn_ratio can apply to an emitter's spawn rate
+#define tfxDEFAULT_MAX_SPAWN_RATIO_SCALE 100.f
+
 //---------------------------------------
 /*  Zest_Pocket_Allocator, a Two Level Segregated Fit memory allocator
 	This is my own memory allocator from https://github.com/peterigz/zloc
@@ -695,6 +701,34 @@ static inline tfx_size tfx__adjust_size(tfx_size size, tfx_size minimum_size, tf
 	return tfx__Min(tfx__Max(tfx__align_size_up(size, alignment), minimum_size), tfx__MAXIMUM_BLOCK_SIZE);
 }
 
+//Returns 0 if rounding up reaches or exceeds tfx__MAXIMUM_BLOCK_SIZE (fli == TFX_MAX_SIZE_INDEX is out of bounds)
+static inline tfx_size tfx__checked_adjust_size(tfx_size size, tfx_size minimum_size, tfx_size alignment) {
+	if (!alignment || size >= tfx__MAXIMUM_BLOCK_SIZE || alignment >= tfx__MAXIMUM_BLOCK_SIZE) {
+		return 0;
+	}
+	tfx_size adjusted = tfx__Max(tfx__align_size_up(size, alignment), minimum_size);
+	return adjusted < tfx__MAXIMUM_BLOCK_SIZE ? adjusted : 0;
+}
+
+//Block size tfx_AllocateAligned actually searches for, or 0 if invalid alignment or >= tfx__MAXIMUM_BLOCK_SIZE
+static inline tfx_size tfx__checked_aligned_size(tfx_size size, tfx_size minimum_size, tfx_size alignment) {
+	if (!alignment || !tfx__is_pow2(alignment)) {
+		return 0;
+	}
+	tfx_size adjusted_size = tfx__checked_adjust_size(size, minimum_size, alignment);
+	if (!adjusted_size) {
+		return 0;
+	}
+	if (alignment <= tfx__MEMORY_ALIGNMENT) {
+		return adjusted_size;
+	}
+	const tfx_size extra = alignment + sizeof(tfx_header);
+	if (extra >= tfx__MAXIMUM_BLOCK_SIZE || adjusted_size >= tfx__MAXIMUM_BLOCK_SIZE - extra) {
+		return 0;
+	}
+	return tfx__checked_adjust_size(adjusted_size + extra, minimum_size, alignment);
+}
+
 static inline tfx_size tfx__block_size(const tfx_header *block) {
 	return block->size & ~(tfx__BLOCK_IS_FREE | tfx__PREV_BLOCK_IS_FREE);
 }
@@ -1148,7 +1182,11 @@ tfx_bool tfx_RemovePool(tfx_allocator *allocator, tfx_pool *pool) {
 
 void *tfx__allocate(tfx_allocator *allocator, tfx_size size, tfx_size remote_size) {
 	tfx__lock_thread_access(allocator);
-	size = tfx__adjust_size(size, tfx__MINIMUM_BLOCK_SIZE, tfx__MEMORY_ALIGNMENT);
+	size = tfx__checked_adjust_size(size, tfx__MINIMUM_BLOCK_SIZE, tfx__MEMORY_ALIGNMENT);
+	if (!size || remote_size >= tfx__MAXIMUM_BLOCK_SIZE) {
+		tfx__unlock_thread_access(allocator);
+		return 0;
+	}
 	tfx_header *block = tfx__find_free_block(allocator, size, remote_size);
 
 	if (block) {
@@ -1179,7 +1217,11 @@ void *tfx_Reallocate(tfx_allocator *allocator, void *ptr, tfx_size size) {
 	tfx_header *next_block = tfx__next_physical_block(block);
 	void *allocation = 0;
 	tfx_size current_size = tfx__block_size(block);
-	tfx_size adjusted_size = tfx__adjust_size(size, allocator->minimum_allocation_size, tfx__MEMORY_ALIGNMENT);
+	tfx_size adjusted_size = tfx__checked_adjust_size(size, allocator->minimum_allocation_size, tfx__MEMORY_ALIGNMENT);
+	if (!adjusted_size) {
+		tfx__unlock_thread_access(allocator);
+		return 0;
+	}
 	tfx_size combined_size = current_size + tfx__block_size(next_block);
 	if ((!tfx__next_block_is_free(block) || adjusted_size > combined_size) && adjusted_size > current_size) {
 		tfx_header *new_block = tfx__find_free_block(allocator, adjusted_size, 0);
@@ -1211,10 +1253,12 @@ void *tfx_Reallocate(tfx_allocator *allocator, void *ptr, tfx_size size) {
 
 void *tfx_AllocateAligned(tfx_allocator *allocator, tfx_size size, tfx_size alignment) {
 	tfx__lock_thread_access(allocator);
-	tfx_size adjusted_size = tfx__adjust_size(size, allocator->minimum_allocation_size, alignment);
 	tfx_size gap_minimum = sizeof(tfx_header);
-	tfx_size size_with_gap = tfx__adjust_size(adjusted_size + alignment + gap_minimum, allocator->minimum_allocation_size, alignment);
-	size_t aligned_size = (adjusted_size && alignment > tfx__MEMORY_ALIGNMENT) ? size_with_gap : adjusted_size;
+	tfx_size aligned_size = tfx__checked_aligned_size(size, allocator->minimum_allocation_size, alignment);
+	if (!aligned_size) {
+		tfx__unlock_thread_access(allocator);
+		return 0;
+	}
 
 	tfx_header *block = tfx__find_free_block(allocator, aligned_size, 0);
 
@@ -2859,6 +2903,7 @@ typedef enum {
 	tfxStageFlags_double_buffer_sprites             	= 1 << 13,
 	tfxStageFlags_recording_sprites                 	= 1 << 14,
 	tfxStageFlags_using_uids                        	= 1 << 15,
+	tfxStageFlags_max_particles_tip_shown           	= 1 << 16,
 	tfxStageFlags_auto_order_effects                	= 1 << 19,
 	tfxStageFlags_has_ribbons_to_draw               	= 1 << 20,
 	tfxStageFlags_spawn_location_tip_shown          	= 1 << 21,
@@ -6099,6 +6144,7 @@ typedef struct tfx_effect_descriptor_s {
 	tfx_vec3_t approx_bounds_max;	//Approximate local maximum corner recorded when saved, in editor world units
 	tfxU32 gpu_location_count;		//Set by tfx_SetTemplateGPUCapacityForLocations, multiplies its GPU emitters' estimated capacity. 0 is one location
 	float gpu_sizing_update_rate;	//tfx_SetGPUSizingUpdateRate when tfx_GetTemplateGPUPoolSlots last sized the template, so its rings match. 0 uses the global
+	float max_spawn_ratio_scale;	//Set by tfx_SetTemplateMaxSpawnRatioScale, caps geometric use_spawn_ratio scale. 0 uses tfxDEFAULT_MAX_SPAWN_RATIO_SCALE
 
 	tfxU32 gpu_lookup_offset;
 
@@ -7049,7 +7095,7 @@ typedef struct tfx_stage_s {
 	//The layer limits' budget. Last update's size is never less than what's still alive on the layer
 	tfxU32 previous_layer_sizes[tfxLAYERS];
 	tfxU32 layer_spawns[tfxLAYERS];
-	tfxU32 fixed_buffer_reserved;				//Without dynamic sprite allocation: the particles in the updating banks plus this update's spawns so far
+	tfxU32 stage_particles_reserved;			//CPU particles in updating banks plus this update's spawns so far, caps both fixed and dynamic stages
 
 	//Stage wide totals across every ribbon bucket, reserved atomically by the per bucket spawn threads. Rows and path
 	//blocks are never reclaimed before a stage clear, so these only grow and bound what the staging copy can write.
@@ -7305,6 +7351,7 @@ typedef enum {
 	tfx_template_override_gpu_sizing_rate,
 	tfx_template_override_force_origin,
 	tfx_template_override_property,
+	tfx_template_override_max_spawn_ratio_scale,
 } tfx_template_override_type;
 
 //A template setter call, kept so it can be replayed when a refresh rebuilds the template's clone
