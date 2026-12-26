@@ -75,6 +75,10 @@ The [implementations](implementations) folder has minimal, self-contained exampl
 * `example_sdl3_gpu` — SDL3 GPU (cross-platform)
 * `example_glfw_metal` — Metal (macOS)
 
+### Ecosystem & Language Bindings
+
+* [**timelinefx-web**](https://github.com/peterigz/timelinefx-web) — TypeScript + WASM SIMD128 WebGPU runtime and Three.js (`WebGPURenderer`) integration (`timelinefx-web/webgpu`, `timelinefx-web/three`).
+
 There are also fuller examples in [Zest](https://github.com/peterigz/zest) under `examples/SDL2`:
 * `zest-timelinefx` — updating and drawing live simulated effects.
 * `zest-timelinefx-c` — the same scene using the C API.
