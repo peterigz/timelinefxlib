@@ -930,7 +930,7 @@ tfx_quaternion_t tfx__unpack16bit_quaternion(tfxU64 packed) {
 
 
 tfx_vec3_t tfx__interpolate_vec3(float tween, tfx_vec3_t from, tfx_vec3_t to) {
-	return to * tween + from * (1.f - tween);
+	return from + (to - from) * tween;
 }
 
 
@@ -1059,7 +1059,7 @@ float tfx__get_linear_rgb_graph_value(tfx_graph_t *graph, float t) {
 
 
 float tfx__interpolate_float(float tween, float from, float to) {
-	return to * tween + from * (1.f - tween);
+	return from + (to - from) * tween;
 }
 
 void tfx__transform_3d(tfx_vec3_t *out_local_rotations, float *out_scale, tfx_vec3_t *out_position, tfx_vec3_t *out_local_position, tfx_vec3_t *out_translation, tfx_quaternion_t *out_q, const tfx_quaternion_t *creation_rotation, tfx_effect_state_t *parent) {
@@ -19831,6 +19831,11 @@ void tfx__spawn_particles(tfx_stage pm, tfx_spawn_work_entry_t *work_entry) {
 	work_entry->particle_data = &pm->particle_arrays[emitter.particles_index];
 	const bool is_single = (emitter.state_properties.shared_flags & tfxSharedEmitterPropertyFlags_single) != 0;
 	work_entry->amount_to_spawn = tfx__consume_spawn_timing(pm->frame_length, emitter.spawn_quantity, is_single, work_entry->max_spawn_count, emitter.amount_remainder, emitter.qty_step_size, emitter.qty_frame_length, &work_entry->tween, &work_entry->qty_step_size);
+	//Simultaneous single bursts and wrapped sprites all start at age 0; decaying singles still spread across the tick
+	if ((is_single && !tfx__has_single_decay(&shared_properties)) || (emitter.state_flags & tfxEmitterStateFlags_wrap_single_sprite)) {
+		work_entry->tween = 1.0;
+		work_entry->qty_step_size = 0.0;
+	}
 
 	if (work_entry->emission_type == tfxOtherEmitter) {
 		if (emitter.spawn_locations_index == tfxINVALID) {
@@ -20159,8 +20164,9 @@ tfxINTERNAL void tfx__spawn_particle_age(tfx_stage_t &pm, tfx_spawn_work_entry_t
 
 	TFX_ASSERT(random.seeds[0] > 0);
 
-	const float frame_fraction = (float)pm.frame_length / (float)entry->amount_to_spawn;
-	float age_accumulator = 0.f;
+	double tween = entry->tween;
+	const double step_size = entry->qty_step_size;
+	const double frame_length = pm.frame_length;
 
 	const tfx_parented_source_t parented = tfx__init_parented_source(pm, emitter, entry->emission_type, false);
 	const bool has_parented = parented.location_buffer != nullptr || parented.ribbon_instances != nullptr;
@@ -20181,8 +20187,9 @@ tfxINTERNAL void tfx__spawn_particle_age(tfx_stage_t &pm, tfx_spawn_work_entry_t
 		float max_age;
 		entry->particle_data->flags_single_loop_count[index] = tfxParticleFlags_capture_after_transform;
 
-		//Set the age of the particle to an interpolated value between 0 and the length of the frame depending on how many particles are being spawned this frame
-		age = age_accumulator;
+		//Remaining part of the tick after this spawn's sub-frame instant, oldest first
+		const double remaining = 1.0 - tween;
+		age = (float)(tfx__Clamp(0.0, 1.0, remaining) * frame_length);
 		//The uid doubles as the random seed for everything that is drawn per particle without being stored:
 		//the motion randomness heading, force phase jitter, spawn impulse and drag variation all offset from
 		//it. Those consumers xor small numbers (a bucket index, an axis constant) into it before hashing, so
@@ -20191,7 +20198,7 @@ tfxINTERNAL void tfx__spawn_particle_age(tfx_stage_t &pm, tfx_spawn_work_entry_t
 		//be seeded from the cycle counter. Hashing the counter gives the same spread deterministically: the
 		//finalizer avalanches consecutive inputs and is a bijection, so uids stay unique as well.
 		entry->particle_data->uid[index] = tfx__seedgen_u32(entry->particle_uid++);
-		age_accumulator += frame_fraction;
+		tween += step_size;
 		if (emitter.state_flags & tfxEmitterStateFlags_wrap_single_sprite && pm.flags & tfxStageFlags_animation_loops) {
 			max_age = tfx__Max(pm.animation_length_in_time, 1.f);
 		} else {
@@ -20404,10 +20411,24 @@ tfxINTERNAL void tfx__spawn_particle_init_spawn_points(tfx_stage_t &pm, tfx_spaw
 	}
 }
 
-tfxINTERNAL inline tfx_vec3_t tfx__user_spawn_run_anchor_at(const tfx_user_spawn_locations_t *user_spawn_locations, const tfx_user_spawn_run_t &run, tfxU32 run_end, tfxU32 particle_index, bool pin_to_end = false) {
+//Normalised spawn instant within the tick (0 = start, 1 = end) for a particle in a user spawn run
+tfxINTERNAL inline float tfx__user_spawn_run_tween(const tfx_spawn_work_entry_t *entry, tfxU32 run_count, tfxU32 index_in_run) {
+	if (entry->qty_step_size == 0.0) {
+		return 1.f;
+	}
+	if (entry->user_spawn_run_count == 1) {
+		const float spawn_tween = (float)entry->tween + (float)index_in_run * (float)entry->qty_step_size;
+		return tfx__Clamp(0.f, 1.f, spawn_tween);
+	}
+	return (float)index_in_run / (float)run_count;
+}
+
+tfxINTERNAL inline tfx_vec3_t tfx__user_spawn_run_anchor_at(const tfx_spawn_work_entry_t *entry, const tfx_user_spawn_run_t &run, tfxU32 run_end, tfxU32 particle_index, bool pin_to_end = false) {
+	const tfx_user_spawn_locations_t *user_spawn_locations = entry->user_spawn_locations;
 	const tfx_user_spawn_location_t &location = user_spawn_locations->locations[run.slot];
-	//Each location's particles spread over the whole update, matching the ages tfx__spawn_particle_user_location_ages gave them
-	const float location_tween = 1.f - (float)(particle_index - (run_end - run.count)) / (float)run.count;
+	//Matches the ages tfx__spawn_particle_user_location_ages gave this run's particles
+	const tfxU32 index_in_run = particle_index - (run_end - run.count);
+	const float location_tween = tfx__user_spawn_run_tween(entry, run.count, index_in_run);
 	if (pin_to_end && (location.flags & tfxUserSpawnLocationFlags_has_endpoints)) {
 		const tfx_user_spawn_tweaks_t &tweaks = user_spawn_locations->tweaks[run.slot];
 		return tfx__interpolate_vec3(location_tween, tweaks.captured_end_position, tweaks.end_position) + run.offset;
@@ -20420,7 +20441,7 @@ tfxINTERNAL inline tfx_vec3_t tfx__user_spawn_run_anchor_at(const tfx_user_spawn
 //only ever moves forwards
 tfxINTERNAL tfx_vec3_t tfx__spawn_anchor(tfx_spawn_work_entry_t *entry, const tfx_particle_emitter_state_t &emitter, tfxU32 particle_index, float tween) {
 	if (!entry->user_spawn_run_count) {
-		return tfx__interpolate_vec3(tween, emitter.captured_position, emitter.world_position);
+		return tfx__interpolate_vec3(tfx__Clamp(0.f, 1.f, tween), emitter.captured_position, emitter.world_position);
 	}
 	const tfx_user_spawn_run_t *runs = &entry->pm->user_spawn_runs[entry->user_spawn_run_start];
 	const tfxU32 previous_cursor = entry->user_spawn_cursor;
@@ -20440,7 +20461,7 @@ tfxINTERNAL tfx_vec3_t tfx__spawn_anchor(tfx_spawn_work_entry_t *entry, const tf
 			entry->user_spawn_shape_scale = tfx__user_spawn_run_shape_scale(entry, emitter, run.slot);
 		}
 	}
-	return tfx__user_spawn_run_anchor_at(entry->user_spawn_locations, run, entry->user_spawn_run_end, particle_index, (emitter.state_flags & tfxEmitterStateFlags_endpoint_pin_end) != 0);
+	return tfx__user_spawn_run_anchor_at(entry, run, entry->user_spawn_run_end, particle_index, (emitter.state_flags & tfxEmitterStateFlags_endpoint_pin_end) != 0);
 }
 
 //Spreads each location's particles over the whole update rather than the slice of it their place in the bank would give them, otherwise a
@@ -20460,7 +20481,9 @@ tfxINTERNAL void tfx__spawn_particle_user_location_ages(tfx_stage_t &pm, tfx_spa
 		const tfxU32 local_id = tfx__spawn_location_local_id(run.slot, location.generation);
 		particle += run.count;
 		for (tfxU32 i = 0; i != run.count; ++i, index = tfx__next_circular_index(index, capacity)) {
-			entry->particle_data->age[index] = (float)pm.frame_length * (float)i / (float)run.count;
+			const float age = (float)pm.frame_length * (1.f - tfx__user_spawn_run_tween(entry, run.count, i));
+			entry->particle_data->age[index] = age;
+			entry->particle_data->life[index] = age * entry->particle_data->inv_max_age[index];
 			entry->particle_data->spawn_location[index] = local_id;
 		}
 	}
@@ -20669,7 +20692,14 @@ tfxINTERNAL float tfx__record_generated_spawns(tfx_stage pm, const tfx_particle_
 			}
 		}
 		longest_life = tfx__Max(longest_life, run_longest_life);
-		const double run_mean_age = spawn_run.count > 1 ? 0.5 * (double)frame_length * (double)(spawn_run.count - 1) / (double)spawn_run.count : 0.0;
+		double run_mean_age = 0.0;
+		if (block.spawn_step_size < 0.f) {
+			run_mean_age = 0.5 * (double)frame_length * (double)(spawn_run.count + 1) / (double)spawn_run.count;
+		} else if (block.spawn_step_size > 0.f) {
+			const double mid_tween = (double)block.spawn_tween + 0.5 * (double)(spawn_run.count - 1) * (double)block.spawn_step_size;
+			const double mean_tween = tfx__Clamp(0.0, 1.0, mid_tween);
+			run_mean_age = (double)frame_length * (1.0 - mean_tween);
+		}
 		mean_remaining_sum += (double)spawn_run.count * tfx__Max(0.5 * ((double)run_shortest_life + (double)run_longest_life) - run_mean_age, 0.0);
 		memcpy(&pm->gpu_force_rows[first_run_row + run_index], &run, sizeof(tfx_gpu_spawn_run_t));
 		first_spawn += spawn_run.count;
@@ -20712,6 +20742,16 @@ void tfx__build_gpu_spawn_block(tfx_stage pm, const tfx_spawn_work_entry_t *entr
 	block->run_count = entry->user_spawn_run_count;
 	block->frame_length = (float)pm->frame_length;
 	block->inverse_frame_length = 1.f / (float)pm->frame_length;
+	if (entry->qty_step_size == 0.0) {
+		block->spawn_tween = 1.f;
+		block->spawn_step_size = 0.f;
+	} else if (entry->user_spawn_run_count == 1) {
+		block->spawn_tween = (float)entry->tween;
+		block->spawn_step_size = (float)entry->qty_step_size;
+	} else {
+		block->spawn_tween = 0.f;
+		block->spawn_step_size = -1.f;
+	}
 	block->overall_scale = entry->overall_scale;
 	block->velocity = entry->parent_spawn_controls->velocity;
 
@@ -21298,8 +21338,13 @@ void tfx__generate_gpu_spawn(const tfx_gpu_spawn_block_t *block, const tfx_gpu_s
 	const bool relative = (flags & tfxGPUSpawnBlockFlags_relative) != 0;
 	const bool rotate_from_location = !relative && (run->flags & tfxGPUSpawnRunFlags_rotated);
 	const tfxU32 uid = tfx__seedgen_u32(block->uid_base + spawn_index);
-	//Spread over the whole tick per location, so a moving location doesn't leave its particles bunched together
-	const float age = block->frame_length * (float)(spawn_index - run->first_spawn) / (float)run->count;
+	//Spread over the tick in chronological order (oldest first), matching the CPU spawners
+	const float index_in_run = (float)(spawn_index - run->first_spawn);
+	const float raw_tween = block->spawn_tween + index_in_run * block->spawn_step_size;
+	const float spawn_tween = block->spawn_step_size < 0.f
+		? index_in_run / (float)run->count
+		: tfx__Clamp(0.f, 1.f, raw_tween);
+	const float age = block->frame_length * (1.f - spawn_tween);
 
 	float inv_max_age = 1.f / tfx__Max(block->life + tfx__hash_unit(uid, tfxSpawnHashAxis_life) * block->life_variation, 1.f);
 	if (multipliers && run->flags & tfxGPUSpawnRunFlags_scale_life) {
@@ -21308,10 +21353,9 @@ void tfx__generate_gpu_spawn(const tfx_gpu_spawn_block_t *block, const tfx_gpu_s
 
 	tfx_vec3_t anchor(0.f, 0.f, 0.f);
 	if (!relative) {
-		const float tween = block->frame_length > 0 ? 1.f - age / block->frame_length : 1.f;
 		const tfx_vec3_t captured_position(run->captured_position.x, run->captured_position.y, run->captured_position.z);
 		const tfx_vec3_t location_position(run->position.x, run->position.y, run->position.z);
-		anchor = tfx__interpolate_vec3(tween, captured_position, location_position);
+		anchor = tfx__interpolate_vec3(spawn_tween, captured_position, location_position);
 	}
 	tfx_vec3_t splat(0.f, 0.f, 0.f);
 	if (block->splatter) {
@@ -21645,10 +21689,11 @@ tfxINTERNAL void tfx__spawn_particle_user_locations(tfx_stage_t &pm, tfx_spawn_w
 		const tfxU32 local_id = tfx__spawn_location_local_id(run.slot, location.generation);
 		particle += run.count;
 		for (tfxU32 i = 0; i != run.count; ++i, index = tfx__next_circular_index(index, capacity)) {
-			//Spread this location's particles over the whole update rather than the slice of it their place in the bank would give
-			//them, otherwise a location that moves leaves its particles bunched together
-			float age = (float)pm.frame_length * (float)i / (float)run.count;
+			//Spread this location's particles over the tick in chronological order (oldest first)
+			const float tween = tfx__user_spawn_run_tween(entry, run.count, i);
+			const float age = (float)pm.frame_length * (1.f - tween);
 			entry->particle_data->age[index] = age;
+			entry->particle_data->life[index] = age * entry->particle_data->inv_max_age[index];
 			entry->particle_data->spawn_location[index] = local_id;
 			if (relative) {
 				//The transform adds the handle and the location's position every frame
@@ -21658,7 +21703,6 @@ tfxINTERNAL void tfx__spawn_particle_user_locations(tfx_stage_t &pm, tfx_spawn_w
 				continue;
 			}
 
-			float tween = pm.frame_length > 0 ? 1.f - age / (float)pm.frame_length : 1.f;
 			tfx_vec3_t lerp_position = tfx__interpolate_vec3(tween, captured_anchor, current_anchor) + run.offset;
 			entry->particle_data->position_x[index] = lerp_position.x + handle_offset.x;
 			entry->particle_data->position_y[index] = lerp_position.y + handle_offset.y;
@@ -21671,7 +21715,7 @@ tfxINTERNAL void tfx__spawn_particle_user_locations(tfx_stage_t &pm, tfx_spawn_w
 tfxINTERNAL void tfx__spawn_particle_other_ribbon_emitter(tfx_stage_t &pm, tfx_spawn_work_entry_t *entry, tfx_particle_emitter_state_t &emitter) {
 	tfxPROFILE;
 	tfx_random_t random = entry->random;
-	double tween = 0.0;
+	double tween = entry->tween;
 	const tfx_particle_emitter_properties_t &properties = *entry->properties;
 
 	if (emitter.other_emitter_index == tfxINVALID) {
@@ -21776,7 +21820,7 @@ tfxINTERNAL void tfx__spawn_particle_other_ribbon_emitter(tfx_stage_t &pm, tfx_s
 			//Matches tfx_ribbon_world_position on GPU: only the segment is scaled by ribbon_scale, not ribbon_instance.position
 			tfx_vec3_t rp = tfx__rotate_vector_quaternion(&q, point * ribbon_scale) + ribbon_instance.position;
 			if (!(emitter.state_properties.shared_flags & tfxSharedEmitterPropertyFlags_relative_position)) {
-				tfx_vec3_t lerp_position = tfx__interpolate_vec3((float)tween, ribbon_emitter.captured_position, ribbon_emitter.world_position);
+				tfx_vec3_t lerp_position = tfx__interpolate_vec3(tfx__Clamp(0.f, 1.f, (float)tween), ribbon_emitter.captured_position, ribbon_emitter.world_position);
 				tfx_vec3_t pos = tfx__rotate_vector_quaternion(&ribbon_emitter.rotation, rp);
 				local_position_x = lerp_position.x + pos.x;
 				local_position_y = lerp_position.y + pos.y;
@@ -21796,7 +21840,7 @@ tfxINTERNAL void tfx__spawn_particle_other_ribbon_emitter(tfx_stage_t &pm, tfx_s
 				//own world rotation and position are applied by the GPU every frame (emitter_position/emitter_quaternion in
 				//tfx_ribbon_compute). Bake that same ribbon emitter world transform in here (rotation, not the particle emitter's) so
 				//the spawn location matches the rendered ribbon, including any roll/pitch/yaw coming from its transform graphs.
-				tfx_vec3_t lerp_position = tfx__interpolate_vec3((float)tween, ribbon_emitter.captured_position, ribbon_emitter.world_position);
+				tfx_vec3_t lerp_position = tfx__interpolate_vec3(tfx__Clamp(0.f, 1.f, (float)tween), ribbon_emitter.captured_position, ribbon_emitter.world_position);
 				tfx_vec3_t pos = tfx__rotate_vector_quaternion(&ribbon_emitter.rotation, rp);
 				local_position_x = lerp_position.x + pos.x * ribbon_scale;
 				local_position_y = lerp_position.y + pos.y * ribbon_scale;
@@ -23690,8 +23734,8 @@ tfxINTERNAL void tfx__spawn_particle_micro_update(tfx_stage_t &pm, tfx_spawn_wor
 			if (position_in_world) {
 				//The same tweened anchor the shape spawner placed the particle around, so a moving emitter doesn't skew the direction
 				const tfx_vec3_t spawn_anchor = measure_from_user_location
-					? tfx__user_spawn_run_anchor_at(entry->user_spawn_locations, user_runs[run_cursor.index], run_cursor.run_end, i, pin_to_end)
-					: tfx__interpolate_vec3((float)tween, emitter.captured_position, emitter.world_position);
+					? tfx__user_spawn_run_anchor_at(entry, user_runs[run_cursor.index], run_cursor.run_end, i, pin_to_end)
+					: tfx__interpolate_vec3(tfx__Clamp(0.f, 1.f, (float)tween), emitter.captured_position, emitter.world_position);
 				tfx_vec3_t world_offset = (tfx_vec3_t(local_position_x, local_position_y, local_position_z) - spawn_anchor) * inverse_overall_scale;
 				spawn_offset = tfx__rotate_vector_quaternion(&inverse_spawn_rotation, world_offset);
 			}
@@ -24493,7 +24537,7 @@ tfxINTERNAL tfxU32 tfx__set_gpu_batches(tfx_stage pm, tfx_gpu_particle_group_t &
 			continue;
 		}
 		const float age = bank.age[index];
-		const float remaining_life = 1.f / bank.inv_max_age[index] - age;
+		const float remaining_life = tfx__Max(1.f / bank.inv_max_age[index] - age, 0.f);
 		if (batch_count > 0) {
 			const float next_oldest_age = tfx__Max(batch_oldest_age, age);
 			const float next_youngest_age = tfx__Min(batch_youngest_age, age);
@@ -24944,7 +24988,7 @@ void tfx__pack_gpu_group(tfx_work_queue_t *queue, void *data) {
 		}
 		const float age = bank.age[index];
 		const float inv_max_age = bank.inv_max_age[index];
-		const float remaining_life = 1.f / inv_max_age - age;
+		const float remaining_life = tfx__Max(1.f / inv_max_age - age, 0.f);
 		longest_remaining_life = tfx__Max(longest_remaining_life, remaining_life);
 		remaining_life_sum += remaining_life;
 		tfx_gpu_particle_spawn_t &spawn = spawns[row];

@@ -78,7 +78,7 @@
 
 #define tfx__Min(a, b) (((a) < (b)) ? (a) : (b))
 #define tfx__Max(a, b) (((a) > (b)) ? (a) : (b))
-#define tfx__Clamp(min, max, v) (v < min) ? min : (v > max) ? max : v
+#define tfx__Clamp(min, max, v) (((v) < (min)) ? (min) : (((v) > (max)) ? (max) : (v)))
 
 typedef int tfx_index;
 typedef unsigned int tfx_sl_bitmap;
@@ -6026,6 +6026,8 @@ tfx__static_assert(sizeof(tfx_gpu_particle_dispatch_t) == 128);
 //Spawn blocks, runs and multipliers are rows of the tick array too
 #define tfxGPU_SPAWN_BLOCK_ROWS 5
 tfx__static_assert(sizeof(tfx_gpu_spawn_block_t) == tfxGPU_SPAWN_BLOCK_ROWS * sizeof(tfx_gpu_particle_tick_t));
+tfx__static_assert(offsetof(tfx_gpu_spawn_block_t, spawn_tween) == 184);
+tfx__static_assert(offsetof(tfx_gpu_spawn_block_t, spawn_step_size) == 188);
 tfx__static_assert(sizeof(tfx_gpu_spawn_run_t) == sizeof(tfx_gpu_particle_tick_t));
 tfx__static_assert(sizeof(tfx_gpu_spawn_multipliers_t) == sizeof(tfx_gpu_particle_tick_t));
 tfx__static_assert(sizeof(tfx_gpu_spawn_location_t) == 32);

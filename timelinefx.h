@@ -1178,7 +1178,7 @@ typedef tfxU32 tfxGPUSpawnBlockFlags;          //tfx_gpu_spawn_block_flag_bits
 
 //The values a ring's generated spawns share on one tick, sampled once from the emitter's graphs. Spawn index i of the tick has uid
 //tfx__seedgen_u32(uid_base + i) and draws every random value from that uid
-typedef struct tfx_gpu_spawn_block_s {		//256 bytes
+typedef struct tfx_gpu_spawn_block_s {		//320 bytes
 	tfxU32 uid_base;
 	tfxU32 flags;							//tfxGPUSpawnBlockFlags
 	tfxU32 run_row;							//The first tfx_gpu_spawn_run_t, in rows after this block's first row
@@ -1215,7 +1215,8 @@ typedef struct tfx_gpu_spawn_block_s {		//256 bytes
 	float arc_size;							//Disc and cylinder: the sweep around the y axis. Ellipse: the cosine of the bottom of its polar band
 	float arc_offset;						//Where the sweep starts. Ellipse: the cosine of the top of its polar band
 	tfxU32 spawn_ordinal;					//Particles the emitter spawned before this tick, which Both Ways alternates on
-	tfxU32 padding[2];
+	float spawn_tween;						//Start of the tick's sub-frame spawn ramp when spawn_step_size >= 0 (clamped to [0, 1] per spawn)
+	float spawn_step_size;					//Per-spawn sub-frame step; 0 for simultaneous bursts, negative to spread per run
 	//Shapes, unused by Point and User
 	tfx_float32x3_t emitter_size;
 	tfxU32 shape;							//tfx_emission_type

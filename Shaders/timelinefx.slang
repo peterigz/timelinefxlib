@@ -2623,7 +2623,8 @@ struct tfx_gpu_spawn_block_c {
 	float arc_size;						//Disc and cylinder sweep. Ellipse: the cosine of the bottom of its polar band
 	float arc_offset;					//Ellipse: the cosine of the top of its polar band
 	uint spawn_ordinal;
-	uint padding[2];
+	float spawn_tween;
+	float spawn_step_size;
 };
 
 //Only read when the block has tfx_spawn_shape
@@ -3147,8 +3148,12 @@ tfx_generated_spawn tfx_generate_spawn(tfx_gpu_spawn_block_a block_a, tfx_gpu_sp
 	tfx_generated_spawn spawn;
 	spawn.uid = tfx_seedgen(block_a.uid_base + spawn_index);
 	const uint uid = spawn.uid;
-	//Spread over the whole tick per location, so a moving location doesn't leave its particles bunched together
-	spawn.age = block_b.frame_length * float(spawn_index - run.first_spawn) / float(run.count);
+	//Spread over the tick in chronological order (oldest first), matching the CPU spawners
+	const float index_in_run = float(spawn_index - run.first_spawn);
+	const float spawn_tween = block_c.spawn_step_size < 0.0
+		? index_in_run / float(run.count)
+		: saturate(block_c.spawn_tween + index_in_run * block_c.spawn_step_size);
+	spawn.age = block_b.frame_length * (1.0 - spawn_tween);
 
 	spawn.inv_max_age = 1.0 / max(block_b.life + tfx_hash_unit(uid, tfx_spawn_axis_life) * block_b.life_variation, 1.0);
 	if (has_multipliers && (run.flags & tfx_spawn_run_scale_life) != 0) {
@@ -3157,8 +3162,7 @@ tfx_generated_spawn tfx_generate_spawn(tfx_gpu_spawn_block_a block_a, tfx_gpu_sp
 
 	float3 anchor = float3(0.0, 0.0, 0.0);
 	if (!relative) {
-		const float tween = block_b.frame_length > 0.0 ? 1.0 - spawn.age / block_b.frame_length : 1.0;
-		anchor = run.position * tween + run.captured_position * (1.0 - tween);
+		anchor = run.captured_position + (run.position - run.captured_position) * spawn_tween;
 	}
 	float3 splat = float3(0.0, 0.0, 0.0);
 	if (block_a.splatter != 0.0) {
