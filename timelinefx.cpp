@@ -12017,9 +12017,14 @@ void tfx_SetWarmUpDeltaTime(tfx_stage pm, double delta_time) {
 }
 
 void tfx_AdvanceEffectTime(tfx_stage pm, tfxEffectID effect_id, float time) {
+	TFX_ASSERT_HANDLE(pm);		//Not a valid stage
+	if (!pm || !(time > 0.f)) {
+		return;
+	}
+	tfx__wait_for_stage_update(pm);
 	TFX_VALIDATE_EFFECT(pm, effect_id, );
 	tfxU32 slot = tfx__effect_slot(effect_id);
-	tfx__add_warmup_effect(pm, slot, (float)(pm->effects[slot].age + time));
+	tfx__add_warmup_effect(pm, slot, (float)(pm->effects[slot].total_age + time));
 }
 
 void tfx__update_emitter_state_flags(tfx_effect_descriptor emitter) {

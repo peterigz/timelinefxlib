@@ -3550,9 +3550,9 @@ tfxAPI void tfx_SetWarmUpDeltaTime(tfx_stage stage, double delta_time);
 
 /*
 Advance an effect already on the stage by a given amount of time without rendering those frames (queued and run on
-the next tfx_UpdateStage). Works with user_spawn_locations effects (add the initial locations first, then call
-tfx_AdvanceEffectTime before the first update) and with Run on GPU emitters (warmed on the CPU and handed off to
-their GPU rings on the first normal update).
+the next tfx_UpdateStage). Waits for any in-flight tfx_UpdateStage before queuing; time <= 0 is a no-op. Works with
+user_spawn_locations effects (add the initial locations first, then call tfx_AdvanceEffectTime before the first
+update) and with Run on GPU emitters (warmed on the CPU and handed off to their GPU rings on the first normal update).
 * @param stage							A pointer to an initialised tfx_stage_t. 
 * @param tfxEffectID				The effect id that is in the stage
 * @param float						The time to advance by measured in milliseconds
